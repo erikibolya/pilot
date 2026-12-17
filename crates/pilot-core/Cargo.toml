@@ -1,0 +1,15 @@
+[package]
+name = "pilot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core turn logic shared by the brain and tests: line streaming, tasks, decisions, planner traits."
+
+[dependencies]
+futures-util.workspace = true
+pilot-gate = { path = "../pilot-gate" }
+pilot-lines = { path = "../pilot-lines" }
+pilot-protocol = { path = "../pilot-protocol" }
+serde.workspace = true
+thiserror.workspace = true

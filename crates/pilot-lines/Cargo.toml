@@ -1,0 +1,10 @@
+[package]
+name = "pilot-lines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pilot command grammar: parser and classifier for the one-command-per-line plan format."
+
+[dependencies]
+thiserror.workspace = true

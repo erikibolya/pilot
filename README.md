@@ -60,7 +60,7 @@ uživatel (text; hlas až ve fázi 2)
 | [`pilot-core`](crates/pilot-core/) | `StreamAssembler` (řádky za pochodu), `TurnProcessor`, `TaskStore`, `Planner`/`Decider` traity, `HeuristicDecider` |
 | [`pilot-brain`](crates/pilot-brain/) | axum WS server `/v1/session`, `/health`, handshake, orchestrace tahu, potvrzení, Stop, providery, český system prompt |
 | [`pilot-client`](crates/pilot-client/) | WS klient `run_text`, `Executor`/`Presenter`/`Confirmer` traity, `FakeExecutor`, `DenyConfirmer`/`ApproveConfirmer`, timeouty |
-| [`pilot-windows`](crates/pilot-windows/) | nativní Win32 CHIP overlay (layered, topmost, click-through, bez fokusu, automatické mizení), `WindowsExecutor` (dry-run, guide, drive přes SendInput, `open` přes ShellExecute; UI Automation zatím ne); na ne-Windows jsou stuby |
+| [`pilot-windows`](crates/pilot-windows/) | nativní Win32 CHIP overlay (layered, topmost, click-through, bez fokusu, automatické mizení), `WindowsExecutor` (dry-run, guide, drive přes SendInput, `open` přes ShellExecute, UI Automation snapshot + akce `#N` pro Background/Drive); na ne-Windows jsou stuby |
 | [`pilot-cli`](crates/pilot-cli/) | binárka `pilot`: `serve`, `run`, `ask`, `chip`, `doctor` |
 
 Podrobný plán, fáze a známá omezení: [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md).
@@ -145,7 +145,7 @@ a když ani ta není nastavená, `auto`.
 | Režim | Význam |
 |---|---|
 | `dry-run` (výchozí) | Jen plánuje a popisuje, co by se stalo; na plochu nic nepostuje. |
-| `background` | Zamýšleno pro ovládání jedné aplikace (`--private-app`) přes UI Automation; v Rust fázi 1 bez UIA – elementové příkazy (`press #N`, `focus #N`, `type #N`) vracejí srozumitelnou chybu. |
+| `background` | Ovládá jen prvky `#N` aktivního okna přes UI Automation (`press #N`, `focus #N`, `type #N "…"`); souřadnicové příkazy odmítne (`--private-app` je zatím jen informativní popisek). |
 | `guide` | Jen ukazuje, vysvětluje a kreslí (ink příkazy); nikdy nekliká ani nepíše. |
 | `drive` | Skutečná myš a klávesnice přes Win32 `SendInput`; vyžaduje `--allow-drive`. |
 
@@ -221,27 +221,29 @@ circle X Y R            arrow X1 Y1 X2 Y2    highlight X Y W H    clear
 - Windows: nativní textový CHIP overlay (layered, topmost, click-through, bez fokusu,
   automatické mizení) a `WindowsExecutor` – dry-run/guide/drive přes `SendInput` (pohyb,
   klik, drag, scroll, unicode psaní, klávesové kombinace, hold/release), `open` přes
-  `ShellExecute`.
+  `ShellExecute`, **UI Automation**: snapshot prvků aktivního okna (`#N`, název, role,
+  `is_password`) a akce `press #N` / `focus #N` / `type #N "…"` v režimu `background`
+  i `drive` (s kontrolou, že prvek je stále stejný; hesla odmítnuta).
 - CLI: `serve`, `run`, `ask`, `chip`, `doctor`; skript `scripts/build-release.ps1` a CI
   (Windows testy + build, Linux `cargo check`).
 
 **Zbývá (fáze 2 a 3, viz [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md)):**
 
-- **Oči:** screenshoty (multi-monitor) + vision prompt; plnohodnotná UIA element table pro
-  `background` režim; change-gated kontinuální snímání.
+- **Oči:** screenshoty (multi-monitor) + vision prompt; change-gated kontinuální snímání;
+  UIA zatím čte jen aktivní okno, `--private-app` nefiltruje.
 - **Hlas:** push-to-talk (F9 / Ctrl+Space), lokální STT (whisper.cpp / ONNX Parakeet),
   volitelně cloud STT; hlas vstoupí do stejného brain protokolu. Zatím žádný mikrofon.
 - **Decision model** (strukturovaná rozhodnutí / lokální heuristiky).
-- **Režimy:** Guide kreslení na overlay, Background přes UIA, Drive consent flow,
-  Esc twice / takeover / uvolnění držených kláves.
+- **Režimy:** Guide kreslení na overlay, Drive consent flow, Esc twice / takeover /
+  uvolnění držených kláves.
 - **MCP server** (`pilot mcp`: observe / run_task / task_status / act / stop / set_mode).
 - **UI a produkt:** per-app poznámky, task list v UI, tray a okno nastavení, updater, live
   mode, browser CDP/extension most, instalátor/MSI, onboarding, consent obrazovka,
   benchmarky latencí.
 
 **Aktuální omezení fáze 1:** žádný mikrofon/STT ani hotkey (vstup je text), žádné
-screenshoty/vision v promptu (model dostane jen text + element table), CHIP je jen textový
-overlay, `background` je bez plnohodnotné UIA omezený.
+screenshoty/vision v promptu (model dostane jen text + element table aktivního okna),
+CHIP je jen textový overlay, UIA čte jen aktivní okno.
 
 ## Vývoj a testy
 

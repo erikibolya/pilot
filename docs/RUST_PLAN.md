@@ -24,10 +24,10 @@ CHIP na obrazovce), s architekturou podle Freefallu.
 | `pilot-lines` | hotovo | gramatika příkazů po řádcích (move/click/double/drag/scroll/type/press #N/focus #N/hold/release/wait/open/say/done/task/note/point/circle/arrow/highlight/clear) + Display round-trip |
 | `pilot-gate` | hotovo | bezpečnostní gate: dry-run nikdy nepostuje, guide nikdy nekliká, prvky jen z aktuální tabulky, hesla se neovládají, rizikové labely/klávesy/mailto -> potvrzení, dlouhé psaní v drive zakázáno |
 | `pilot-core` | hotovo | `StreamAssembler` (řádky jak přicházejí), `TurnProcessor`, `TaskStore`, `Planner`/`Decider` traity, `HeuristicDecider` |
-| `pilot-brain` | ve výstavbě | axum WS server `/v1/session`, `/health`, handshake, turn orchestrace, confirmace, Stop; providery `fake:demo`, `opencode:<provider>/<model>` (lokální OpenCode služba, Basic auth ze `service.json`), OpenAI-compatible streaming (`ollama:`, `openrouter:`, `deepseek:`, `openai:`, `openai-compatible:`), `auto` (OpenCode → fallback fake:demo); český system prompt |
-| `pilot-client` | ve výstavbě | WS klient `run_text`, `Executor`/`Presenter`/`Confirmer` traity, `FakeExecutor`, `DenyConfirmer`/`ApproveConfirmer`, logování, timeouty |
-| `pilot-windows` | ve výstavbě | nativní Win32 overlay CHIP (layered, topmost, click-through, bez fokusu, automatické mizení), `WindowsExecutor` (dry-run, guide, drive přes SendInput: pohyb/klik/drag/scroll/unicode psaní/klávesové kombinace/hold/release/open přes ShellExecute), snapshot prvků (UIA best effort) |
-| `pilot-cli` | ve výstavbě | binárka `pilot`: `serve`, `run`, `ask`, `chip`, `doctor` |
+| `pilot-brain` | hotovo (F1) | axum WS server `/v1/session`, `/health`, handshake, turn orchestrace, confirmace, Stop; providery `fake:demo`, `opencode:<provider>/<model>` (lokální OpenCode služba, Basic auth ze `service.json`), OpenAI-compatible streaming (`ollama:`, `openrouter:`, `deepseek:`, `openai:`, `openai-compatible:`), `auto` (OpenCode → fallback fake:demo); český system prompt; instant commands bez modelu |
+| `pilot-client` | hotovo (F1) | WS klient `run_text`, `Executor`/`Presenter`/`Confirmer` traity, `FakeExecutor`, `DenyConfirmer`/`ApproveConfirmer`, logování, timeouty |
+| `pilot-windows` | hotovo (F1) | nativní Win32 overlay CHIP (layered, topmost, click-through, bez fokusu, automatické mizení), `WindowsExecutor` (dry-run, guide, drive přes SendInput: pohyb/klik/drag/scroll/unicode psaní/klávesové kombinace/hold/release/open přes ShellExecute); UI Automation snapshot aktivního okna (max 70 prvků, depth 7, 1.4s budget) + akce `#N` (Invoke/Toggle/Select/Expand/SetFocus/ValuePattern) s kontrolou identity a odmítnutím hesel |
+| `pilot-cli` | hotovo (F1) | binárka `pilot`: `serve`, `run`, `ask`, `chip`, `doctor` |
 
 ## 3. Tok dat
 
@@ -72,12 +72,12 @@ uživatel (text / později hlas)
 
 ### Fáze 2 — parity s Freefallem (další sessions)
 - **Oči:** screenshoty (multi-monitor) + vision prompt; UIA element table
-  v `Background` režimu; change-gated kontinuální snímání.
+  v `Background` režimu už je základně hotová (aktivní okno); change-gated kontinuální snímání.
 - **Hlas:** push-to-talk (F9/⌃Space), lokální STT (whisper.cpp / ONNX Parakeet),
   volitelně cloud STT; hlas vstupuje do stejného brain protokolu.
 - **Instant commands** bez modelu (scroll, next tab, click, type, open…).
 - **Decision model** (OpenAI Decisions / structured / lokální heuristiky).
-- **Režimy:** Guide kreslení na overlay, Background přes UIA, Drive consent flow,
+- **Režimy:** Guide kreslení na overlay, Background přes UIA (základ hotový, jen aktivní okno), Drive consent flow,
   Esc twice / takeover / uvolnění držených kláves.
 - **MCP server** (`pilot mcp`: observe/run_task/task_status/act/stop/set_mode).
 - **Per-app poznámky**, task list v UI, tray/okno nastavení, updater.
@@ -117,11 +117,26 @@ target/release/pilot.exe serve --provider fake:demo
 target/release/pilot.exe run --brain ws://127.0.0.1:8765/v1/session --text "scroll down" --mode dry-run --fake
 ```
 
-## 7. Známá omezení fáze 1
+## 7. Stav po nočním buildu (18. 12. 2026)
+
+- **Fáze 0 i Fáze 1 hotové**; navíc UIA (Background elementy) a instant commands.
+- `cargo test --workspace`: **117 testů zelených** (protocol 4, lines 9, gate 10, core 13,
+  client 15, brain 20+13 WS, cli e2e 5, windows 28).
+- `cargo build --release -p pilot-cli` i `scripts/build-release.ps1` → `dist/pilot.exe` (6,3 MB).
+- Ověřeno ručně: `doctor`, `chip`, `ask` s `fake:demo` (dry-run/instant/plan), `ask` s
+  reálným `opencode:deepseek/deepseek-flash` (dry-run), `serve` + `run` přes WebSocket,
+  `scripts/demo.ps1`; UIA snapshot + element akce agent ověřil na řídicím okně (tlačítko,
+  běžný edit, password edit).
+- GitHub repo přejmenováno na `erikibolya/pilot`; lokální remote přepnut. Commity jsou
+  lokálně na branchi `feat/rust-pilot-rewrite`, **nepushnuté** (čeká na schválení).
+- `cargo check --workspace --target x86_64-unknown-linux-gnu` lokálně nejde kvůli chybějícímu
+  `x86_64-linux-gnu-gcc` pro `ring`; CI na `ubuntu-latest` ho má.
+
+## 8. Známá omezení fáze 1
 
 - Žádný mikrofon/STT ani hotkey v Rust verzi zatím (vstup je `--text` / `ask`).
 - Žádné screenshoty/vision v promptu (model dostane jen text + element table).
 - CHIP je jen textový overlay; Guide kreslení, tray a nastavení jsou fáze 2.
-- `Background` režim bez UIA (drive/dry-run jsou hlavní cesty).
+- `Background` režim: UIA jen aktivní okno, bez `--private-app` filtru; `Guide` kreslení na overlay zatím není.
 - Původní Python aplikace (diktování, Gemini Live, TTS) zůstává v repu funkční
   jako referentní implementace.

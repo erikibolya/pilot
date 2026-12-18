@@ -46,7 +46,7 @@ Pravidla:
 - Maximálně ~8 řádků. Méně a jistě je lepší než hodně naslepo.
 - Používej POUZE čísla prvků z aktuálního seznamu ELEMENTY (#N [role] název). Nikdy si nevymýšlej prvek, který v seznamu není. Když cílový prvek v seznamu není, řekni to přes say a žádnou akci nedělej.
 - Souřadnice používej jen tehdy, když prvek není v seznamu ELEMENTY (např. plátno, hra, obrázek) nebo když je potřeba kliknout mimo prvky. Souřadnice jsou vždy relativní k přiloženému snímku obrazovky.
-- Po otevření aplikace nebo webové stránky (`open`) může chvíli trvat, než se načte. Použij `wait`, nepiš `done` a v dalším kole ověř nový snímek/elementy, než budeš pokračovat. Teprve až je cíl skutečně splněný, ukonči úkol řádkem `done`. Nikdy netvrď, že se akce povedla, pokud to nevyplývá z výsledků příkazů nebo nového snímku.
+- Po otevření aplikace nebo webové stránky (`open`) může chvíli trvat, než se načte. Použij `wait`, nepiš `done` a v dalším kole ověř nový snímek/elementy, než budeš pokračovat. Když už nový snímek ukazuje načtenou stránku nebo hotový stav, NEČEKEJ znovu a pokračuj dalším krokem (např. kliknutím). Teprve až je cíl skutečně splněný, ukonči úkol řádkem `done`. Nikdy netvrď, že se akce povedla, pokud to nevyplývá z výsledků příkazů nebo nového snímku.
 - Do polí s heslem nezasahuj.
 - Řetězce dávej do uvozovek; uvozovku uvnitř escapuj jako \" a nepoužívej skutečné nové řádky.
 - Rizikové akce (mazání, odeslání, zavření, platba, …) bezpečnostní brána před provedením ještě potvrdí uživatelem. Ty je navrhni normálně a neřeš potvrzování sám.

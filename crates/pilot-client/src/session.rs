@@ -480,6 +480,7 @@ impl ClientSession {
                             })).collect::<Vec<_>>(),
                         }),
                     );
+                    let mut needs_paint_settle = false;
                     for line in commands {
                         let started = std::time::Instant::now();
                         let parsed = parse_line(&line.line);
@@ -489,17 +490,33 @@ impl ClientSession {
                         } else {
                             0
                         };
+                        let mut acts_on_desktop = false;
                         let (ok, outcome) = match parsed {
-                            Ok(command) => match executor.execute(&command, &line.line) {
-                                Ok(outcome) => {
-                                    presenter.log("info", &outcome);
-                                    (true, outcome)
+                            Ok(command) => {
+                                acts_on_desktop = !matches!(
+                                    &command,
+                                    pilot_lines::Command::Wait { .. }
+                                        | pilot_lines::Command::Open { .. }
+                                        | pilot_lines::Command::Inspect { .. }
+                                        | pilot_lines::Command::Say { .. }
+                                        | pilot_lines::Command::Done { .. }
+                                        | pilot_lines::Command::TaskAdd { .. }
+                                        | pilot_lines::Command::TaskActivate { .. }
+                                        | pilot_lines::Command::TaskDone { .. }
+                                        | pilot_lines::Command::Note { .. }
+                                        | pilot_lines::Command::Clear
+                                );
+                                match executor.execute(&command, &line.line) {
+                                    Ok(outcome) => {
+                                        presenter.log("info", &outcome);
+                                        (true, outcome)
+                                    }
+                                    Err(err) => {
+                                        presenter.log("error", &format!("{}: {err}", line.line));
+                                        (false, err)
+                                    }
                                 }
-                                Err(err) => {
-                                    presenter.log("error", &format!("{}: {err}", line.line));
-                                    (false, err)
-                                }
-                            },
+                            }
                             Err(err) => {
                                 let message =
                                     format!("neplatný příkaz {}: {err}", line.line);
@@ -507,6 +524,9 @@ impl ClientSession {
                                 (false, message)
                             }
                         };
+                        if ok && acts_on_desktop {
+                            needs_paint_settle = true;
+                        }
                         if is_open && ok {
                             // Give the launched app/browser time to create and focus its
                             // window before deciding which monitor to capture and (in
@@ -572,6 +592,14 @@ impl ClientSession {
                     // After the batch, let the brain observe fresh UI when
                     // vision/frames are enabled: frames first, then elements.
                     if had_commands && (cfg.capture_screens || cfg.test_frames.is_some()) {
+                        // Give UI repaint/navigation a moment to start before
+                        // the screenshot for the next planner turn (clicks/keys
+                        // often return before the app visibly changes).
+                        let mut paint_settle_ms: u64 = 0;
+                        if needs_paint_settle {
+                            paint_settle_ms = 400;
+                            tokio::time::sleep(Duration::from_millis(paint_settle_ms)).await;
+                        }
                         let phase = format!("after_commands_{command_batch_index}");
                         if let Some(captured) =
                             capture_frames(cfg, presenter, executor, &phase)
@@ -597,7 +625,11 @@ impl ClientSession {
                         .await?;
                         presenter.trace(
                             "fresh_ui_sent",
-                            serde_json::json!({"batch": command_batch_index, "phase": phase}),
+                            serde_json::json!({
+                                "batch": command_batch_index,
+                                "phase": phase,
+                                "paint_settle_ms": paint_settle_ms,
+                            }),
                         );
                     }
                 }

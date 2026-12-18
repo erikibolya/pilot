@@ -143,6 +143,41 @@ describe("Debug & Logs page", () => {
     expect(screen.getByText("Chyba modelu")).toBeInTheDocument();
   });
 
+  it("auto-selects the newest trace when the list refreshes", async () => {
+    mockBackend.seedDebugTrace({
+      id: "trace-1766000000000-000",
+      created_at_ms: 1766000000000,
+      instruction: "starý úkol",
+      outcome: "done",
+      summary: "Staré",
+      event_count: 2,
+      screenshots: [],
+      dir: "C:\\traces\\old",
+    });
+    await renderOnboarded();
+    navigate("Debug & Logs");
+    expect(
+      await screen.findByTestId("debug-report"),
+    ).toHaveTextContent("starý úkol");
+
+    mockBackend.seedDebugTrace({
+      id: "trace-1766000005000-000",
+      created_at_ms: 1766000005000,
+      instruction: "nový gmail úkol",
+      outcome: "done",
+      summary: "Nové",
+      event_count: 5,
+      screenshots: [],
+      dir: "C:\\traces\\new",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("debug-report")).toHaveTextContent("nový gmail úkol");
+    });
+    const newestButton = screen.getByRole("button", { name: /nový gmail úkol/ });
+    expect(newestButton).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("renders the page in Czech", async () => {
     await renderOnboarded();
     fireEvent.click(screen.getByRole("radio", { name: /Čeština/ }));

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bug,
   Check,
@@ -60,6 +60,7 @@ export function DebugPage({ config, update }: PageProps) {
   const [copied, setCopied] = useState(false);
   const [folderPath, setFolderPath] = useState<string | null>(null);
   const [folderError, setFolderError] = useState<string | null>(null);
+  const latestIdRef = useRef<string | null>(null);
 
   const loadReport = useCallback(async (traceId: string | null, noteText: string) => {
     if (!traceId) {
@@ -85,9 +86,15 @@ export function DebugPage({ config, update }: PageProps) {
     try {
       const list = await backend.listDebugTraces();
       setTraces(list);
+      const newestId = list[0]?.id ?? null;
+      const previousLatest = latestIdRef.current;
+      latestIdRef.current = newestId;
       setSelectedId((current) => {
-        if (current && list.some((trace) => trace.id === current)) return current;
-        return list[0]?.id ?? null;
+        if (!current) return newestId;
+        // Follow the newest trace unless the user explicitly picked an older one.
+        if (current === previousLatest) return newestId;
+        if (!list.some((trace) => trace.id === current)) return newestId;
+        return current;
       });
     } catch (err) {
       setListError(`${t("debug.traces.loadError")} ${errorMessage(err)}`);
@@ -97,6 +104,19 @@ export function DebugPage({ config, update }: PageProps) {
 
   useEffect(() => {
     void refresh();
+    // Keep the list and the selected latest trace fresh when a new task
+    // finishes while this page stays open (or when returning to Settings).
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 2500);
+    const onFocus = () => {
+      void refresh();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [refresh]);
 
   useEffect(() => {

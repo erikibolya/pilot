@@ -37,8 +37,9 @@ struct AppState {
     sessions: Arc<AtomicU64>,
 }
 
-/// Multi-turn observe/replan bounds.
-const MAX_PLANNER_TURNS: usize = 4;
+/// Multi-turn observe/replan bounds. Opening an app, letting it load,
+/// clicking and verifying easily needs 4-5 turns, so allow up to 8.
+const MAX_PLANNER_TURNS: usize = 8;
 /// How long one planner turn waits for all dispatched command results.
 const COMMAND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for fresh frames/elements after the last command result.

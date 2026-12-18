@@ -403,7 +403,7 @@ export const cs: Dictionary = {
     },
     model: {
       label: "Model",
-      hint: "Použijte tvar provider/model podle příkladů níže.",
+      hint: "Tvar provider/model podle příkladů níže; u OpenCode lze přidat variantu effortu přes #low, #high nebo #max.",
     },
     spec: {
       label: "Uložený řetězec poskytovatele",
@@ -514,9 +514,15 @@ export const cs: Dictionary = {
       value: "{value} s",
     },
     fastModel: {
-      label: "Rychlý model",
-      description: "Vyhrazeno pro budoucí rychlé směrování (jen se ukládá; zatím se nepoužívá).",
-      placeholder: "např. deepseek/deepseek-flash",
+      label: "Rychlý model / effort (volitelný)",
+      description:
+        "Model nebo effort pro rychlý první krok (např. opencode:deepseek/deepseek-flash#low). Prázdné = stejný OpenCode model s nejnižším effortem; hlavní model se pro složité úkoly přepne na max/high.",
+      placeholder: "např. opencode:deepseek/deepseek-flash#low",
+    },
+    adaptive: {
+      title: "Adaptivní effort (rychlý start → hlubší přemýšlení)",
+      description:
+        "Jednoduché požadavky odstartují rychlým modelem nebo nízkým effortem pro rychlou odezvu. Složité úkoly, otevřené úkoly, follow-upy a víc kroků přepnou na hlavní model s vyšším effortem (max/high).",
     },
     test: {
       button: "Otestovat připojení",

@@ -388,7 +388,17 @@ export function BrainPage({ config, update }: PageProps) {
           </Field>
         </div>
 
-        <div className="mt-4 border-t border-line pt-1">
+        <div className="mt-4 space-y-1 border-t border-line pt-1">
+          <ToggleRow
+            title={t("brain.adaptive.title")}
+            description={t("brain.adaptive.description")}
+            checked={brain.adaptive_effort}
+            onCheckedChange={(checked) =>
+              update((draft) => {
+                draft.brain.adaptive_effort = checked;
+              })
+            }
+          />
           <ToggleRow
             title={t("brain.vision.title")}
             description={t("brain.vision.description")}

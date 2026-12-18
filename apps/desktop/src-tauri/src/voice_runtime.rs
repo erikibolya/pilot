@@ -323,6 +323,8 @@ async fn start_embedded_brain(
     let brain_config = BrainConfig {
         port: 0,
         provider,
+        fast_provider: config.brain.fast_model.trim().to_string(),
+        adaptive_effort: config.brain.adaptive_effort,
         language: if config.brain.language.trim().is_empty() {
             "cs".to_string()
         } else {

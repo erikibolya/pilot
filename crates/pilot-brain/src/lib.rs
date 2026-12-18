@@ -10,6 +10,7 @@ pub mod automations;
 pub mod knowledge;
 pub mod prompt;
 pub mod providers;
+pub mod routing;
 mod server;
 
 use std::net::SocketAddr;
@@ -21,10 +22,12 @@ pub use prompt::{
     SYSTEM_PROMPT,
 };
 pub use providers::{
-    fake_plan, hosted_services, parse_provider_spec, preflight_provider_with,
-    read_opencode_password, resolve_provider, CompatFamily, FakePlanner, OpenAiCompatPlanner,
-    OpenCodePlanner, PlanBackend, ProviderSpec, DEFAULT_OPENCODE_MODEL,
+    choose_effort_variants, fake_plan, hosted_services, opencode_model_variants,
+    parse_model_variants, parse_provider_spec, preflight_provider_with, read_opencode_password,
+    resolve_provider, CompatFamily, FakePlanner, OpenAiCompatPlanner, OpenCodePlanner,
+    PlanBackend, ProviderSpec, DEFAULT_OPENCODE_MODEL,
 };
+pub use routing::{derive_effort_specs, looks_complex};
 
 /// Brain version reported in `session_created` and `/health`.
 pub const BRAIN_VERSION: &str = "pilot-brain/0.1.0";
@@ -36,6 +39,14 @@ pub struct BrainConfig {
     /// Provider spec: `auto`, `fake:demo`, `opencode:deepseek/deepseek-flash`,
     /// `openai-compatible:<model>`, `ollama:<model>`, `openrouter:<model>`, `deepseek:<model>`.
     pub provider: String,
+    /// Optional explicit fast-tier provider spec (for example
+    /// `opencode:deepseek/deepseek-flash#low`). Empty = derive the lowest
+    /// OpenCode effort variant of the main model when `adaptive_effort` is on.
+    pub fast_provider: String,
+    /// Use the fast tier for simple first turns and escalate to the deep tier
+    /// (`#max`/`#high`) for complex work, open tasks, follow-ups and multi-step
+    /// tasks.
+    pub adaptive_effort: bool,
     pub language: String,
     pub confirm_timeout: Duration,
     pub opencode_url: String,
@@ -57,6 +68,8 @@ impl Default for BrainConfig {
         Self {
             port: 8765,
             provider: "auto".to_string(),
+            fast_provider: String::new(),
+            adaptive_effort: true,
             language: "cs".to_string(),
             confirm_timeout: Duration::from_secs(30),
             opencode_url: "http://127.0.0.1:28894".to_string(),
@@ -112,12 +125,74 @@ pub async fn start_brain(config: BrainConfig) -> Result<BrainHandle, BrainError>
         &config.opencode_password_file,
     )
     .await?;
+    let mut effective_provider = provider;
+    let mut fast_spec: Option<String> = None;
+    if config.adaptive_effort && effective_provider != "fake:demo" {
+        let explicit_fast = config.fast_provider.trim().to_string();
+        if let Ok(ProviderSpec::OpenCode {
+            provider: opencode_provider,
+            model,
+            variant,
+        }) = parse_provider_spec(&effective_provider)
+        {
+            let need_variants = variant.is_none() || explicit_fast.is_empty();
+            let variants = if need_variants {
+                match providers::opencode_model_variants(
+                    &config.opencode_url,
+                    &config.opencode_password_file,
+                    &opencode_provider,
+                    &model,
+                )
+                .await
+                {
+                    Ok(variants) => variants,
+                    Err(error) => {
+                        tracing::debug!(
+                            "OpenCode varianty pro {opencode_provider}/{model} nejdou načíst: {}",
+                            error.message
+                        );
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let (strong, auto_fast) =
+                routing::derive_effort_specs(&effective_provider, true, &variants)?;
+            effective_provider = strong;
+            fast_spec = auto_fast;
+        }
+        if !explicit_fast.is_empty() {
+            let resolved_fast = resolve_provider(
+                &explicit_fast,
+                &config.opencode_url,
+                &config.opencode_password_file,
+            )
+            .await?;
+            if resolved_fast != "fake:demo" {
+                fast_spec = Some(resolved_fast);
+            }
+        }
+    }
+    if fast_spec.as_deref() == Some(effective_provider.as_str())
+        || fast_spec.as_deref() == Some("fake:demo")
+    {
+        fast_spec = None;
+    }
     let backend = providers::create_backend(
-        &provider,
+        &effective_provider,
         &config.opencode_url,
         &config.opencode_password_file,
     )?;
-    server::start(config, provider, backend).await
+    let fast_backend = match fast_spec {
+        Some(spec) => Some(providers::create_backend(
+            &spec,
+            &config.opencode_url,
+            &config.opencode_password_file,
+        )?),
+        None => None,
+    };
+    server::start_with_fast(config, effective_provider, backend, fast_backend).await
 }
 
 pub fn preflight_provider(spec: &str) -> Result<String, BrainError> {

@@ -247,8 +247,13 @@ pub struct BrainConfig {
     pub vision: bool,
     /// Seconds to wait for a confirmation before denying (5..=300); default `30`.
     pub confirm_timeout_secs: u64,
-    /// Optional fast model spec; empty = not configured.
+    /// Optional fast-tier model/effort spec for quick first turns, e.g.
+    /// `opencode:deepseek/deepseek-flash#low`; empty = derive the lowest
+    /// OpenCode effort variant of the main model.
     pub fast_model: String,
+    /// Use adaptive effort routing: start simple tasks on the fast tier and
+    /// escalate complex or multi-step work to the deep tier (`#max`/`#high`).
+    pub adaptive_effort: bool,
     /// OpenAI-compatible API base URL; empty = not configured.
     pub openai_compatible_base_url: String,
     /// Ollama server URL; empty = not configured.
@@ -265,6 +270,7 @@ impl Default for BrainConfig {
             vision: true,
             confirm_timeout_secs: 30,
             fast_model: String::new(),
+            adaptive_effort: true,
             openai_compatible_base_url: String::new(),
             ollama_url: String::new(),
         }
@@ -811,6 +817,7 @@ mod tests {
                 vision: false,
                 confirm_timeout_secs: 45,
                 fast_model: "fast-model".into(),
+                adaptive_effort: false,
                 openai_compatible_base_url: "https://api.example.test/v1".into(),
                 ollama_url: "http://127.0.0.1:11434".into(),
             },
@@ -913,6 +920,7 @@ mod tests {
         assert!(cfg.brain.vision);
         assert_eq!(cfg.brain.confirm_timeout_secs, 30);
         assert_eq!(cfg.brain.fast_model, "");
+        assert!(cfg.brain.adaptive_effort);
         assert_eq!(cfg.brain.openai_compatible_base_url, "");
         assert_eq!(cfg.brain.ollama_url, "");
 

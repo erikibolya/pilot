@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 use crate::automations::{now_epoch, AutomationStore, ScheduleSpec};
 use crate::knowledge::KnowledgeStore;
 use crate::providers::{hosted_services, PlanBackend};
+use crate::routing::looks_complex;
 use crate::{BrainConfig, BrainError, BrainHandle, BRAIN_VERSION};
 
 #[derive(Clone)]
@@ -35,6 +36,8 @@ struct AppState {
     config: Arc<BrainConfig>,
     provider: Arc<String>,
     backend: Arc<dyn PlanBackend>,
+    /// Optional fast model/effort used for simple first turns.
+    fast_backend: Option<Arc<dyn PlanBackend>>,
     hosted: Arc<Vec<String>>,
     sessions: Arc<AtomicU64>,
     knowledge: Arc<Mutex<KnowledgeStore>>,
@@ -140,6 +143,7 @@ impl LiveSignals {
 #[derive(Clone)]
 struct TaskContext {
     backend: Arc<dyn PlanBackend>,
+    fast_backend: Option<Arc<dyn PlanBackend>>,
     session: String,
     task_id: String,
     mode: Mode,
@@ -219,10 +223,20 @@ enum ConfirmOutcome {
 
 // ---------------------------------------------------------------- server startup
 
+#[allow(dead_code)]
 pub(crate) async fn start(
     config: BrainConfig,
     provider: String,
     backend: Arc<dyn PlanBackend>,
+) -> Result<BrainHandle, BrainError> {
+    start_with_fast(config, provider, backend, None).await
+}
+
+pub(crate) async fn start_with_fast(
+    config: BrainConfig,
+    provider: String,
+    backend: Arc<dyn PlanBackend>,
+    fast_backend: Option<Arc<dyn PlanBackend>>,
 ) -> Result<BrainHandle, BrainError> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port))
         .await
@@ -235,7 +249,14 @@ pub(crate) async fn start(
     let addr: SocketAddr = listener.local_addr().map_err(|error| {
         BrainError::msg(format!("Nepodařilo se zjistit adresu serveru: {error}"))
     })?;
-    let hosted = hosted_services(&provider);
+    let mut hosted = hosted_services(&provider);
+    if let Some(fast) = &fast_backend {
+        for service in hosted_services(&fast.name()) {
+            if !hosted.contains(&service) {
+                hosted.push(service);
+            }
+        }
+    }
     let knowledge = Arc::new(Mutex::new(KnowledgeStore::open(
         config.knowledge_path.clone(),
     )));
@@ -246,6 +267,7 @@ pub(crate) async fn start(
         config: Arc::new(config),
         provider: Arc::new(provider.clone()),
         backend,
+        fast_backend,
         hosted: Arc::new(hosted),
         sessions: Arc::new(AtomicU64::new(0)),
         knowledge,
@@ -750,6 +772,7 @@ async fn handle_client_message(
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let context = TaskContext {
                 backend: state.backend.clone(),
+                fast_backend: state.fast_backend.clone(),
                 session: meta.id.clone(),
                 task_id: task_id.clone(),
                 mode: effective_mode,
@@ -944,6 +967,8 @@ async fn run_task(
             "instruction": &instruction,
             "mode": format!("{:?}", context.mode),
             "provider": context.backend.name(),
+            "fast_provider": context.fast_backend.as_ref().map(|backend| backend.name()),
+            "adaptive_effort": context.fast_backend.is_some(),
             "demo_dry_run_only": context.demo_dry_run_only,
             "active_app": &request.active_app,
             "app_notes": &request.app_notes,
@@ -966,6 +991,22 @@ async fn run_task(
     let mut instant_script = instant;
     let mut invalid_retries: usize = 0;
     const MAX_FOLLOWUPS: usize = 10;
+
+    // Adaptive effort routing: simple tasks start on the fast tier for a quick
+    // response; clearly complex tasks, open tasks and follow-ups go straight to
+    // the deep tier. A fast turn that needs another turn escalates for the
+    // remainder of the task.
+    let adaptive = context.fast_backend.is_some();
+    let initial_tasks_summary = {
+        let store = context.tasks.lock().await;
+        render_tasks(&store)
+    };
+    let mut escalated = !adaptive
+        || looks_complex(
+            &request.instruction,
+            !initial_tasks_summary.trim().is_empty(),
+            &request.user_followups,
+        );
 
     let trim_followups = |followups: &mut Vec<String>| {
         if followups.len() > MAX_FOLLOWUPS {
@@ -1023,6 +1064,24 @@ async fn run_task(
             };
             let frames = context.frames.lock().await.clone();
 
+            let use_strong = !adaptive || escalated;
+            let (active_backend, tier) = if adaptive {
+                if use_strong {
+                    (context.backend.clone(), "deep")
+                } else {
+                    (
+                        context
+                            .fast_backend
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or_else(|| context.backend.clone()),
+                        "fast",
+                    )
+                }
+            } else {
+                (context.backend.clone(), "single")
+            };
+
             let mut turn_source = "model";
             let mut stream: PlanStream = match instant_script.take() {
                 Some(script) => {
@@ -1052,6 +1111,9 @@ async fn run_task(
                         serde_json::json!({
                             "turn": turn_index + 1,
                             "source": "model",
+                            "tier": tier,
+                            "tier_provider": active_backend.name(),
+                            "escalated": escalated,
                             "instruction": &turn_request.instruction,
                             "previous_outcomes": &turn_request.previous_outcomes,
                             "user_followups": &turn_request.user_followups,
@@ -1074,9 +1136,7 @@ async fn run_task(
                             "prompt": &prompt,
                         }),
                     );
-                    context
-                        .backend
-                        .plan_turn(turn_request, elements, tasks_summary, frames)
+                    active_backend.plan_turn(turn_request, elements, tasks_summary, frames)
                 }
             };
             let mut dispatched: Vec<(String, String)> = Vec::new();
@@ -1227,6 +1287,22 @@ async fn run_task(
             };
             if !wait_for_next_turn {
                 break 'turns turn_outcome;
+            }
+            if adaptive && tier == "fast" {
+                escalated = true;
+                context.trace(
+                    "tier_escalate",
+                    serde_json::json!({
+                        "turn": turn_index + 1,
+                        "from": active_backend.name(),
+                        "to": context.backend.name(),
+                        "reason": if parse_retry { "parse_retry" } else { "task_continues" },
+                    }),
+                );
+                context.log(
+                    "info",
+                    "Rychlý model potřebuje další krok – přepínám na hlubší úroveň.",
+                );
             }
             if parse_retry {
                 invalid_retries += 1;
@@ -1913,6 +1989,7 @@ mod tests {
             debug_trace: false,
             knowledge_path: None,
             automations_path: None,
+            ..BrainConfig::default()
         };
         let counting = Arc::new(CountingBackend::default());
         let backend: Arc<dyn PlanBackend> = counting.clone();
@@ -2162,6 +2239,126 @@ mod tests {
             other => panic!("expected session_created, got {other:?}"),
         };
         (handle, ws, session, backend)
+    }
+
+    async fn start_scripted_pair(
+        fast_scripts: &[&str],
+        deep_scripts: &[&str],
+    ) -> (
+        BrainHandle,
+        TestWs,
+        String,
+        Arc<ScriptedBackend>,
+        Arc<ScriptedBackend>,
+    ) {
+        let fast = Arc::new(ScriptedBackend::new(fast_scripts));
+        let deep = Arc::new(ScriptedBackend::new(deep_scripts));
+        let fast_dyn: Arc<dyn PlanBackend> = fast.clone();
+        let deep_dyn: Arc<dyn PlanBackend> = deep.clone();
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:scripted".to_string(),
+            ..Default::default()
+        };
+        let handle = start_with_fast(config, "test:scripted".to_string(), deep_dyn, Some(fast_dyn))
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode: Mode::DryRun,
+                private_app: None,
+                language: Some("cs".to_string()),
+                autonomy: None,
+                app_notes: Vec::new(),
+                active_app: None,
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+        (handle, ws, session, fast, deep)
+    }
+
+    #[tokio::test]
+    async fn adaptive_effort_uses_fast_for_simple_and_deep_for_complex_tasks() {
+        let (mut handle, mut ws, session, fast, deep) = start_scripted_pair(
+            &["done \"Rychle\"\n", "done \"Rychle2\"\n"],
+            &["done \"Hloubka\"\n"],
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Ahoj".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Rychle");
+        assert_eq!(fast.calls().len(), 1, "simple task starts on the fast tier");
+        assert_eq!(deep.calls().len(), 0, "deep tier stays unused for simple task");
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Objednej jízdenku do Brna".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Hloubka");
+        assert_eq!(fast.calls().len(), 1, "complex task skips the fast tier");
+        assert_eq!(deep.calls().len(), 1, "complex task goes straight to deep");
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn adaptive_effort_escalates_after_invalid_fast_turn() {
+        let (mut handle, mut ws, session, fast, deep) = start_scripted_pair(
+            &["Toto je próza, ne příkaz.\n"],
+            &["done \"Opraveno\"\n"],
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Ahoj".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Opraveno");
+        assert_eq!(fast.calls().len(), 1, "first turn runs on the fast tier");
+        assert_eq!(
+            deep.calls().len(),
+            1,
+            "invalid fast reply escalates the retry to the deep tier"
+        );
+        let context = deep.calls()[0].request.previous_outcomes.join("\n");
+        assert!(context.contains("CHYBA PŘEDCHOZÍ ODPOVĚDI"), "{context}");
+
+        drop(ws);
+        handle.shutdown();
     }
 
     async fn wait_for_commands(ws: &mut TestWs) -> Vec<CommandLine> {

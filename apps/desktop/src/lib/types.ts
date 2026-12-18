@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.14";
+export const APP_VERSION = "0.2.15";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -91,6 +91,7 @@ export interface BrainConfig {
   vision: boolean;
   confirm_timeout_secs: number;
   fast_model: string;
+  adaptive_effort: boolean;
   openai_compatible_base_url: string;
   ollama_url: string;
 }

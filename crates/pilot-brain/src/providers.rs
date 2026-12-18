@@ -78,7 +78,13 @@ fn host_of(url: &str) -> String {
 pub enum ProviderSpec {
     Auto,
     FakeDemo,
-    OpenCode { provider: String, model: String },
+    /// OpenCode model, optionally with a reasoning-effort variant
+    /// (`opencode:provider/model#low`, `#high`, `#max`, …).
+    OpenCode {
+        provider: String,
+        model: String,
+        variant: Option<String>,
+    },
     OpenAiCompatible { model: String },
     Ollama { model: String },
     OpenRouter { model: String },
@@ -92,9 +98,14 @@ impl ProviderSpec {
         match self {
             ProviderSpec::Auto => "auto".to_string(),
             ProviderSpec::FakeDemo => "fake:demo".to_string(),
-            ProviderSpec::OpenCode { provider, model } => {
-                format!("opencode:{provider}/{model}")
-            }
+            ProviderSpec::OpenCode {
+                provider,
+                model,
+                variant,
+            } => match variant {
+                Some(variant) => format!("opencode:{provider}/{model}#{variant}"),
+                None => format!("opencode:{provider}/{model}"),
+            },
             ProviderSpec::OpenAiCompatible { model } => {
                 format!("openai-compatible:{model}")
             }
@@ -130,23 +141,40 @@ pub fn parse_provider_spec(spec: &str) -> Result<ProviderSpec, BrainError> {
     }
     if let Some(rest) = trimmed.strip_prefix("opencode:") {
         let rest = rest.trim();
-        let Some((provider, model)) = rest.split_once('/') else {
+        let Some((provider, model_and_variant)) = rest.split_once('/') else {
             return Err(BrainError::msg(format!(
-                "Provider opencode potřebuje tvar opencode:<provider>/<model>, např. \
-                 opencode:deepseek/deepseek-flash (dostal jsem `{trimmed}`)."
+                "Provider opencode potřebuje tvar opencode:<provider>/<model>[#variant], např. \
+                 opencode:deepseek/deepseek-flash#low (dostal jsem `{trimmed}`)."
             )));
         };
         let provider = provider.trim();
-        let model = model.trim();
-        if provider.is_empty() || model.is_empty() {
+        let (model, variant) = match model_and_variant.split_once('#') {
+            Some((model, variant)) => {
+                let variant = variant.trim();
+                if variant.is_empty() || variant.contains('#') {
+                    return Err(BrainError::msg(format!(
+                        "Neplatný variant effortu v `{trimmed}`. Použij opencode:<provider>/<model>#<variant>, \
+                         např. opencode:deepseek/deepseek-flash#low."
+                    )));
+                }
+                (model.trim(), Some(variant.to_string()))
+            }
+            None => (model_and_variant.trim(), None),
+        };
+        if provider.is_empty()
+            || provider.contains('#')
+            || model.is_empty()
+            || model.contains('#')
+        {
             return Err(BrainError::msg(format!(
                 "Provider opencode potřebuje neprázdné <provider> i <model>, např. \
-                 opencode:deepseek/deepseek-flash (dostal jsem `{trimmed}`)."
+                 opencode:deepseek/deepseek-flash#low (dostal jsem `{trimmed}`)."
             )));
         }
         return Ok(ProviderSpec::OpenCode {
             provider: provider.to_string(),
             model: model.to_string(),
+            variant,
         });
     }
 
@@ -413,6 +441,7 @@ pub struct OpenCodePlanner {
     spec: String,
     provider_id: String,
     model_id: String,
+    variant: Option<String>,
     url: String,
     password_file: PathBuf,
     client: reqwest::Client,
@@ -431,11 +460,26 @@ impl OpenCodePlanner {
             spec: format!("opencode:{provider_id}/{model_id}"),
             provider_id: provider_id.to_string(),
             model_id: model_id.to_string(),
+            variant: None,
             url: url.trim_end_matches('/').to_string(),
             password_file,
             client,
             vision_timeout: Duration::from_secs(90),
         }
+    }
+
+    /// Select a reasoning-effort variant (`low`, `high`, `max`, …) for every
+    /// request, including vision sessions.
+    pub fn with_variant(mut self, variant: Option<String>) -> Self {
+        self.variant = variant.clone();
+        self.spec = match variant {
+            Some(variant) => format!(
+                "opencode:{}/{}#{variant}",
+                self.provider_id, self.model_id
+            ),
+            None => format!("opencode:{}/{}", self.provider_id, self.model_id),
+        };
+        self
     }
 
     /// Override how long vision turns wait for the model's reply (default 90 s).
@@ -450,13 +494,14 @@ impl OpenCodePlanner {
         let password_file = self.password_file.clone();
         let provider_id = self.provider_id.clone();
         let model_id = self.model_id.clone();
+        let variant = self.variant.clone();
         let client = self.client.clone();
 
         let future = async move {
             let password = read_opencode_password(&password_file)?;
             let body = json!({
                 "prompt": prompt,
-                "model": { "providerID": provider_id, "id": model_id },
+                "model": opencode_model_json(&provider_id, &model_id, variant.as_deref()),
             });
             let response = client
                 .post(&endpoint)
@@ -498,6 +543,7 @@ impl OpenCodePlanner {
         let password_file = self.password_file.clone();
         let provider_id = self.provider_id.clone();
         let model_id = self.model_id.clone();
+        let variant = self.variant.clone();
         let client = self.client.clone();
         let poll_interval = Duration::from_millis(150);
         let timeout = self.vision_timeout;
@@ -569,7 +615,7 @@ impl OpenCodePlanner {
             let session_url = format!("{base}/api/session");
             let create_body = json!({
                 "title": "Pilot vision",
-                "model": { "providerID": provider_id, "id": model_id },
+                "model": opencode_model_json(&provider_id, &model_id, variant.as_deref()),
             });
             let response = client
                 .post(&session_url)
@@ -677,6 +723,118 @@ impl OpenCodePlanner {
 
         Box::pin(stream::once(future))
     }
+}
+
+/// JSON model reference accepted by OpenCode (`generate/text` and session
+/// create/prompt-switch). The optional `variant` picks the reasoning effort
+/// (for example `none`, `low`, `high`, `max`).
+fn opencode_model_json(provider_id: &str, model_id: &str, variant: Option<&str>) -> Value {
+    let mut model = json!({ "providerID": provider_id, "id": model_id });
+    if let Some(variant) = variant.map(str::trim).filter(|variant| !variant.is_empty()) {
+        model["variant"] = Value::String(variant.to_string());
+    }
+    model
+}
+
+/// Extract the available reasoning-effort variant ids for one OpenCode model
+/// from a `/api/model` payload.
+pub fn parse_model_variants(payload: &Value, provider_id: &str, model_id: &str) -> Vec<String> {
+    let items = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let Some(model) = items.iter().find(|item| {
+        let item_provider = item
+            .get("providerID")
+            .or_else(|| item.get("providerId"))
+            .and_then(Value::as_str);
+        let item_model = item
+            .get("modelID")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str);
+        item_provider == Some(provider_id) && item_model == Some(model_id)
+    }) else {
+        return Vec::new();
+    };
+    let mut variants: Vec<String> = model
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|variant| variant.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    variants.dedup();
+    variants
+}
+
+/// Pick the fast and deep reasoning-effort variants available for a model:
+/// fast prefers `low` then `none`, deep prefers `max` then `high`. Returns
+/// `(fast, deep)`; either side is `None` when the model has no matching variant.
+pub fn choose_effort_variants(variants: &[String]) -> (Option<String>, Option<String>) {
+    let find = |preferred: &[&str]| {
+        preferred.iter().find_map(|wanted| {
+            variants
+                .iter()
+                .find(|variant| variant.eq_ignore_ascii_case(wanted))
+                .cloned()
+        })
+    };
+    let fast = find(&["low", "none", "minimal"]);
+    let deep = find(&["max", "high"]);
+    match (fast, deep) {
+        (Some(fast), Some(deep)) if fast.eq_ignore_ascii_case(&deep) => (None, Some(deep)),
+        other => other,
+    }
+}
+
+/// Read the available variants for one model from the local OpenCode service.
+/// Returns an empty list when the model is unknown or lists no variants.
+pub async fn opencode_model_variants(
+    opencode_url: &str,
+    password_file: &Path,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Vec<String>, PlannerError> {
+    let password = read_opencode_password(password_file)?;
+    let base = opencode_url.trim_end_matches('/');
+    let url = format!("{base}/api/model");
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .no_proxy()
+        .build()
+        .map_err(|error| PlannerError::new("opencode_unreachable", error.to_string()))?;
+    let response = client
+        .get(&url)
+        .basic_auth("opencode", Some(password))
+        .send()
+        .await
+        .map_err(|error| opencode_unreachable(base, &error))?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| {
+        PlannerError::new(
+            "opencode_unreachable",
+            format!("OpenCode na {base} přerušil spojení: {error}"),
+        )
+    })?;
+    if !status.is_success() {
+        return Err(opencode_http_error(status.as_u16(), &text));
+    }
+    let payload: Value = serde_json::from_str(&text).map_err(|error| {
+        PlannerError::new(
+            "model_error",
+            format!("OpenCode vrátil neplatný seznam modelů: {error}"),
+        )
+    })?;
+    Ok(parse_model_variants(&payload, provider_id, model_id))
 }
 
 fn opencode_unreachable(base: &str, error: &reqwest::Error) -> PlannerError {
@@ -1245,12 +1403,19 @@ pub fn create_backend(
 ) -> Result<Arc<dyn PlanBackend>, BrainError> {
     match parse_provider_spec(spec)? {
         ProviderSpec::FakeDemo => Ok(Arc::new(FakePlanner)),
-        ProviderSpec::OpenCode { provider, model } => Ok(Arc::new(OpenCodePlanner::new(
-            opencode_url,
-            opencode_password_file.to_path_buf(),
-            &provider,
-            &model,
-        ))),
+        ProviderSpec::OpenCode {
+            provider,
+            model,
+            variant,
+        } => Ok(Arc::new(
+            OpenCodePlanner::new(
+                opencode_url,
+                opencode_password_file.to_path_buf(),
+                &provider,
+                &model,
+            )
+            .with_variant(variant),
+        )),
         ProviderSpec::OpenAiCompatible { model } => Ok(Arc::new(OpenAiCompatPlanner::new(
             CompatFamily::OpenAiCompatible,
             &model,
@@ -1356,7 +1521,11 @@ pub fn preflight_provider_with(
             }
         }
         ProviderSpec::FakeDemo => Ok("fake:demo (offline demo)".to_string()),
-        ProviderSpec::OpenCode { provider, model } => {
+        ProviderSpec::OpenCode {
+            provider,
+            model,
+            variant,
+        } => {
             read_opencode_password(password_file)
                 .map_err(|error| BrainError::msg(error.message))?;
             tcp_reachable(opencode_url).map_err(|error| {
@@ -1364,8 +1533,11 @@ pub fn preflight_provider_with(
                     "{error} Zkontroluj, že běží desktopová aplikace OpenCode."
                 ))
             })?;
+            let variant_suffix = variant
+                .map(|variant| format!("#{variant}"))
+                .unwrap_or_default();
             Ok(format!(
-                "opencode:{provider}/{model} (OpenCode na {opencode_url} je dostupné, přihlášení z {} je v pořádku)",
+                "opencode:{provider}/{model}{variant_suffix} (OpenCode na {opencode_url} je dostupné, přihlášení z {} je v pořádku)",
                 password_file.display()
             ))
         }
@@ -1466,15 +1638,38 @@ mod tests {
             parse_provider_spec("opencode:deepseek/deepseek-flash").unwrap(),
             ProviderSpec::OpenCode {
                 provider: "deepseek".into(),
-                model: "deepseek-flash".into()
+                model: "deepseek-flash".into(),
+                variant: None
+            }
+        );
+        assert_eq!(
+            parse_provider_spec("opencode:deepseek/deepseek-flash#low")
+                .unwrap()
+                .canonical(),
+            "opencode:deepseek/deepseek-flash#low"
+        );
+        assert_eq!(
+            parse_provider_spec("opencode:deepseek/deepseek-flash#max").unwrap(),
+            ProviderSpec::OpenCode {
+                provider: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                variant: Some("max".into())
             }
         );
         assert_eq!(
             parse_provider_spec("opencode:openrouter/anthropic/claude-3.5").unwrap(),
             ProviderSpec::OpenCode {
                 provider: "openrouter".into(),
-                model: "anthropic/claude-3.5".into()
+                model: "anthropic/claude-3.5".into(),
+                variant: None
             }
+        );
+        // A `#variant` suffix works even when the model id itself has slashes.
+        assert_eq!(
+            parse_provider_spec("opencode:openrouter/anthropic/claude-3.5#high")
+                .unwrap()
+                .canonical(),
+            "opencode:openrouter/anthropic/claude-3.5#high"
         );
         assert_eq!(
             parse_provider_spec("ollama:qwen3:8b").unwrap(),
@@ -1507,6 +1702,77 @@ mod tests {
     }
 
     #[test]
+    fn opencode_model_json_includes_optional_variant() {
+        assert_eq!(
+            opencode_model_json("deepseek", "deepseek-flash", None),
+            json!({ "providerID": "deepseek", "id": "deepseek-flash" })
+        );
+        assert_eq!(
+            opencode_model_json("deepseek", "deepseek-flash", Some("max")),
+            json!({
+                "providerID": "deepseek",
+                "id": "deepseek-flash",
+                "variant": "max"
+            })
+        );
+        assert_eq!(
+            opencode_model_json("deepseek", "deepseek-flash", Some("  ")),
+            json!({ "providerID": "deepseek", "id": "deepseek-flash" })
+        );
+        // The variant changes the canonical planner name (visible in traces).
+        let planner = OpenCodePlanner::new(
+            "http://127.0.0.1:1",
+            PathBuf::from("missing.json"),
+            "deepseek",
+            "deepseek-flash",
+        )
+        .with_variant(Some("low".into()));
+        assert_eq!(Planner::name(&planner), "opencode:deepseek/deepseek-flash#low");
+    }
+
+    #[test]
+    fn model_variants_parse_from_opencode_model_list() {
+        let payload = json!({
+            "data": [
+                { "providerID": "deepseek", "id": "other-model", "variants": [] },
+                {
+                    "providerID": "deepseek",
+                    "id": "deepseek-flash",
+                    "modelID": "deepseek-flash",
+                    "variants": [
+                        { "id": "none" },
+                        { "id": "low" },
+                        { "id": "high" },
+                        { "id": "max" }
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            parse_model_variants(&payload, "deepseek", "deepseek-flash"),
+            vec!["none", "low", "high", "max"]
+        );
+        assert!(parse_model_variants(&payload, "deepseek", "missing").is_empty());
+        assert!(parse_model_variants(&json!({}), "deepseek", "deepseek-flash").is_empty());
+
+        assert_eq!(
+            choose_effort_variants(&["none".into(), "low".into(), "high".into(), "max".into()]),
+            (Some("low".into()), Some("max".into()))
+        );
+        // Without `max`/`low`, fall back to the nearest available variant.
+        assert_eq!(
+            choose_effort_variants(&["none".into(), "high".into()]),
+            (Some("none".into()), Some("high".into()))
+        );
+        // No variants -> no derived tiers.
+        assert_eq!(choose_effort_variants(&[]), (None, None));
+        assert_eq!(
+            choose_effort_variants(&["high".into()]),
+            (None, Some("high".into()))
+        );
+    }
+
+    #[test]
     fn provider_specs_reject_bad_input() {
         for bad in [
             "",
@@ -1516,6 +1782,9 @@ mod tests {
             "opencode:deepseek",
             "opencode:/model",
             "opencode:provider/",
+            "opencode:provider/model#",
+            "opencode:provider/model#low#max",
+            "opencode:provider#x/model",
             "ollama:",
             "openai:",
             "unknown:model",

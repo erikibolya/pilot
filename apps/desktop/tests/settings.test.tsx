@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.14").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.15").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -486,6 +486,28 @@ describe("Pilot Settings shell", () => {
     );
     expect(screen.getByLabelText("OpenCode URL")).toBeInTheDocument();
     expect(screen.getByLabelText("OpenCode service.json path")).toBeInTheDocument();
+
+    // Adaptive effort routing: toggle + explicit fast tier persist.
+    const adaptiveSwitch = screen.getByRole("switch", {
+      name: /Adaptive effort \(fast start/,
+    });
+    expect(adaptiveSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(adaptiveSwitch);
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.brain.adaptive_effort).toBe(false);
+    });
+    fireEvent.click(adaptiveSwitch);
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.brain.adaptive_effort).toBe(true);
+    });
+    fireEvent.change(screen.getByLabelText("Fast model / effort (optional)"), {
+      target: { value: "opencode:deepseek/deepseek-flash#low" },
+    });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.brain.fast_model).toBe(
+        "opencode:deepseek/deepseek-flash#low",
+      );
+    });
 
     // Ollama and fake:demo need no API key.
     fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "ollama" } });

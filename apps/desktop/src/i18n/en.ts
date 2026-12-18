@@ -404,7 +404,7 @@ export const en = {
     },
     model: {
       label: "Model",
-      hint: "Use the provider/model form shown in the examples below.",
+      hint: "Use the provider/model form shown in the examples; OpenCode accepts an effort variant suffix such as #low, #high or #max.",
     },
     spec: {
       label: "Saved provider string",
@@ -515,9 +515,15 @@ export const en = {
       value: "{value} s",
     },
     fastModel: {
-      label: "Fast model",
-      description: "Reserved for future fast routing (stored only; not used yet).",
-      placeholder: "e.g. deepseek/deepseek-flash",
+      label: "Fast model / effort (optional)",
+      description:
+        "Model or effort for the quick first turn (e.g. opencode:deepseek/deepseek-flash#low). Empty = the same OpenCode model at its lowest effort; complex tasks switch to the main model at max/high effort.",
+      placeholder: "e.g. opencode:deepseek/deepseek-flash#low",
+    },
+    adaptive: {
+      title: "Adaptive effort (fast start → deeper thinking)",
+      description:
+        "Simple requests start on a fast model or low effort for quick response. Complex tasks, open tasks, follow-ups and multi-step work escalate to the main model at higher effort (max/high).",
     },
     test: {
       button: "Test connection",

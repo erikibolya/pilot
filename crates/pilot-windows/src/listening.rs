@@ -88,8 +88,8 @@ pub enum ListeningAction {
     ToggleMute,
     /// Pause running work, or Play to resume the paused task/listening.
     TogglePause,
-    /// Idle: pause listening (like Pause). Paused: turn Pilot fully off until
-    /// restarted from the tray. Disabled while Pilot is working.
+    /// Idle or paused: turn Pilot fully off until restarted from the tray.
+    /// Disabled while Pilot is working (pause first).
     Stop,
 }
 
@@ -370,8 +370,8 @@ pub(crate) enum ListeningControl {
     /// Pause running work while working, Play/resume while paused; disabled
     /// while idle listening.
     TogglePause,
-    /// Pause idle listening, or turn Pilot fully off while paused; disabled
-    /// while working (pause first).
+    /// Turn Pilot fully off in idle and paused states; disabled while working
+    /// (pause first).
     Stop,
 }
 

@@ -612,6 +612,62 @@ fn hide_task_panel(task_panel: &Option<TaskPanel>) {
     }
 }
 
+/// What the Stop control does depending on Pilot's current phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopBehavior {
+    /// Idle/listening: Stop turns Pilot fully off immediately (no paused step).
+    TurnOff,
+    /// Paused: Stop turns Pilot fully off until restarted from the tray.
+    TurnOffFromPaused,
+    /// Working: Stop is disabled (pause first); actions are ignored.
+    Ignored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayPhase {
+    Listening,
+    Working,
+    Paused,
+}
+
+fn stop_behavior(phase: OverlayPhase) -> StopBehavior {
+    match phase {
+        OverlayPhase::Listening => StopBehavior::TurnOff,
+        OverlayPhase::Paused => StopBehavior::TurnOffFromPaused,
+        OverlayPhase::Working => StopBehavior::Ignored,
+    }
+}
+
+/// Fully turns Pilot off from the overlay: stops listening, hides the pill,
+/// control frame and paused-task card, cancels a pending confirmation and
+/// updates the status so the tray shows "Resume Listening". Scheduled
+/// automations stay suspended (`stopped` in the voice loop) until restarted.
+#[allow(clippy::too_many_arguments)]
+fn turn_pilot_off(
+    app: &AppHandle,
+    listening_overlay: &Option<ListeningOverlay>,
+    task_panel: &Option<TaskPanel>,
+    control_frame: &Option<Arc<ControlFrame>>,
+    confirm_bar: &Option<Arc<ConfirmBar>>,
+) {
+    hide_task_panel(task_panel);
+    set_listening_external(app, false);
+    if let Some(overlay) = listening_overlay {
+        overlay.hide();
+    }
+    if let Some(frame) = control_frame {
+        frame.hide();
+    }
+    if let Some(bar) = confirm_bar {
+        bar.cancel();
+    }
+    let snapshot = {
+        let state = app.state::<AppState>();
+        state.set_detail("Stopped — start Pilot again from the tray")
+    };
+    state::emit_status(app, &snapshot);
+}
+
 struct McpRuntime {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<()>,
@@ -2234,27 +2290,22 @@ async fn voice_loop(app: AppHandle) {
                                 }
                             }
                         }
-                        ListeningAction::Stop if !stopped => {
+                        ListeningAction::Stop
+                            if !stopped
+                                && stop_behavior(OverlayPhase::Paused)
+                                    == StopBehavior::TurnOffFromPaused =>
+                        {
                             stopped = true;
                             paused_overlay = false;
                             paused_work = None;
                             pending_resume = None;
-                            hide_task_panel(&task_panel);
-                            set_listening_external(&app, false);
-                            if let Some(overlay) = &listening_overlay {
-                                overlay.hide();
-                            }
-                            if let Some(frame) = &control_frame {
-                                frame.hide();
-                            }
-                            if let Some(bar) = &confirm_bar {
-                                bar.cancel();
-                            }
-                            let snapshot = {
-                                let state = app.state::<AppState>();
-                                state.set_detail("Stopped — start Pilot again from the tray")
-                            };
-                            state::emit_status(&app, &snapshot);
+                            turn_pilot_off(
+                                &app,
+                                &listening_overlay,
+                                &task_panel,
+                                &control_frame,
+                                &confirm_bar,
+                            );
                         }
                         ListeningAction::ToggleMute => {
                             let muted = app.state::<AppState>().toggle_muted();
@@ -2444,13 +2495,23 @@ async fn voice_loop(app: AppHandle) {
                                     }
                                 }
                             }
-                            ListeningAction::Stop => {
-                                // In idle/listening the Stop slot behaves like
-                                // pause: stop listening and show Play (a second
-                                // Stop from the paused overlay turns Pilot off).
-                                set_listening_external(&app, false);
-                                show_paused_overlay(&app, &listening_overlay, &task_panel, None);
-                                paused_overlay = true;
+                            ListeningAction::Stop
+                                if stop_behavior(OverlayPhase::Listening)
+                                    == StopBehavior::TurnOff =>
+                            {
+                                // Idle Stop turns Pilot fully off immediately;
+                                // restart happens from the tray icon.
+                                stopped = true;
+                                paused_overlay = false;
+                                paused_work = None;
+                                pending_resume = None;
+                                turn_pilot_off(
+                                    &app,
+                                    &listening_overlay,
+                                    &task_panel,
+                                    &control_frame,
+                                    &confirm_bar,
+                                );
                                 pause_here = true;
                             }
                             _ => {}
@@ -2463,7 +2524,8 @@ async fn voice_loop(app: AppHandle) {
             }
             if !paused_overlay {
                 let state = app.state::<AppState>();
-                if !state.is_listening()
+                if !stopped
+                    && !state.is_listening()
                     && !state.is_exiting()
                     && !state.stt_test_requested()
                     && !state.overlay_editor_active()
@@ -2637,16 +2699,28 @@ async fn voice_loop(app: AppHandle) {
                     match action {
                         // Pause is disabled while idle/listening.
                         ListeningAction::TogglePause => {}
-                        ListeningAction::Stop => {
-                            // In idle/listening the Stop slot acts like pause:
-                            // stop listening and show Play + Stop (a second
-                            // Stop turns Pilot fully off).
-                            set_listening_external(&app, false);
-                            show_paused_overlay(&app, &listening_overlay, &task_panel, None);
-                            paused_overlay = true;
-                            paused_via_overlay = true;
+                        ListeningAction::Stop
+                            if stop_behavior(OverlayPhase::Listening)
+                                == StopBehavior::TurnOff =>
+                        {
+                            // Idle Stop turns Pilot fully off immediately;
+                            // restart happens from the tray icon.
+                            stopped = true;
+                            paused_overlay = false;
+                            paused_work = None;
+                            pending_resume = None;
+                            turn_pilot_off(
+                                &app,
+                                &listening_overlay,
+                                &task_panel,
+                                &control_frame,
+                                &confirm_bar,
+                            );
                             manual_stop = true;
                         }
+                        // Stop is never ignored in idle/listening; the guarded
+                        // arm above always matches. Keep this for exhaustiveness.
+                        ListeningAction::Stop => {}
                         ListeningAction::ToggleMute => {
                             let muted = app.state::<AppState>().toggle_muted();
                             if let Some(overlay) = &listening_overlay {
@@ -3131,6 +3205,9 @@ async fn voice_loop(app: AppHandle) {
                             while let Ok(action) = receiver.try_recv() {
                                 match action {
                                     // Stop is disabled while working (pause first).
+                                    ListeningAction::Stop
+                                        if stop_behavior(OverlayPhase::Working)
+                                            == StopBehavior::Ignored => {}
                                     ListeningAction::Stop => {}
                                     ListeningAction::TogglePause => {
                                         pause_now = true;
@@ -3245,6 +3322,21 @@ mod tests {
         assert_eq!(parse_hex_color("#fff"), None);
         assert_eq!(parse_hex_color("#gggggg"), None);
         assert_eq!(parse_hex_color("red"), None);
+    }
+
+    #[test]
+    fn stop_is_full_shutdown_in_idle_and_paused_and_ignored_while_working() {
+        // Regression: idle Stop used to enter the paused overlay ("pause");
+        // it must turn Pilot fully off immediately, exactly like paused Stop.
+        assert_eq!(
+            stop_behavior(OverlayPhase::Listening),
+            StopBehavior::TurnOff
+        );
+        assert_eq!(
+            stop_behavior(OverlayPhase::Paused),
+            StopBehavior::TurnOffFromPaused
+        );
+        assert_eq!(stop_behavior(OverlayPhase::Working), StopBehavior::Ignored);
     }
 
     #[test]

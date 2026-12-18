@@ -818,6 +818,7 @@ mod tests {
                 level: 3,
                 allow_passwords: true,
                 allow_payments: false,
+                allow_terminal: false,
                 allow_send_without_confirm: true,
                 per_app_notes: vec![AppNote {
                     app: "explorer".into(),

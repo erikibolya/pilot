@@ -102,6 +102,10 @@ pub struct AutonomyConfig {
     pub allow_passwords: bool,
     /// Explicit opt-in allowing payments (level == Full).
     pub allow_payments: bool,
+    /// Explicit opt-in allowing terminal/shell/script launches without
+    /// confirmation (level == Full).
+    #[serde(default)]
+    pub allow_terminal: bool,
     /// Send without confirmation; enabled by the level (>= Independent).
     pub allow_send_without_confirm: bool,
     /// Free-form notes attached to specific applications.
@@ -114,6 +118,7 @@ impl Default for AutonomyConfig {
             level: AutonomyLevel::Cautious.as_u8(),
             allow_passwords: false,
             allow_payments: false,
+            allow_terminal: false,
             allow_send_without_confirm: false,
             per_app_notes: Vec::new(),
         }
@@ -146,6 +151,9 @@ pub struct AutonomyPolicy {
     pub allow_passwords: bool,
     /// Whether payments are allowed (level == `Full` and explicit opt-in).
     pub allow_payments: bool,
+    /// Whether terminal/shell/script launches are allowed without confirmation
+    /// (level == `Full` and explicit opt-in).
+    pub allow_terminal: bool,
 }
 
 impl PilotConfig {
@@ -168,6 +176,7 @@ impl PilotConfig {
             allow_passwords: level.as_u8() >= AutonomyLevel::Independent.as_u8()
                 && self.autonomy.allow_passwords,
             allow_payments: level == AutonomyLevel::Full && self.autonomy.allow_payments,
+            allow_terminal: level == AutonomyLevel::Full && self.autonomy.allow_terminal,
         }
     }
 }
@@ -225,6 +234,7 @@ mod tests {
         assert_eq!(autonomy.level, 2);
         assert!(!autonomy.allow_passwords);
         assert!(!autonomy.allow_payments);
+        assert!(!autonomy.allow_terminal);
         assert!(!autonomy.allow_send_without_confirm);
         assert!(autonomy.per_app_notes.is_empty());
         assert_eq!(PilotConfig::default().autonomy, autonomy);
@@ -236,6 +246,7 @@ mod tests {
             level: 3,
             allow_passwords: true,
             allow_payments: false,
+            allow_terminal: false,
             allow_send_without_confirm: true,
             per_app_notes: vec![
                 AppNote { app: "explorer".into(), note: "Nemazat soubory".into() },
@@ -286,6 +297,7 @@ mod tests {
             );
             assert!(!policy.allow_passwords, "level {raw} passwords off");
             assert!(!policy.allow_payments, "level {raw} payments off");
+            assert!(!policy.allow_terminal, "level {raw} terminal off");
         }
     }
 
@@ -313,6 +325,20 @@ mod tests {
                 let policy = config.autonomy_policy();
                 let expected = opt_in && level == 4;
                 assert_eq!(policy.allow_payments, expected, "level {level}, opt_in {opt_in}");
+            }
+        }
+    }
+
+    #[test]
+    fn autonomy_policy_terminal_requires_full_level_and_opt_in() {
+        for level in 0..=4u8 {
+            for opt_in in [false, true] {
+                let mut config = default_config();
+                config.autonomy.level = level;
+                config.autonomy.allow_terminal = opt_in;
+                let policy = config.autonomy_policy();
+                let expected = opt_in && level == 4;
+                assert_eq!(policy.allow_terminal, expected, "level {level}, opt_in {opt_in}");
             }
         }
     }

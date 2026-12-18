@@ -50,6 +50,11 @@ Pravidla:
 - Do polí s heslem nezasahuj.
 - Řetězce dávej do uvozovek; uvozovku uvnitř escapuj jako \" a nepoužívej skutečné nové řádky.
 - Rizikové akce (mazání, odeslání, zavření, platba, …) bezpečnostní brána před provedením ještě potvrdí uživatelem. Ty je navrhni normálně a neřeš potvrzování sám.
+- Jednej samostatně a dotáhni úkol celý. Když je potřeba mezikrok (přidat cestujícího, vyplnit formulář, přihlásit se, něco dohledat nebo ověřit), udělej ho hned sám, nečekej, až tě o to uživatel požádá znovu.
+- Chybějící informace, které lze zjistit z počítače (např. jméno z `git config`, soubor, nastavení aplikace), si zjisti sám. Jakmile je máš, pokračuj v původním úkolu a dokonči ho.
+- Když úkol nemůžeš dokončit, protože skutečně čekáš na údaj od uživatele (osobní údaje, které nejdou nikde zjistit), ulož zbývající krok pomocí `task add "..."` a případně `note "..."` s kontextem. Až údaj dostaneš, pokračuj v tomto otevřeném úkolu.
+- Vždy zkontroluj sekci ÚKOLY. Pokud v ní jsou otevřené úkoly a nová instrukce s nimi souvisí (doplňuje chybějící informaci, říká „pokračuj“, „objednej“, „dokonči to“), naváž na ně a dokonči je. Když při plnění nového požadavku zjistíš informaci, která odblokuje otevřený úkol, dokonči i ten otevřený úkol (pokud uživatel neřekl, ať ho zrušíš).
+- Osobní údaje (jméno, doklad, platební údaje) si nevymýšlej; běžné volby a mezikroky ale řeš sám bez ptaní.
 - Nepřidávej žádné komentáře ani číslování řádků."#;
 
 /// Czech human-readable description of a client mode.
@@ -77,7 +82,7 @@ pub fn autonomy_description(level: u8) -> &'static str {
         1 => "všechny akce potvrzuje uživatel",
         2 => "běžné akce jdou, nevratné akce, platby a hesla se potvrzují",
         3 => "odesílání jen se zapnutým oprávněním (jinak se potvrzuje), mazání a platby se potvrzují",
-        _ => "plná autonomie podle přepínačů – platby a hesla jen se zapnutým oprávněním",
+        _ => "plná autonomie podle přepínačů – platby, hesla a příkazová řádka/terminál jen se zapnutým oprávněním",
     }
 }
 
@@ -177,6 +182,15 @@ pub fn build_user_prompt_with_frames(
         autonomy.level_name(),
         autonomy_description(autonomy.level)
     ));
+    out.push_str(&format!(
+        "Přepínače: hesla {}, platby {}, terminál/skripty {}.\n",
+        if autonomy.can_use_passwords() { "povolena" } else { "zakázána" },
+        if autonomy.can_pay() { "povoleny" } else { "zakázány" },
+        if autonomy.can_use_terminal() { "povoleny" } else { "zakázány" }
+    ));
+    if autonomy.can_use_terminal() {
+        out.push_str("Terminál a skripty můžeš spouštět bez potvrzení (např. `open \"cmd.exe\"`, pak do něj napiš příkaz a potvrď Enterem).\n");
+    }
 
     if let Some(active_app) = request
         .active_app
@@ -250,6 +264,20 @@ pub fn build_user_prompt_with_frames(
     out.push_str("\n--- INSTRUKCE ---\n");
     out.push_str(request.instruction.trim());
     out.push('\n');
+
+    if !request.user_followups.is_empty() {
+        out.push_str("\n--- DODATEČNÉ POKYNY BĚHEM PRÁCE ---\n");
+        out.push_str("Uživatel během tvé práce ještě řekl:\n");
+        for follow in &request.user_followups {
+            let text = follow.trim();
+            if !text.is_empty() {
+                out.push_str(&format!("- {text}\n"));
+            }
+        }
+        out.push_str(
+            "Rozhodni, zda jde o doplnění informací k původnímu úkolu (zapracuj ho a pokračuj v původním plánu), nebo o pokyn přerušit dosavadní práci a dělat něco jiného (zahoď původní plán a začni řešit nový pokyn z aktuálního stavu obrazovky). Podle toho uprav další příkazy.\n",
+        );
+    }
     out
 }
 
@@ -293,6 +321,7 @@ mod tests {
             previous_outcomes: Vec::new(),
             active_app: None,
             app_notes: Vec::new(),
+            user_followups: Vec::new(),
         }
     }
 
@@ -455,6 +484,22 @@ mod tests {
         };
         let clamped = build_prompt(&req, &[], "", Mode::Drive);
         assert!(clamped.contains("Stupeň 4 (full)"), "{clamped}");
+
+        // Opt-in switches are shown explicitly so the planner knows what the
+        // gate will allow (especially terminal/shell launches).
+        assert!(clamped.contains("terminál/skripty zakázány"), "{clamped}");
+        req.autonomy = AutonomySettings {
+            level: 4,
+            allow_terminal: true,
+            ..AutonomySettings::default()
+        };
+        let with_terminal = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(with_terminal.contains("hesla zakázána"), "{with_terminal}");
+        assert!(with_terminal.contains("terminál/skripty povoleny"), "{with_terminal}");
+        assert!(
+            with_terminal.contains("Terminál a skripty můžeš spouštět bez potvrzení"),
+            "{with_terminal}"
+        );
     }
 
     #[test]

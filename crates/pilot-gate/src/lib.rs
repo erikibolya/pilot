@@ -37,6 +37,8 @@ pub struct GatePolicy {
     pub allow_passwords: bool,
     /// Explicit opt-in allowing payments (level == 4).
     pub allow_payments: bool,
+    /// Explicit opt-in allowing terminal/shell/script launches (level == 4).
+    pub allow_terminal: bool,
     /// Reserved explicit send flag (the level already enables sending at >= 3).
     pub allow_send_without_confirm: bool,
 }
@@ -47,6 +49,7 @@ impl Default for GatePolicy {
             level: 2,
             allow_passwords: false,
             allow_payments: false,
+            allow_terminal: false,
             allow_send_without_confirm: false,
         }
     }
@@ -60,6 +63,7 @@ impl GatePolicy {
             level: clamped.level,
             allow_passwords: clamped.allow_passwords,
             allow_payments: clamped.allow_payments,
+            allow_terminal: clamped.allow_terminal,
             allow_send_without_confirm: clamped.allow_send_without_confirm,
         }
     }
@@ -99,6 +103,12 @@ impl GatePolicy {
     /// Whether payments are allowed (level == 4 and explicit opt-in).
     pub fn can_pay(&self) -> bool {
         self.effective_level() == 4 && self.allow_payments
+    }
+
+    /// Whether terminal/shell/script launches are allowed without confirmation
+    /// (level == 4 and explicit opt-in).
+    pub fn can_use_terminal(&self) -> bool {
+        self.effective_level() == 4 && self.allow_terminal
     }
 }
 
@@ -453,6 +463,14 @@ fn open_executable_confirm(target: &str) -> GateDecision {
     }
 }
 
+fn executable_open_or_allow(target: &str, policy: &GatePolicy) -> GateDecision {
+    if policy.can_use_terminal() {
+        GateDecision::Allow
+    } else {
+        open_executable_confirm(target)
+    }
+}
+
 fn evaluate_open(target: &str, policy: &GatePolicy) -> GateDecision {
     let trimmed = target.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -470,7 +488,7 @@ fn evaluate_open(target: &str, policy: &GatePolicy) -> GateDecision {
         };
     }
     if is_drive_path(trimmed) {
-        return open_executable_confirm(trimmed);
+        return executable_open_or_allow(trimmed, policy);
     }
     if trimmed.contains(':') {
         return GateDecision::Confirm {
@@ -483,13 +501,13 @@ fn evaluate_open(target: &str, policy: &GatePolicy) -> GateDecision {
         };
     }
     if trimmed.contains('/') || trimmed.contains('\\') {
-        return open_executable_confirm(trimmed);
+        return executable_open_or_allow(trimmed, policy);
     }
     let bare = lower.trim_end_matches('.');
     if DANGEROUS_OPEN_NAMES.contains(&bare)
         || EXECUTABLE_EXTENSIONS.iter().any(|ext| bare.ends_with(ext))
     {
-        return open_executable_confirm(trimmed);
+        return executable_open_or_allow(trimmed, policy);
     }
     GateDecision::Allow
 }
@@ -1053,6 +1071,7 @@ mod tests {
             level: 3,
             allow_passwords: true,
             allow_payments: true,
+            allow_terminal: true,
             allow_send_without_confirm: true,
         };
         let from_ref = GatePolicy::from(&settings);
@@ -1074,12 +1093,52 @@ mod tests {
             level: 200,
             allow_passwords: true,
             allow_payments: true,
+            allow_terminal: true,
             allow_send_without_confirm: true,
         });
         assert_eq!(clamped.level, 4);
         assert!(!clamped.confirm_destructive());
         assert!(clamped.can_pay());
         assert!(clamped.can_use_passwords());
+        assert!(clamped.can_use_terminal());
+        assert!(!default.can_use_terminal());
+        assert!(!from_ref.can_use_terminal(), "terminal needs level 4");
+    }
+
+    #[test]
+    fn terminal_opt_in_allows_shell_and_script_launches_only_at_full_autonomy() {
+        for level in 0..=4u8 {
+            for opt_in in [false, true] {
+                let settings = AutonomySettings {
+                    level,
+                    allow_terminal: opt_in,
+                    ..Default::default()
+                };
+                let policy = GatePolicy::from_settings(&settings);
+                let expected = opt_in && level == 4;
+                assert_eq!(policy.can_use_terminal(), expected, "level {level} opt_in {opt_in}");
+                for target in ["cmd.exe", "powershell", "C:\\Tools\\script.ps1", "wsl"] {
+                    let decision = policy_eval(&format!("open \"{target}\""), Mode::Drive, &policy);
+                    if expected {
+                        assert_eq!(
+                            decision,
+                            GateDecision::Allow,
+                            "target {target} level {level} opt_in {opt_in}"
+                        );
+                    } else if level == 0 {
+                        assert!(
+                            matches!(decision, GateDecision::Deny { .. }),
+                            "target {target} must be denied at Prepare (level 0)"
+                        );
+                    } else {
+                        assert!(
+                            matches!(decision, GateDecision::Confirm { .. }),
+                            "target {target} must confirm at level {level} opt_in {opt_in}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

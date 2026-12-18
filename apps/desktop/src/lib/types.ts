@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.8";
+export const APP_VERSION = "0.2.9";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -105,6 +105,7 @@ export interface AutonomyConfig {
   level: AutonomyLevel;
   allow_passwords: boolean;
   allow_payments: boolean;
+  allow_terminal: boolean;
   allow_send_without_confirm: boolean;
   per_app_notes: AppNote[];
 }

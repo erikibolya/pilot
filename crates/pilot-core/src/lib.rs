@@ -84,6 +84,10 @@ pub struct PlanRequest {
     pub active_app: Option<String>,
     /// Per-app notes supplied by the client with the session.
     pub app_notes: Vec<AppNoteEntry>,
+    /// Additional utterances the user spoke while this task was running.
+    /// The planner decides whether each is extra information for the task or
+    /// an instruction to interrupt it and do something else.
+    pub user_followups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Error)]

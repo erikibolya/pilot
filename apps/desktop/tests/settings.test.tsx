@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.8").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.9").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -123,21 +123,24 @@ describe("Pilot Settings shell", () => {
 
     const passwords = screen.getByRole("switch", { name: "Type into password fields" });
     const send = screen.getByRole("switch", { name: "Send without confirmation" });
+    const terminal = screen.getByRole("switch", { name: "Allow terminal & scripts" });
     const payments = screen.getByRole("switch", { name: "Allow payments" });
 
     // Level 2 (Cautious) is the default and locks the optional switches.
     expect(screen.getByRole("radio", { name: /Cautious/ })).toHaveAttribute("aria-checked", "true");
     expect(passwords).toBeDisabled();
     expect(send).toBeDisabled();
+    expect(terminal).toBeDisabled();
     expect(payments).toBeDisabled();
     // Both "passwords" and "send without confirmation" are locked below level 3.
     expect(screen.getAllByText("Available from level 3 (Independent).")).toHaveLength(2);
-    expect(screen.getByText("Available only at level 4 (Full autonomy).")).toBeInTheDocument();
+    expect(screen.getAllByText("Available only at level 4 (Full autonomy).")).toHaveLength(2);
 
-    // Level 3 unlocks passwords and sending, but not payments.
+    // Level 3 unlocks passwords and sending, but not terminal or payments.
     fireEvent.click(screen.getByRole("radio", { name: /Independent/ }));
     expect(passwords).toBeEnabled();
     expect(send).toBeEnabled();
+    expect(terminal).toBeDisabled();
     expect(payments).toBeDisabled();
 
     fireEvent.click(passwords);
@@ -147,12 +150,17 @@ describe("Pilot Settings shell", () => {
     fireEvent.click(send);
     expect(send).toHaveAttribute("aria-checked", "true");
 
-    // Level 4: payments unlock; send is always on; passwords stay enabled.
+    // Level 4: terminal and payments unlock; send is always on; passwords stay enabled.
     fireEvent.click(screen.getByRole("radio", { name: /Full autonomy/ }));
+    expect(terminal).toBeEnabled();
     expect(payments).toBeEnabled();
     expect(send).toBeDisabled();
     expect(send).toHaveAttribute("aria-checked", "true");
     expect(screen.getByText("Always on at level 4 (Full autonomy).")).toBeInTheDocument();
+
+    fireEvent.click(terminal);
+    expect(terminal).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText(/open a command line and run any command/)).toBeInTheDocument();
 
     fireEvent.click(payments);
     expect(payments).toHaveAttribute("aria-checked", "true");
@@ -162,6 +170,7 @@ describe("Pilot Settings shell", () => {
       const saved = lastSaved(saveSpy);
       expect(saved?.autonomy.level).toBe(4);
       expect(saved?.autonomy.allow_passwords).toBe(true);
+      expect(saved?.autonomy.allow_terminal).toBe(true);
       expect(saved?.autonomy.allow_payments).toBe(true);
       // The opt-in send toggle chosen at level 3 is preserved in the config.
       expect(saved?.autonomy.allow_send_without_confirm).toBe(true);
@@ -173,6 +182,7 @@ describe("Pilot Settings shell", () => {
       const saved = lastSaved(saveSpy);
       expect(saved?.autonomy.level).toBe(0);
       expect(saved?.autonomy.allow_passwords).toBe(false);
+      expect(saved?.autonomy.allow_terminal).toBe(false);
       expect(saved?.autonomy.allow_payments).toBe(false);
       expect(saved?.autonomy.allow_send_without_confirm).toBe(false);
     });
@@ -180,6 +190,7 @@ describe("Pilot Settings shell", () => {
     // Raising back and toggling, then "Reset to defaults" restores level 2.
     fireEvent.click(screen.getByRole("radio", { name: /Cautious/ }));
     fireEvent.click(screen.getByRole("radio", { name: /Full autonomy/ }));
+    fireEvent.click(screen.getByRole("switch", { name: "Allow terminal & scripts" }));
     fireEvent.click(screen.getByRole("switch", { name: "Allow payments" }));
     fireEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
 

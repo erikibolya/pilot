@@ -660,6 +660,12 @@ export const cs: Dictionary = {
       active: "Aktivní — Pilot smí odesílat a potvrzovat formuláře bez ptaní.",
       inactive: "Neaktivní — každé odeslání se potvrzuje.",
     },
+    terminal: {
+      title: "Povolit terminál a skripty",
+      description: "Nechat Pilota otevřít cmd/PowerShell a spouštět skripty bez ptaní. Hodí se, když si potřebuje lokálně zjistit informace (např. z git config).",
+      locked: "Dostupné pouze na úrovni 4 (Plná autonomie).",
+      warning: "Pilot může otevřít příkazovou řádku a spustit na tomto počítači libovolný příkaz či skript bez ptaní. Může tím změnit nebo smazat soubory a nastavení — zapněte to jen pokud mu důvěřujete.",
+    },
     payments: {
       title: "Povolit platby",
       description: "Nechat Pilota dokončit nákupy a platební toky bez ptaní.",

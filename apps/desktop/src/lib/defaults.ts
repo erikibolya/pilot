@@ -101,6 +101,7 @@ export function createDefaultConfig(): PilotConfig {
       level: 2,
       allow_passwords: false,
       allow_payments: false,
+      allow_terminal: false,
       allow_send_without_confirm: false,
       per_app_notes: [],
     },
@@ -304,6 +305,7 @@ export function normalizeConfig(raw: unknown): PilotConfig {
       level,
       allow_passwords: bool(autonomy.allow_passwords, defaults.autonomy.allow_passwords),
       allow_payments: bool(autonomy.allow_payments, defaults.autonomy.allow_payments),
+      allow_terminal: bool(autonomy.allow_terminal, defaults.autonomy.allow_terminal),
       allow_send_without_confirm: bool(
         autonomy.allow_send_without_confirm,
         defaults.autonomy.allow_send_without_confirm,

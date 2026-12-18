@@ -69,6 +69,10 @@ pub struct AutonomySettings {
     pub allow_passwords: bool,
     /// Explicit opt-in allowing payments (level == 4).
     pub allow_payments: bool,
+    /// Explicit opt-in allowing command-line/terminal programs and scripts
+    /// without confirmation (level == 4).
+    #[serde(default)]
+    pub allow_terminal: bool,
     /// Send without confirmation; enabled by the level (>= 3).
     pub allow_send_without_confirm: bool,
 }
@@ -79,6 +83,7 @@ impl Default for AutonomySettings {
             level: 2,
             allow_passwords: false,
             allow_payments: false,
+            allow_terminal: false,
             allow_send_without_confirm: false,
         }
     }
@@ -136,6 +141,13 @@ impl AutonomySettings {
     pub fn can_pay(&self) -> bool {
         let clamped = self.clamped();
         clamped.level == 4 && clamped.allow_payments
+    }
+
+    /// Whether terminal/shell/script launches are allowed without confirmation
+    /// (level == 4 and explicit opt-in).
+    pub fn can_use_terminal(&self) -> bool {
+        let clamped = self.clamped();
+        clamped.level == 4 && clamped.allow_terminal
     }
 }
 
@@ -349,6 +361,14 @@ pub enum ClientToBrain {
     Frames {
         session: String,
         frames: Vec<FrameImage>,
+    },
+    /// Additional speech captured while a task is running. The brain attaches
+    /// it to the active task so the planner can treat it either as extra
+    /// information or as an instruction to interrupt and do something else.
+    UserFollowUp {
+        session: String,
+        #[serde(default)]
+        text: String,
     },
     /// Stop the running task (Esc twice, Stop button).
     Stop {
@@ -677,6 +697,12 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(payments.can_pay(), flag && level == 4);
+                let terminal = AutonomySettings {
+                    level,
+                    allow_terminal: flag,
+                    ..Default::default()
+                };
+                assert_eq!(terminal.can_use_terminal(), flag && level == 4);
             }
         }
 
@@ -685,6 +711,7 @@ mod tests {
             level: 200,
             allow_passwords: true,
             allow_payments: true,
+            allow_terminal: true,
             allow_send_without_confirm: true,
         };
         assert!(clamped.allow_actions());
@@ -693,6 +720,7 @@ mod tests {
         assert!(clamped.can_send_without_confirm());
         assert!(clamped.can_use_passwords());
         assert!(clamped.can_pay());
+        assert!(clamped.can_use_terminal());
     }
 
     #[test]
@@ -701,6 +729,7 @@ mod tests {
             level: 3,
             allow_passwords: true,
             allow_payments: false,
+            allow_terminal: false,
             allow_send_without_confirm: true,
         };
         let notes = vec![AppNoteEntry {
@@ -854,6 +883,32 @@ mod tests {
         assert!(!rect.contains(10, 60));
         assert!(!ElementRect::new(10, 20, 0, 40).contains(10, 20));
         assert!(!ElementRect::new(10, 20, -5, 40).contains(10, 20));
+    }
+
+    #[test]
+    fn user_followup_round_trips_and_defaults_empty_text() {
+        let msg = ClientToBrain::UserFollowUp {
+            session: "s1".into(),
+            text: "počkej, otevři radši první e-mail".into(),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "user_follow_up");
+        assert_eq!(json["session"], "s1");
+        assert_eq!(json["text"], "počkej, otevři radši první e-mail");
+        let back: ClientToBrain = serde_json::from_value(json).unwrap();
+        match back {
+            ClientToBrain::UserFollowUp { session, text } => {
+                assert_eq!(session, "s1");
+                assert_eq!(text, "počkej, otevři radši první e-mail");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let legacy = serde_json::json!({"type": "user_follow_up", "session": "s1"});
+        let parsed: ClientToBrain = serde_json::from_value(legacy).unwrap();
+        match parsed {
+            ClientToBrain::UserFollowUp { text, .. } => assert!(text.is_empty()),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

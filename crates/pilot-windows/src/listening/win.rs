@@ -3,11 +3,13 @@
 //! A dedicated UI thread owns one hidden, top-most, non-activating layered
 //! popup (`WS_POPUP` + `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
 //! WS_EX_NOACTIVATE`, deliberately *without* `WS_EX_TRANSPARENT`). The pill
-//! stays click-through everywhere except its two round control buttons
-//! (Pause/Play and Stop) in the listening and paused modes: `WM_NCHITTEST`
-//! returns `HTCLIENT` only when the cursor is over a visible button and
-//! `HTTRANSPARENT` everywhere else, and `WM_MOUSEACTIVATE -> MA_NOACTIVATE`
-//! keeps focus on the user's application. Every animation frame is rasterised
+//! stays click-through everywhere except its round control buttons: Mute,
+//! Pause/Play and Stop in the listening and paused modes, and Mute alone (in
+//! the pill's right control slot) while Pilot is working (Transcribing,
+//! Thinking, Acting). `WM_NCHITTEST` returns `HTCLIENT` only when the cursor
+//! is over a visible button and `HTTRANSPARENT` everywhere else, and
+//! `WM_MOUSEACTIVATE -> MA_NOACTIVATE` keeps focus on the user's application.
+//! Every animation frame is rasterised
 //! in software into a premultiplied BGRA DIB and presented with
 //! `UpdateLayeredWindow(ULW_ALPHA)`; a 33 ms `SetTimer` drives the animations
 //! while the overlay is visible. Button clicks are delivered to the app through
@@ -80,6 +82,7 @@ enum ListeningMsg {
     ShowPaused,
     Partial(String),
     Hide,
+    SetMuted(bool),
     SetStyle(OverlayStyle),
     SetEditor(Option<OverlayDragSender>),
     Quit,
@@ -105,6 +108,7 @@ struct ListeningUi {
     scale: f32,
     visible: bool,
     mode: ListeningMode,
+    muted: bool,
     partial: String,
     shown_at: Instant,
     mode_at: Instant,
@@ -200,6 +204,13 @@ impl ListeningOverlay {
         self.post(ListeningMsg::Hide);
     }
 
+    /// Show or hide the muted state of the microphone button. Thread-safe;
+    /// persists across mode changes and hide/show, and a visible overlay
+    /// redraws immediately.
+    pub fn set_muted(&self, muted: bool) {
+        self.post(ListeningMsg::SetMuted(muted));
+    }
+
     /// Returns a receiver of user actions from the overlay controls (only the
     /// first call returns `Some`).
     pub fn take_action_receiver(&self) -> Option<UnboundedReceiver<ListeningAction>> {
@@ -273,6 +284,7 @@ fn listening_thread(
         scale: 1.0,
         visible: false,
         mode: ListeningMode::Listening,
+        muted: false,
         partial: String::new(),
         shown_at: Instant::now(),
         mode_at: Instant::now(),
@@ -446,9 +458,10 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        // Normally only the visible control buttons grab the mouse; the pill
-        // body, glow margins, caption bubble and modes without controls stay
-        // click-through. In editor mode the whole overlay accepts drags.
+        // Normally only the visible control buttons (Mute in every mode, plus
+        // Pause/Stop in the listening/paused modes) grab the mouse; the pill
+        // body, glow margins and caption bubble stay click-through. In editor
+        // mode the whole overlay accepts drags.
         WM_NCHITTEST => {
             if !state.is_null() && (*state).visible {
                 if (*state).editor.is_some() {
@@ -506,6 +519,7 @@ unsafe fn process_messages(state: &mut ListeningUi) {
             ListeningMsg::Partial(text) => state.set_partial_now(&text),
             ListeningMsg::Show(mode) => state.show_mode(mode.into()),
             ListeningMsg::ShowPaused => state.show_mode(ListeningMode::Paused),
+            ListeningMsg::SetMuted(muted) => state.set_muted_now(muted),
             ListeningMsg::SetStyle(style) => state.set_style(style),
             ListeningMsg::SetEditor(sender) => state.set_editor(sender),
         }
@@ -548,6 +562,16 @@ impl ListeningUi {
     }
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_muted_now(&mut self, muted: bool) {
+        if self.muted != muted {
+            self.muted = muted;
+            if self.visible {
+                self.render_frame();
+            }
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn set_editor(&mut self, sender: Option<OverlayDragSender>) {
         if sender.is_none() && self.drag.is_some() {
             self.end_drag(true);
@@ -566,12 +590,27 @@ impl ListeningUi {
     }
 
     fn ensure_masks(&mut self) {
+        // The listening/paused modes reserve the right side of the pill for
+        // three round buttons (Mute, Pause/Play, Stop) plus the waveform bars
+        // between the text and the leftmost button, so the title/subtitle
+        // block is capped at 170 logical px. The working modes only show the
+        // mute button in the stop slot, leaving room for 250 logical px.
+        let (logical_max, right_reserved) = if self.mode.has_controls() {
+            (170, 136)
+        } else {
+            (250, 50)
+        };
+        let available = (self.layout.pill_width
+            - scale_px(100, self.scale)
+            - scale_px(right_reserved, self.scale))
+        .max(scale_px(80, self.scale));
+        let max_width = scale_px(logical_max, self.scale).min(available);
         if self.title.is_none() {
             self.title = render_line(
                 self.mode.label(),
                 scale_px(20, self.scale),
                 WEIGHT_SEMIBOLD,
-                scale_px(250, self.scale),
+                max_width,
                 TextAlign::Left,
             );
         }
@@ -580,7 +619,7 @@ impl ListeningUi {
                 self.mode.subtitle(),
                 scale_px(13, self.scale),
                 WEIGHT_REGULAR,
-                scale_px(250, self.scale),
+                max_width,
                 TextAlign::Left,
             );
         }
@@ -885,6 +924,12 @@ impl ListeningUi {
             1.0
         };
         let controls = listening_controls(&layout, s, self.mode);
+        // Leftmost control button: Mute in every mode, so waveform bars,
+        // dots and the acting progress stay left of it.
+        let controls_left = controls
+            .first()
+            .map(|(_, rect)| rect.left as f32)
+            .unwrap_or(r);
 
         // Soft drop shadow + accent glow behind the glass pill.
         canvas.glow_rounded_rect(l, t, r, b, radius, 22.0 * s, [0, 0, 0], 0.42, 2.0);
@@ -929,10 +974,10 @@ impl ListeningUi {
             ListeningMode::Listening => {
                 let phase = frame_phase(elapsed_ms, 900);
                 draw_listening_icon(canvas, ix, iy, s, phase, &palette);
-                // Keep the waveform between the text block and the controls.
-                if let Some(controls) = controls.as_ref() {
-                    let toggle_left = controls[0].1.left as f32;
-                    draw_listening_bars(canvas, toggle_left - 18.0 * s, iy, s, phase, &palette);
+                // Keep the waveform between the text block and the leftmost
+                // control (Mute when all three buttons are visible).
+                if let Some((_, first)) = controls.first() {
+                    draw_listening_bars(canvas, first.left as f32 - 14.0 * s, iy, s, phase, &palette);
                 }
             }
             ListeningMode::Paused => {
@@ -941,23 +986,24 @@ impl ListeningUi {
             ListeningMode::Transcribing => {
                 let phase = frame_phase(elapsed_ms, 1200);
                 draw_transcribing_icon(canvas, ix, iy, s, phase, &palette);
-                draw_dots(canvas, r, iy, s, phase, true, &palette);
+                draw_dots(canvas, controls_left - 20.0 * s, iy, s, phase, true, &palette);
             }
             ListeningMode::Thinking => {
                 let phase = frame_phase(elapsed_ms, 1100);
                 draw_thinking_icon(canvas, ix, iy, s, phase, &palette);
-                draw_dots(canvas, r, iy, s, phase, false, &palette);
+                draw_dots(canvas, controls_left - 20.0 * s, iy, s, phase, false, &palette);
             }
             ListeningMode::Acting => {
                 let phase = frame_phase(elapsed_ms, 900);
                 let fast = frame_phase(elapsed_ms, 700);
                 draw_acting_icon(canvas, ix, iy, s, phase, fast, &palette);
-                draw_acting_progress(canvas, r, iy, s, fast, &palette);
+                draw_acting_progress(canvas, controls_left - 16.0 * s, iy, s, fast, &palette);
             }
         }
 
-        // Title + subtitle block beside the icon (right ~94 logical px of the
-        // pill are reserved for the round control buttons).
+        // Title + subtitle block beside the icon; `ensure_masks` caps the mask
+        // width so the text stays clear of the control buttons (three in the
+        // listening/paused modes, only Mute in the working modes).
         if let (Some(title), Some(subtitle)) = (self.title.as_ref(), self.subtitle.as_ref()) {
             let gap = 2.0 * s;
             let total = title.height as f32 + gap + subtitle.height as f32;
@@ -974,12 +1020,19 @@ impl ListeningUi {
         }
 
         // Round ghost control buttons on the right of the pill.
-        if let Some(controls) = controls {
-            for (control, rect) in controls {
-                let hovered = self.hover == Some(control);
-                let pressed = hovered && self.pressed == Some(control);
-                draw_control_button(canvas, rect, control, self.mode, s, hovered, pressed);
-            }
+        for (control, rect) in controls {
+            let hovered = self.hover == Some(control);
+            let pressed = hovered && self.pressed == Some(control);
+            draw_control_button(
+                canvas,
+                rect,
+                control,
+                self.mode,
+                s,
+                hovered,
+                pressed,
+                self.muted,
+            );
         }
 
         // Caption bubble with the live partial transcript above the pill.
@@ -1261,9 +1314,10 @@ fn draw_thinking_icon(
     canvas.fill_circle(ix, iy, (3.2 + 0.8 * pulse) * s, LISTENING_TEXT, 0.9);
 }
 
+/// Three animated dots right-aligned so the last dot's centre sits at `right_x`.
 fn draw_dots(
     canvas: &mut Canvas,
-    pill_right: f32,
+    right_x: f32,
     cy: f32,
     s: f32,
     phase: f32,
@@ -1271,7 +1325,7 @@ fn draw_dots(
     palette: &ListeningPalette,
 ) {
     let spacing = 12.0 * s;
-    let start_x = pill_right - 36.0 * s - 2.0 * spacing;
+    let start_x = right_x - 2.0 * spacing;
     for i in 0..3 {
         let sp = staggered_phase(phase, i, 3);
         let wave = if bounce {
@@ -1313,9 +1367,11 @@ fn draw_acting_icon(
     canvas.fill_circle(ix - 4.5 * s, iy - 4.5 * s, 3.5 * s, [255, 255, 255], 0.34);
 }
 
+/// Animated acting progress track right-aligned so its right edge sits at
+/// `right_x` (left of the mute button).
 fn draw_acting_progress(
     canvas: &mut Canvas,
-    pill_right: f32,
+    right_x: f32,
     cy: f32,
     s: f32,
     fast: f32,
@@ -1323,7 +1379,7 @@ fn draw_acting_progress(
 ) {
     let track_w = 62.0 * s;
     let track_h = 4.5 * s;
-    let track_x = pill_right - 36.0 * s - track_w;
+    let track_x = right_x - track_w;
     let track_y = cy - track_h * 0.5;
     canvas.fill_rounded_rect(
         track_x,
@@ -1392,8 +1448,9 @@ fn draw_paused_icon(
     );
 }
 
-/// A round ghost button with hover/pressed highlight and a pause, play or
-/// stop glyph.
+/// A round ghost button with hover/pressed highlight and a mute, pause, play
+/// or stop glyph. An active (muted) microphone button uses the amber warning
+/// accent for its fill, ring and slashed microphone glyph.
 #[allow(clippy::too_many_arguments)]
 fn draw_control_button(
     canvas: &mut Canvas,
@@ -1403,6 +1460,7 @@ fn draw_control_button(
     s: f32,
     hovered: bool,
     pressed: bool,
+    muted: bool,
 ) {
     let left = rect.left as f32;
     let top = rect.top as f32;
@@ -1412,12 +1470,20 @@ fn draw_control_button(
     let cy = (top + bottom) * 0.5;
     let radius = (right - left) * 0.5;
     let stop_danger = control == ListeningControl::Stop && (hovered || pressed);
+    let mute_active = control == ListeningControl::Mute && muted;
     let (fill_color, fill_alpha, ring_color, ring_alpha) = if stop_danger {
         (
             [255, 86, 64],
             if pressed { 0.26 } else { 0.18 },
             [255, 130, 118],
             0.42,
+        )
+    } else if mute_active {
+        (
+            LISTENING_ACCENT_AMBER,
+            if pressed { 0.34 } else if hovered { 0.26 } else { 0.18 },
+            LISTENING_ACCENT_AMBER,
+            if hovered || pressed { 0.88 } else { 0.62 },
         )
     } else if pressed {
         ([255, 255, 255], 0.20, [255, 255, 255], 0.30)
@@ -1439,7 +1505,13 @@ fn draw_control_button(
     );
 
     let icon_alpha = if hovered || pressed { 1.0 } else { 0.92 };
-    let icon_color = if stop_danger {
+    let icon_color = if mute_active {
+        mix(
+            LISTENING_ACCENT_AMBER,
+            [255, 255, 255],
+            if hovered || pressed { 0.35 } else { 0.18 },
+        )
+    } else if stop_danger {
         [255, 176, 166]
     } else if hovered || pressed {
         [255, 255, 255]
@@ -1447,6 +1519,9 @@ fn draw_control_button(
         [236, 239, 247]
     };
     match (control, mode) {
+        (ListeningControl::Mute, _) => {
+            draw_mic_icon(canvas, cx, cy, s, icon_color, icon_alpha, muted);
+        }
         (ListeningControl::TogglePause, ListeningMode::Paused) => {
             draw_play_icon(canvas, cx, cy, s, icon_color, icon_alpha);
         }
@@ -1455,6 +1530,118 @@ fn draw_control_button(
         }
         (ListeningControl::Stop, _) => {
             draw_stop_icon(canvas, cx, cy, s, icon_color, icon_alpha);
+        }
+    }
+}
+
+/// Microphone glyph: a rounded capsule body inside a U-shaped cradle with a
+/// stem and base bar. When `muted`, a diagonal slash crosses the glyph.
+fn draw_mic_icon(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: [u8; 3],
+    alpha: f32,
+    muted: bool,
+) {
+    // Capsule body.
+    let body_half_w = 3.4 * s;
+    canvas.fill_rounded_rect(
+        cx - body_half_w,
+        cy - 10.4 * s,
+        cx + body_half_w,
+        cy + 2.2 * s,
+        body_half_w,
+        color,
+        alpha,
+    );
+    // U-shaped cradle around the lower half of the capsule (angles run
+    // clockwise on screen: 0 = right, PI/2 = down, PI = left).
+    canvas.arc(
+        cx,
+        cy - 2.4 * s,
+        8.6 * s,
+        1.35 * s,
+        0.0,
+        std::f32::consts::PI,
+        color,
+        alpha * 0.95,
+    );
+    // Stem and base bar.
+    canvas.fill_rounded_rect(
+        cx - 1.05 * s,
+        cy + 5.8 * s,
+        cx + 1.05 * s,
+        cy + 10.4 * s,
+        1.05 * s,
+        color,
+        alpha * 0.95,
+    );
+    canvas.fill_rounded_rect(
+        cx - 4.8 * s,
+        cy + 9.0 * s,
+        cx + 4.8 * s,
+        cy + 11.2 * s,
+        1.1 * s,
+        color,
+        alpha * 0.95,
+    );
+    if muted {
+        // Diagonal slash from top-left to bottom-right across the glyph.
+        draw_line_segment(
+            canvas,
+            cx - 8.6 * s,
+            cy - 9.4 * s,
+            cx + 8.6 * s,
+            cy + 9.4 * s,
+            2.1 * s,
+            color,
+            alpha,
+        );
+    }
+}
+
+/// Blend an anti-aliased finite line segment (a capsule of `thickness`) into
+/// the software canvas, keeping the alpha channel premultiplied-correct.
+#[allow(clippy::too_many_arguments)]
+fn draw_line_segment(
+    canvas: &mut Canvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let half = thickness * 0.5;
+    if !(half > 0.0) || alpha <= 0.0 {
+        return;
+    }
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-6 {
+        canvas.fill_circle(x0, y0, half, color, alpha);
+        return;
+    }
+    let min_x = ((x0.min(x1) - half - 1.0).floor() as i32).max(0);
+    let min_y = ((y0.min(y1) - half - 1.0).floor() as i32).max(0);
+    let max_x = ((x0.max(x1) + half + 1.0).ceil() as i32).min(canvas.width());
+    let max_y = ((y0.max(y1) + half + 1.0).ceil() as i32).min(canvas.height());
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let t = (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0);
+            let dx = px - (x0 + vx * t);
+            let dy = py - (y0 + vy * t);
+            let d = (dx * dx + dy * dy).sqrt();
+            let cov = (half - d + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                canvas.blend(x, y, color, alpha * cov);
+            }
         }
     }
 }

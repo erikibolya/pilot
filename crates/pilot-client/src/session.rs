@@ -8,6 +8,7 @@ use pilot_protocol::{
     BrainToClient, ClientToBrain, FrameImage, SessionCreate, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -256,6 +257,114 @@ async fn send_elements(
     .await
 }
 
+/// Sends any follow-up utterances queued while the task runs as
+/// `ClientToBrain::UserFollowUp` so the brain can steer the active task.
+async fn send_pending_followups(
+    socket: &mut Socket,
+    session: &str,
+    presenter: &mut dyn Presenter,
+    followups: Option<&mut UnboundedReceiver<String>>,
+    phase: &str,
+) -> Result<(), ClientError> {
+    let Some(rx) = followups else {
+        return Ok(());
+    };
+    while let Ok(text) = rx.try_recv() {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        presenter.trace(
+            "user_followup",
+            serde_json::json!({ "text": text, "phase": phase }),
+        );
+        send_msg(
+            socket,
+            &ClientToBrain::UserFollowUp {
+                session: session.to_string(),
+                text,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Receive one brain message while checking the optional follow-up channel
+/// between short reads, so user speech during a running task reaches the
+/// brain promptly without cancelling the WebSocket.
+async fn recv_next_message(
+    socket: &mut Socket,
+    cfg: &ClientConfig,
+    session: &str,
+    presenter: &mut dyn Presenter,
+    followups: Option<&mut UnboundedReceiver<String>>,
+    last_activity: &mut std::time::Instant,
+) -> Result<Option<BrainToClient>, ClientError> {
+    if followups.is_none() {
+        let msg = match recv_msg(socket, cfg.run_timeout).await {
+            Ok(msg) => msg,
+            Err(ClientError::Timeout(_)) => {
+                presenter.trace(
+                    "client_error",
+                    serde_json::json!({"kind": "timeout", "timeout_ms": cfg.run_timeout.as_millis() as u64}),
+                );
+                let stop = ClientToBrain::Stop {
+                    session: session.to_string(),
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(250), send_msg(socket, &stop)).await;
+                return Err(ClientError::Timeout(cfg.run_timeout));
+            }
+            Err(err) => {
+                presenter.trace(
+                    "client_error",
+                    serde_json::json!({"kind": "receive", "message": err.to_string()}),
+                );
+                return Err(err);
+            }
+        };
+        if msg.is_some() {
+            *last_activity = std::time::Instant::now();
+        }
+        return Ok(msg);
+    }
+
+    let mut followups = followups;
+    loop {
+        send_pending_followups(socket, session, presenter, followups.as_deref_mut(), "receive")
+            .await?;
+        match recv_msg(socket, Duration::from_millis(120)).await {
+            Ok(Some(msg)) => {
+                *last_activity = std::time::Instant::now();
+                return Ok(Some(msg));
+            }
+            Ok(None) => return Ok(None),
+            Err(ClientError::Timeout(_)) => {
+                if last_activity.elapsed() >= cfg.run_timeout {
+                    presenter.trace(
+                        "client_error",
+                        serde_json::json!({"kind": "timeout", "timeout_ms": cfg.run_timeout.as_millis() as u64}),
+                    );
+                    let stop = ClientToBrain::Stop {
+                        session: session.to_string(),
+                    };
+                    let _ = tokio::time::timeout(Duration::from_millis(250), send_msg(socket, &stop))
+                        .await;
+                    return Err(ClientError::Timeout(cfg.run_timeout));
+                }
+                continue;
+            }
+            Err(err) => {
+                presenter.trace(
+                    "client_error",
+                    serde_json::json!({"kind": "receive", "message": err.to_string()}),
+                );
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Persistent client session: one WebSocket connection and one brain session
 /// reused across multiple `run_text` calls (turns).
 pub struct ClientSession {
@@ -373,10 +482,27 @@ impl ClientSession {
         presenter: &mut dyn Presenter,
         confirmer: &dyn Confirmer,
     ) -> Result<TaskOutcome, ClientError> {
+        self.run_text_with_followups(text, cfg, executor, presenter, confirmer, None)
+            .await
+    }
+
+    /// Like [`ClientSession::run_text`], but forwards speech captured while the
+    /// task is running (`followups`) to the brain as `UserFollowUp` messages so
+    /// the planner can incorporate it or switch to a new instruction.
+    pub async fn run_text_with_followups(
+        &mut self,
+        text: &str,
+        cfg: &ClientConfig,
+        executor: &mut dyn Executor,
+        presenter: &mut dyn Presenter,
+        confirmer: &dyn Confirmer,
+        mut followups: Option<&mut UnboundedReceiver<String>>,
+    ) -> Result<TaskOutcome, ClientError> {
         let session = self.session.clone();
         let socket = &mut self.socket;
         let mut command_batch_index: u32 = 0;
         let mut capture_origin: Option<(i32, i32)> = None;
+        let mut last_activity = std::time::Instant::now();
 
         presenter.trace(
             "user_text",
@@ -427,7 +553,16 @@ impl ClientSession {
 
         // Process brain messages until a terminal TaskUpdate or error.
         loop {
-            let msg = match recv_msg(socket, cfg.run_timeout).await {
+            let msg = match recv_next_message(
+                socket,
+                cfg,
+                &session,
+                presenter,
+                followups.as_deref_mut(),
+                &mut last_activity,
+            )
+            .await
+            {
                 Ok(Some(msg)) => msg,
                 Ok(None) => {
                     presenter.trace(
@@ -436,30 +571,9 @@ impl ClientSession {
                     );
                     return Err(ClientError::Transport(
                         "spojení s mozkem se uzavřelo před dokončením úkolu".into(),
-                    ))
+                    ));
                 }
-                Err(ClientError::Timeout(_)) => {
-                    presenter.trace(
-                        "client_error",
-                        serde_json::json!({"kind": "timeout", "timeout_ms": cfg.run_timeout.as_millis() as u64}),
-                    );
-                    let stop = ClientToBrain::Stop {
-                        session: session.clone(),
-                    };
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        send_msg(socket, &stop),
-                    )
-                    .await;
-                    return Err(ClientError::Timeout(cfg.run_timeout));
-                }
-                Err(err) => {
-                    presenter.trace(
-                        "client_error",
-                        serde_json::json!({"kind": "receive", "message": err.to_string()}),
-                    );
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             };
 
             match msg {
@@ -589,6 +703,16 @@ impl ClientSession {
                         )
                         .await?;
                     }
+                    // Forward anything the user said while the commands were
+                    // executing as soon as the batch finishes.
+                    send_pending_followups(
+                        socket,
+                        &session,
+                        presenter,
+                        followups.as_deref_mut(),
+                        "after_commands",
+                    )
+                    .await?;
                     // After the batch, let the brain observe fresh UI when
                     // vision/frames are enabled: frames first, then elements.
                     if had_commands && (cfg.capture_screens || cfg.test_frames.is_some()) {
@@ -600,6 +724,14 @@ impl ClientSession {
                             paint_settle_ms = 400;
                             tokio::time::sleep(Duration::from_millis(paint_settle_ms)).await;
                         }
+                        send_pending_followups(
+                            socket,
+                            &session,
+                            presenter,
+                            followups.as_deref_mut(),
+                            "before_fresh_ui",
+                        )
+                        .await?;
                         let phase = format!("after_commands_{command_batch_index}");
                         if let Some(captured) =
                             capture_frames(cfg, presenter, executor, &phase)
@@ -1796,6 +1928,7 @@ mod tests {
             level: 4,
             allow_passwords: true,
             allow_payments: true,
+            allow_terminal: true,
             allow_send_without_confirm: true,
         };
         let expected_in_mock = expected.clone();
@@ -1845,6 +1978,89 @@ mod tests {
         .expect("run_text failed");
         assert_eq!(outcome.status, TaskStatus::Done);
 
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn followups_are_forwarded_while_task_is_running() {
+        use pilot_protocol::FrameImage;
+        let frame = FrameImage {
+            monitor: 1,
+            monitors: 1,
+            width: 64,
+            height: 32,
+            mime: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mock = MockBrain::start(move |mut ws| async move {
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::SessionCreate(_)
+            ));
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+            assert!(matches!(recv_client(&mut ws).await, ClientToBrain::Frames { .. }));
+            assert!(matches!(recv_client(&mut ws).await, ClientToBrain::Elements { .. }));
+            assert!(matches!(recv_client(&mut ws).await, ClientToBrain::UserText { .. }));
+            send_brain(
+                &mut ws,
+                BrainToClient::Commands {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    commands: vec![CommandLine {
+                        id: "c1".into(),
+                        line: "click 10 20".into(),
+                    }],
+                },
+            )
+            .await;
+            tx.send("vlastne klikni jinam".to_string()).unwrap();
+            assert!(matches!(recv_client(&mut ws).await, ClientToBrain::CommandResult { .. }));
+            match recv_client(&mut ws).await {
+                ClientToBrain::UserFollowUp { session, text } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(text, "vlastne klikni jinam");
+                }
+                other => panic!("expected UserFollowUp, got {other:?}"),
+            }
+            assert!(matches!(recv_client(&mut ws).await, ClientToBrain::Frames { .. }));
+            assert!(matches!(recv_client(&mut ws).await, ClientToBrain::Elements { .. }));
+            send_brain(
+                &mut ws,
+                BrainToClient::TaskUpdate {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Done,
+                    summary: "Hotovo".into(),
+                },
+            )
+            .await;
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        cfg.test_frames = Some(vec![frame]);
+        let mut executor = FakeExecutor::new(Mode::Drive);
+        let mut presenter = Recorder::default();
+        let mut session = ClientSession::connect(&cfg, &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect("connect");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.run_text_with_followups(
+                "klikni",
+                &cfg,
+                &mut executor,
+                &mut presenter,
+                &DenyConfirmer,
+                Some(&mut rx),
+            ),
+        )
+        .await
+        .expect("run_text_with_followups timed out")
+        .expect("run_text_with_followups failed");
+        assert_eq!(outcome.status, TaskStatus::Done);
+        assert!(presenter.has_trace("user_followup", "vlastne klikni jinam"));
         mock.finish().await;
     }
 

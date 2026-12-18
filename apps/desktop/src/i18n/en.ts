@@ -662,6 +662,12 @@ export const en = {
       active: "Active — Pilot may send and submit without asking.",
       inactive: "Inactive — every send and submit is confirmed.",
     },
+    terminal: {
+      title: "Allow terminal & scripts",
+      description: "Let Pilot open cmd/PowerShell and run scripts without asking. Use it when it needs to look up information from local git config or similar tools.",
+      locked: "Available only at level 4 (Full autonomy).",
+      warning: "Pilot can open a command line and run any command or script on this computer without asking. That can change or delete files and settings — enable it only if you trust it.",
+    },
     payments: {
       title: "Allow payments",
       description: "Let Pilot complete purchases and payment flows without asking.",

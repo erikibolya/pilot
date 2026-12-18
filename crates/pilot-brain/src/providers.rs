@@ -1392,6 +1392,7 @@ mod tests {
             previous_outcomes: Vec::new(),
             active_app: None,
             app_notes: Vec::new(),
+            user_followups: Vec::new(),
         }
     }
 

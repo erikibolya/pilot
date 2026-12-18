@@ -45,6 +45,7 @@ function createDefaultAutonomy(): PilotConfig["autonomy"] {
     level: 2,
     allow_passwords: false,
     allow_payments: false,
+    allow_terminal: false,
     allow_send_without_confirm: false,
     per_app_notes: [],
   };
@@ -99,6 +100,7 @@ export function AutonomyPage({ config, update }: PageProps) {
       }
       if (next < 4) {
         draft.autonomy.allow_payments = false;
+        draft.autonomy.allow_terminal = false;
       }
     });
   };
@@ -112,6 +114,9 @@ export function AutonomyPage({ config, update }: PageProps) {
 
   const paymentsAvailable = level >= 4;
   const paymentsChecked = paymentsAvailable && autonomy.allow_payments;
+
+  const terminalAvailable = level >= 4;
+  const terminalChecked = terminalAvailable && autonomy.allow_terminal;
 
   const entries = [...autonomy.per_app_notes].sort((a, b) => a.app.localeCompare(b.app));
 
@@ -322,6 +327,36 @@ export function AutonomyPage({ config, update }: PageProps) {
                 )
               }
             />
+          </div>
+
+          <div className="py-4">
+            <ToggleRow
+              className="py-0"
+              title={t("autonomy.terminal.title")}
+              description={t("autonomy.terminal.description")}
+              checked={terminalChecked}
+              disabled={!terminalAvailable}
+              tone={terminalChecked ? "warning" : "accent"}
+              onCheckedChange={(checked) => {
+                setResetFlash(false);
+                update((draft) => {
+                  draft.autonomy.allow_terminal = checked;
+                });
+              }}
+              footnote={
+                terminalAvailable ? undefined : (
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldAlert aria-hidden="true" className="size-3.5" />
+                    {t("autonomy.terminal.locked")}
+                  </span>
+                )
+              }
+            />
+            {terminalChecked ? (
+              <Notice tone="warning" icon={TriangleAlert} className="mt-3">
+                {t("autonomy.terminal.warning")}
+              </Notice>
+            ) : null}
           </div>
 
           <div className="py-4 last:pb-0">

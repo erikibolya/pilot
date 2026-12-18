@@ -1304,6 +1304,251 @@ async fn run_overlay_editor(
     while drag_rx.try_recv().is_ok() {}
 }
 
+/// Events emitted by the continuous microphone listener while a task runs.
+enum FollowUpEvent {
+    Partial(String),
+    Final(String),
+    Error(String),
+}
+
+/// Background listener active only while a task is running: records and
+/// transcribes whatever the user says, respecting the global mute flag. When
+/// muted it closes/releases the microphone and waits until unmuted.
+async fn continuous_listener(
+    app: AppHandle,
+    config: PilotConfig,
+    engine: SttEngine,
+    events: tokio::sync::mpsc::UnboundedSender<FollowUpEvent>,
+) {
+    let threshold = config.voice.vad_threshold.clamp(0.001, 0.2);
+    let silence_limit = Duration::from_millis(config.voice.silence_ms.clamp(200, 5000));
+    let engine_kind = engine.kind();
+    let partials_enabled = config.voice.streaming_partials
+        && engine.supports_partials()
+        && engine_kind != EngineKind::CloudStream;
+    let mut reported_error = false;
+
+    loop {
+        // While muted the microphone is not opened at all.
+        loop {
+            let state = app.state::<AppState>();
+            if state.is_exiting() {
+                return;
+            }
+            if !state.is_muted() {
+                break;
+            }
+            drop(state);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        let recorder = match MicRecorder::start() {
+            Ok(recorder) => recorder,
+            Err(error) => {
+                if !reported_error {
+                    reported_error = true;
+                    let _ = events.send(FollowUpEvent::Error(format!(
+                        "microphone error: {error}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                continue;
+            }
+        };
+        if reported_error {
+            reported_error = false;
+        }
+
+        let started = Instant::now();
+        let mut speech_started = false;
+        let mut last_voice = Instant::now();
+        let mut last_partial = Instant::now() - PARTIAL_INTERVAL;
+        let mut partial_task: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+        let mut live_stream: Option<DeepgramLive> = None;
+        let mut live_sent_samples = 0usize;
+        let mut last_emitted_partial = String::new();
+        let mut muted_now = false;
+        let mut exiting = false;
+
+        if engine_kind == EngineKind::CloudStream {
+            let stream_cfg = cloud_stream_config(&app, &config);
+            match DeepgramLive::connect(&stream_cfg).await {
+                Ok(live) => live_stream = Some(live),
+                Err(error) => {
+                    if !reported_error {
+                        reported_error = true;
+                        let _ =
+                            events.send(FollowUpEvent::Error(format!("Deepgram stream: {error}")));
+                    }
+                    drop(recorder);
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    continue;
+                }
+            }
+        }
+
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            {
+                let state = app.state::<AppState>();
+                if state.is_exiting() {
+                    exiting = true;
+                    break;
+                }
+                if state.is_muted() {
+                    muted_now = true;
+                    break;
+                }
+            }
+            if partial_task.as_ref().is_some_and(|task| task.is_finished()) {
+                if let Some(task) = partial_task.take() {
+                    if let Ok(Ok(text)) = task.await {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() && text != last_emitted_partial {
+                            last_emitted_partial = text.clone();
+                            let _ = events.send(FollowUpEvent::Partial(text));
+                        }
+                    }
+                }
+            }
+            let snapshot = recorder.snapshot();
+            if let Some(live) = live_stream.as_mut() {
+                if snapshot.len() > live_sent_samples {
+                    let _ = live.send_samples(&snapshot[live_sent_samples..]);
+                    live_sent_samples = snapshot.len();
+                }
+                while let Some(event) = live.try_recv() {
+                    match event {
+                        LiveEvent::Partial { text, .. } | LiveEvent::Final { text } => {
+                            let text = text.trim().to_string();
+                            if !text.is_empty() && text != last_emitted_partial {
+                                last_emitted_partial = text.clone();
+                                speech_started = true;
+                                last_voice = Instant::now();
+                                let _ = events.send(FollowUpEvent::Partial(text));
+                            }
+                        }
+                        LiveEvent::Error { message } => {
+                            if !reported_error {
+                                reported_error = true;
+                                let _ = events.send(FollowUpEvent::Error(format!(
+                                    "Deepgram stream: {message}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            let tail_len = (SAMPLE_RATE as usize * 700 / 1000).min(snapshot.len());
+            let tail = if tail_len == 0 {
+                &[][..]
+            } else {
+                &snapshot[snapshot.len() - tail_len..]
+            };
+            if has_speech(tail, threshold) {
+                speech_started = true;
+                last_voice = Instant::now();
+            }
+            if speech_started && last_voice.elapsed() >= silence_limit {
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(20) {
+                break;
+            }
+            if partial_task.is_none()
+                && speech_started
+                && partials_enabled
+                && last_partial.elapsed() >= PARTIAL_INTERVAL
+                && snapshot.len() > SAMPLE_RATE as usize / 2
+            {
+                let window_start = snapshot
+                    .len()
+                    .saturating_sub(SAMPLE_RATE as usize * 12);
+                let slice = &snapshot[window_start..];
+                let trimmed = trim_silence(slice, (threshold * 0.25).clamp(0.001, 0.05), 120);
+                last_partial = Instant::now();
+                if trimmed.len() > SAMPLE_RATE as usize / 2 {
+                    let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
+                    let engine_for_partial = engine.clone();
+                    partial_task = Some(tokio::spawn(async move {
+                        engine_for_partial
+                            .transcribe_partial(&wav)
+                            .await
+                            .map(|transcript| transcript.text)
+                            .map_err(|error| error.to_string())
+                    }));
+                }
+            }
+        }
+
+        if let Some(task) = partial_task.take() {
+            task.abort();
+        }
+        if exiting {
+            if let Some(live) = live_stream.take() {
+                live.abort();
+            }
+            drop(recorder);
+            return;
+        }
+        if muted_now {
+            if let Some(live) = live_stream.take() {
+                live.abort();
+            }
+            drop(recorder);
+            continue;
+        }
+        let samples = match recorder.stop() {
+            Ok(samples) => samples,
+            Err(error) => {
+                if let Some(live) = live_stream.take() {
+                    live.abort();
+                }
+                if !reported_error {
+                    reported_error = true;
+                    let _ = events.send(FollowUpEvent::Error(format!("recording error: {error}")));
+                }
+                continue;
+            }
+        };
+        if !speech_started || samples.len() < SAMPLE_RATE as usize / 4 {
+            if let Some(live) = live_stream.take() {
+                live.abort();
+            }
+            continue;
+        }
+        let trimmed = trim_silence(&samples, (threshold * 0.25).clamp(0.001, 0.05), 150);
+        let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
+        let result: Result<String, String> = if let Some(live) = live_stream.take() {
+            live.finish()
+                .await
+                .map(|transcript| transcript.text)
+                .map_err(|error| error.to_string())
+        } else {
+            engine
+                .transcribe(&wav)
+                .await
+                .map(|transcript| transcript.text)
+                .map_err(|error| error.to_string())
+        };
+        match result {
+            Ok(text) => {
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    let _ = events.send(FollowUpEvent::Final(text));
+                }
+            }
+            Err(error) => {
+                if !reported_error {
+                    reported_error = true;
+                    let _ =
+                        events.send(FollowUpEvent::Error(format!("transcription error: {error}")));
+                }
+            }
+        }
+    }
+}
+
 async fn voice_loop(app: AppHandle) {
     pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
@@ -1315,6 +1560,9 @@ async fn voice_loop(app: AppHandle) {
     let confirm_bar = ConfirmBar::spawn().ok().map(Arc::new);
     let chip = Chip::spawn().ok().map(Arc::new);
     let stop_watcher = StopWatcher::start().ok();
+    if let Some(overlay) = &listening_overlay {
+        overlay.set_muted(app.state::<AppState>().is_muted());
+    }
 
     let mut engine: Option<SttEngine> = None;
     let mut engine_key = String::new();
@@ -1548,6 +1796,15 @@ async fn voice_loop(app: AppHandle) {
                                 overlay.hide();
                             }
                         }
+                        ListeningAction::ToggleMute => {
+                            let muted = app.state::<AppState>().toggle_muted();
+                            if let Some(overlay) = &listening_overlay {
+                                overlay.set_muted(muted);
+                                if muted {
+                                    overlay.set_partial("");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1650,6 +1907,62 @@ async fn voice_loop(app: AppHandle) {
             if paused_overlay {
                 if let Some(overlay) = &listening_overlay {
                     overlay.show_paused();
+                }
+            }
+            continue 'outer;
+        }
+
+        // --- Muted: keep the overlay (mic button) visible but do not capture --
+        if app.state::<AppState>().is_muted() {
+            paused_overlay = false;
+            if config.appearance.listening_animation {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.set_muted(true);
+                    overlay.show_listening();
+                    overlay.set_partial("Muted");
+                }
+            } else if let Some(overlay) = &listening_overlay {
+                overlay.hide();
+            }
+            transition(&app, STATUS_LISTENING, "Microphone muted");
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let state = app.state::<AppState>();
+                if state.is_exiting()
+                    || !state.is_listening()
+                    || state.stt_test_requested()
+                    || state.overlay_editor_active()
+                    || state.generation() != generation
+                {
+                    break;
+                }
+                let mut pause_here = false;
+                if let Some(receiver) = overlay_actions.as_mut() {
+                    while let Ok(action) = receiver.try_recv() {
+                        match action {
+                            ListeningAction::ToggleMute => {
+                                let muted = app.state::<AppState>().toggle_muted();
+                                if let Some(overlay) = &listening_overlay {
+                                    overlay.set_muted(muted);
+                                    if !muted {
+                                        overlay.set_partial("");
+                                    }
+                                }
+                            }
+                            ListeningAction::TogglePause => {
+                                set_listening_external(&app, false);
+                                if let Some(overlay) = &listening_overlay {
+                                    overlay.show_paused();
+                                }
+                                paused_overlay = true;
+                                pause_here = true;
+                            }
+                            ListeningAction::Stop => {}
+                        }
+                    }
+                }
+                if pause_here || !app.state::<AppState>().is_muted() {
+                    break;
                 }
             }
             continue 'outer;
@@ -1814,6 +2127,19 @@ async fn voice_loop(app: AppHandle) {
                             // Cancel this utterance and keep listening.
                             manual_stop = true;
                         }
+                        ListeningAction::ToggleMute => {
+                            let muted = app.state::<AppState>().toggle_muted();
+                            if let Some(overlay) = &listening_overlay {
+                                overlay.set_muted(muted);
+                                if muted {
+                                    overlay.set_partial("");
+                                }
+                            }
+                            if muted {
+                                // Discard the current recording; outer loop waits muted.
+                                manual_stop = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1934,20 +2260,48 @@ async fn voice_loop(app: AppHandle) {
         transition(&app, STATUS_TRANSCRIBING, "Transcribing…");
         let trimmed = trim_silence(&samples, (threshold * 0.25).clamp(0.001, 0.05), 150);
         let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
-        let result: Result<String, String> = if let Some(live) = live_stream.take() {
-            live.finish()
-                .await
-                .map(|transcript| transcript.text)
-                .map_err(|error| error.to_string())
-        } else if engine_ref.kind() == EngineKind::CloudStream {
-            transcribe_cloud_stream(&app, &config, &trimmed).await
-        } else {
-            engine_ref
-                .transcribe(&wav)
-                .await
-                .map(|transcript| transcript.text)
-                .map_err(|error| error.to_string())
+        let transcribe_future = async {
+            if let Some(live) = live_stream.take() {
+                live.finish()
+                    .await
+                    .map(|transcript| transcript.text)
+                    .map_err(|error| error.to_string())
+            } else if engine_ref.kind() == EngineKind::CloudStream {
+                transcribe_cloud_stream(&app, &config, &trimmed).await
+            } else {
+                engine_ref
+                    .transcribe(&wav)
+                    .await
+                    .map(|transcript| transcript.text)
+                    .map_err(|error| error.to_string())
+            }
         };
+        let mut transcribe_future = Box::pin(transcribe_future);
+        let result: Result<String, String> = loop {
+            tokio::select! {
+                result = &mut transcribe_future => break result,
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    if let Some(receiver) = overlay_actions.as_mut() {
+                        while let Ok(action) = receiver.try_recv() {
+                            if matches!(action, ListeningAction::ToggleMute) {
+                                let muted = app.state::<AppState>().toggle_muted();
+                                if let Some(overlay) = &listening_overlay {
+                                    overlay.set_muted(muted);
+                                    if muted {
+                                        overlay.set_partial("");
+                                    }
+                                }
+                                app.state::<AppState>().tracer().event(
+                                    "microphone_mute",
+                                    serde_json::json!({ "muted": muted, "phase": "transcribing" }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        drop(transcribe_future);
         let text = match result {
             Ok(text) => text.trim().to_string(),
             Err(error) => {
@@ -2003,6 +2357,7 @@ async fn voice_loop(app: AppHandle) {
             level: config.autonomy.level,
             allow_passwords: config.autonomy.allow_passwords,
             allow_payments: config.autonomy.allow_payments,
+            allow_terminal: config.autonomy.allow_terminal,
             allow_send_without_confirm: config.autonomy.allow_send_without_confirm,
         });
         client_cfg.app_notes = config
@@ -2092,20 +2447,71 @@ async fn voice_loop(app: AppHandle) {
             watcher.reset();
         }
 
+        // Keep listening (and transcribing) while the task runs so the user can
+        // add information or interrupt with a new instruction; the brain
+        // decides per utterance whether to incorporate it or switch goals.
+        let (followup_tx, mut followup_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (voice_event_tx, mut voice_event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<FollowUpEvent>();
+        let listener_handle = tokio::spawn(continuous_listener(
+            app.clone(),
+            config.clone(),
+            engine_ref.clone(),
+            voice_event_tx,
+        ));
         let finished = {
             let Some(session) = client_session.as_mut() else {
+                listener_handle.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), listener_handle).await;
                 continue 'outer;
             };
-            let mut task = Box::pin(session.run_text(
+            let mut task = Box::pin(session.run_text_with_followups(
                 &text,
                 &client_cfg,
                 &mut executor,
                 &mut presenter,
                 &confirmer,
+                Some(&mut followup_rx),
             ));
             loop {
                 tokio::select! {
                     result = &mut task => break TaskFinished::Outcome(result),
+                    maybe_event = voice_event_rx.recv(), if !voice_event_rx.is_closed() => {
+                        if let Some(event) = maybe_event {
+                            match event {
+                                FollowUpEvent::Partial(text) => {
+                                    if let Some(overlay) = &listening_overlay {
+                                        overlay.set_partial(&text);
+                                    }
+                                    let _ = app.emit(
+                                        state::EVENT_TRANSCRIPT,
+                                        serde_json::json!({ "text": text, "final": false }),
+                                    );
+                                }
+                                FollowUpEvent::Final(text) => {
+                                    if let Some(overlay) = &listening_overlay {
+                                        overlay.set_partial(&text);
+                                    }
+                                    let _ = app.emit(
+                                        state::EVENT_TRANSCRIPT,
+                                        serde_json::json!({ "text": text, "final": true, "followup": true }),
+                                    );
+                                    app.state::<AppState>().tracer().event(
+                                        "user_followup",
+                                        serde_json::json!({ "text": text }),
+                                    );
+                                    let _ = followup_tx.send(text);
+                                }
+                                FollowUpEvent::Error(message) => {
+                                    app.state::<AppState>().tracer().event(
+                                        "followup_listener_error",
+                                        serde_json::json!({ "message": message }),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(80)) => {
                         let mut stop_now = stop_watcher
                             .as_ref()
@@ -2127,6 +2533,21 @@ async fn voice_loop(app: AppHandle) {
                                         set_listening_external(&app, false);
                                         stop_now = true;
                                     }
+                                    ListeningAction::ToggleMute => {
+                                        let muted = app.state::<AppState>().toggle_muted();
+                                        if let Some(overlay) = &listening_overlay {
+                                            overlay.set_muted(muted);
+                                            if muted {
+                                                overlay.set_partial("Muted");
+                                            } else {
+                                                overlay.set_partial("");
+                                            }
+                                        }
+                                        app.state::<AppState>().tracer().event(
+                                            "microphone_mute",
+                                            serde_json::json!({ "muted": muted, "phase": "task" }),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2137,6 +2558,9 @@ async fn voice_loop(app: AppHandle) {
                 }
             }
         };
+        // Stop listening before the next utterance opens the microphone again.
+        listener_handle.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(500), listener_handle).await;
 
         match finished {
             TaskFinished::Stopped => {

@@ -32,6 +32,9 @@ impl ListeningOverlay {
 
     pub fn hide(&self) {}
 
+    /// Show or hide the muted state; no-op on non-Windows.
+    pub fn set_muted(&self, _muted: bool) {}
+
     /// Returns a receiver of overlay control actions; always `None` here
     /// because the overlay cannot be spawned off Windows.
     pub fn take_action_receiver(&self) -> Option<UnboundedReceiver<ListeningAction>> {

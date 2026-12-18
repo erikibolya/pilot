@@ -8,6 +8,7 @@
 //! real `tokio::sync::mpsc::unbounded_channel` for user actions, so tests
 //! exercise the same receiver path without creating any window.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -32,6 +33,7 @@ pub struct ListeningOverlay {
     actions_tx: UnboundedSender<ListeningAction>,
     actions_rx: Mutex<Option<UnboundedReceiver<ListeningAction>>>,
     state: Mutex<TestState>,
+    muted: AtomicBool,
 }
 
 impl ListeningOverlay {
@@ -47,6 +49,7 @@ impl ListeningOverlay {
                 style: default_listening_style(),
                 editor: None,
             }),
+            muted: AtomicBool::new(false),
         })
     }
 
@@ -85,6 +88,12 @@ impl ListeningOverlay {
         let mut state = self.lock_state();
         state.visible = false;
         state.partial.clear();
+    }
+
+    /// Show or hide the muted state of the microphone control. Thread-safe;
+    /// persists across mode changes and hide/show.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::SeqCst);
     }
 
     /// Returns the receiver of overlay control actions (only the first call
@@ -126,11 +135,15 @@ impl ListeningOverlay {
     }
 
     /// Test hook: simulate clicking `control`. Emits its action only while the
-    /// overlay is visible, the current mode shows controls and editor drag
-    /// mode is not active; returns whether the click was delivered.
+    /// overlay is visible, editor drag mode is not active and the current mode
+    /// actually shows that control (Mute in every mode; TogglePause/Stop only
+    /// in Listening/Paused); returns whether the click was delivered.
     pub(crate) fn click_control(&self, control: ListeningControl) -> bool {
         let state = self.lock_state();
-        if !state.visible || !state.mode.has_controls() || state.editor.is_some() {
+        if !state.visible || state.editor.is_some() {
+            return false;
+        }
+        if !matches!(control, ListeningControl::Mute) && !state.mode.has_controls() {
             return false;
         }
         let _ = self.actions_tx.send(control.action());
@@ -155,6 +168,10 @@ impl ListeningOverlay {
 
     pub(crate) fn editor_active(&self) -> bool {
         self.lock_state().editor.is_some()
+    }
+
+    pub(crate) fn muted(&self) -> bool {
+        self.muted.load(Ordering::SeqCst)
     }
 }
 
@@ -211,6 +228,7 @@ mod tests {
         assert!(overlay.editor_active());
         overlay.show_listening();
         // Button clicks do nothing while editor drag mode is active.
+        assert!(!overlay.click_control(ListeningControl::Mute));
         assert!(!overlay.click_control(ListeningControl::Stop));
         assert!(!overlay.click_control(ListeningControl::TogglePause));
         assert!(rx.try_recv().is_err());
@@ -222,12 +240,43 @@ mod tests {
         overlay.show_paused();
         assert!(overlay.editor_active());
         assert!(!overlay.click_control(ListeningControl::Stop));
+        assert!(!overlay.click_control(ListeningControl::Mute));
 
         // Leaving editor mode restores normal control clicks.
         overlay.set_editor(None);
         assert!(!overlay.editor_active());
         assert!(overlay.click_control(ListeningControl::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
+        assert!(overlay.click_control(ListeningControl::Mute));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
         drop(drag_rx);
+    }
+
+    #[test]
+    fn test_double_set_muted_is_thread_safe_and_persists() {
+        let overlay = std::sync::Arc::new(ListeningOverlay::spawn().expect("test double spawn"));
+        assert!(!overlay.muted());
+        overlay.set_muted(true);
+        assert!(overlay.muted());
+
+        // Mute state survives mode changes, pause and hide/show.
+        overlay.show_listening();
+        assert!(overlay.muted());
+        overlay.show_thinking();
+        assert!(overlay.muted());
+        overlay.show_paused();
+        assert!(overlay.muted());
+        overlay.hide();
+        overlay.show_acting();
+        assert!(overlay.muted());
+
+        // Thread-safe shared handle.
+        let shared = std::sync::Arc::clone(&overlay);
+        let handle = std::thread::spawn(move || {
+            shared.set_muted(false);
+            shared.muted()
+        });
+        assert!(!handle.join().expect("thread joins"));
+        assert!(!overlay.muted());
     }
 }

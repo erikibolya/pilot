@@ -5,10 +5,12 @@
 //! visualizer (listening waveform orb + bars, transcribing shimmer, thinking
 //! spinner, acting pulse) and an optional live partial transcript in a caption
 //! bubble above the pill. The pill is click-through everywhere except on its
-//! two round control buttons (Pause/Play and Stop) in the listening and
-//! paused states, so the user can pause or stop without opening the app. On
-//! other platforms it is a stub. In unit-test builds a test double backed by
-//! real `tokio::sync::mpsc` channels is selected so `cargo test` never creates
+//! round control buttons, so the user can mute the microphone, pause or stop
+//! without opening the app. The listening and paused states show three buttons
+//! (Mute, Pause/Play and Stop); the working states (Transcribing, Thinking,
+//! Acting) keep the Mute button in the pill's right control slot. On other
+//! platforms it is a stub. In unit-test builds a test double backed by real
+//! `tokio::sync::mpsc` channels is selected so `cargo test` never creates
 //! desktop windows; the pure helpers below are always compiled and tested.
 
 /// Amber accent (`#FFB020`).
@@ -80,6 +82,8 @@ impl ListeningState {
 /// User action emitted by the controls inside the listening overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListeningAction {
+    /// Toggle the microphone mute state.
+    ToggleMute,
     /// Pause listening, or resume when the overlay is in the paused state.
     TogglePause,
     /// Stop listening / cancel the current session.
@@ -131,7 +135,8 @@ impl ListeningMode {
         }
     }
 
-    /// Whether this mode shows the pill's control buttons.
+    /// Whether this mode shows the pause/stop control buttons. Every mode
+    /// shows at least the mute button (see [`listening_controls`]).
     pub fn has_controls(self) -> bool {
         matches!(self, ListeningMode::Listening | ListeningMode::Paused)
     }
@@ -328,6 +333,8 @@ impl ListeningRect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum ListeningControl {
+    /// Toggle the microphone mute state.
+    Mute,
     /// Pause while listening, play/resume while paused.
     TogglePause,
     /// Stop listening / cancel the paused session.
@@ -339,26 +346,27 @@ impl ListeningControl {
     /// Action emitted when this control is clicked.
     pub fn action(self) -> ListeningAction {
         match self {
+            ListeningControl::Mute => ListeningAction::ToggleMute,
             ListeningControl::TogglePause => ListeningAction::TogglePause,
             ListeningControl::Stop => ListeningAction::Stop,
         }
     }
 }
 
-/// Rectangles of the two pill control buttons (`[TogglePause, Stop]`),
-/// relative to the overlay window, or `None` when the mode hides the controls.
-/// The buttons are round, 34 logical px in diameter, vertically centred inside
-/// the pill and anchored to its right edge.
+/// Rectangles of the pill control buttons, relative to the overlay window,
+/// ordered left to right. The listening and paused modes show three buttons
+/// (`[Mute, TogglePause, Stop]`); the working modes (Transcribing, Thinking,
+/// Acting) keep only `Mute`, placed in the pill's right control slot (where
+/// `Stop` sits in the listening/paused modes). The buttons are round, 34
+/// logical px in diameter, vertically centred inside the pill and anchored to
+/// its right edge.
 #[allow(dead_code)]
 pub(crate) fn listening_controls(
     layout: &ListeningLayout,
     scale: f32,
     mode: ListeningMode,
-) -> Option<[(ListeningControl, ListeningRect); 2]> {
+) -> Vec<(ListeningControl, ListeningRect)> {
     use crate::helpers::scale_px;
-    if !mode.has_controls() {
-        return None;
-    }
     let size = scale_px(LISTENING_BUTTON_SIZE, scale);
     let gap = scale_px(LISTENING_BUTTON_GAP, scale);
     let margin = scale_px(LISTENING_BUTTON_MARGIN, scale);
@@ -367,6 +375,15 @@ pub(crate) fn listening_controls(
     let bottom = top + size;
     let stop_right = pill_right - margin;
     let stop_left = stop_right - size;
+    let stop = ListeningRect {
+        left: stop_left,
+        top,
+        right: stop_right,
+        bottom,
+    };
+    if !mode.has_controls() {
+        return vec![(ListeningControl::Mute, stop)];
+    }
     let toggle_right = stop_left - gap;
     let toggle_left = toggle_right - size;
     let toggle = ListeningRect {
@@ -375,21 +392,24 @@ pub(crate) fn listening_controls(
         right: toggle_right,
         bottom,
     };
-    let stop = ListeningRect {
-        left: stop_left,
+    let mute_right = toggle_left - gap;
+    let mute_left = mute_right - size;
+    let mute = ListeningRect {
+        left: mute_left,
         top,
-        right: stop_right,
+        right: mute_right,
         bottom,
     };
-    Some([
+    vec![
+        (ListeningControl::Mute, mute),
         (ListeningControl::TogglePause, toggle),
         (ListeningControl::Stop, stop),
-    ])
+    ]
 }
 
 /// Hit-test a point in window-local pixels against the visible control
-/// buttons. Returns `None` outside the buttons, in the shadow/caption margins,
-/// and in modes without controls.
+/// buttons. Returns `None` outside the buttons and in the shadow/caption
+/// margins. Every mode exposes at least the mute button.
 #[allow(dead_code)]
 pub(crate) fn hit_listening_control(
     layout: &ListeningLayout,
@@ -398,12 +418,10 @@ pub(crate) fn hit_listening_control(
     x: i32,
     y: i32,
 ) -> Option<ListeningControl> {
-    listening_controls(layout, scale, mode).and_then(|controls| {
-        controls
-            .iter()
-            .find(|(_, rect)| rect.contains(x, y))
-            .map(|(control, _)| *control)
-    })
+    listening_controls(layout, scale, mode)
+        .into_iter()
+        .find(|(_, rect)| rect.contains(x, y))
+        .map(|(control, _)| control)
 }
 
 #[cfg(all(windows, not(test)))]
@@ -706,6 +724,10 @@ mod tests {
         assert!(!ListeningMode::Acting.has_controls());
 
         assert_eq!(
+            ListeningControl::Mute.action(),
+            ListeningAction::ToggleMute
+        );
+        assert_eq!(
             ListeningControl::TogglePause.action(),
             ListeningAction::TogglePause
         );
@@ -715,16 +737,18 @@ mod tests {
     #[test]
     fn control_buttons_layout_and_hit_testing() {
         let layout = listening_layout((0, 0, 1920, 1040), 1.0);
-        let controls =
-            listening_controls(&layout, 1.0, ListeningMode::Listening).expect("listening controls");
-        let (toggle_control, toggle) = controls[0];
-        let (stop_control, stop) = controls[1];
+        let controls = listening_controls(&layout, 1.0, ListeningMode::Listening);
+        assert_eq!(controls.len(), 3);
+        let (mute_control, mute) = controls[0];
+        let (toggle_control, toggle) = controls[1];
+        let (stop_control, stop) = controls[2];
+        assert_eq!(mute_control, ListeningControl::Mute);
         assert_eq!(toggle_control, ListeningControl::TogglePause);
         assert_eq!(stop_control, ListeningControl::Stop);
 
         let pill_right = layout.pill_left + layout.pill_width;
         let pill_cy = layout.pill_top + layout.pill_height / 2;
-        for rect in [toggle, stop] {
+        for rect in [mute, toggle, stop] {
             assert_eq!(rect.width(), LISTENING_BUTTON_SIZE);
             assert_eq!(rect.height(), LISTENING_BUTTON_SIZE);
             assert!(rect.left >= layout.pill_left);
@@ -733,47 +757,52 @@ mod tests {
             assert!(rect.bottom <= layout.pill_top + layout.pill_height);
             assert_eq!(rect.top + rect.height() / 2, pill_cy);
         }
-        // Both buttons sit in the right half of the pill, separated by the
-        // gap, and the stop button honours the right margin.
-        assert!(toggle.left > layout.pill_left + layout.pill_width / 2);
+        // The three buttons sit in the right half of the pill, ordered left to
+        // right [Mute, TogglePause, Stop], separated by the gap, with Stop
+        // honouring the right margin.
+        assert!(mute.left > layout.pill_left + layout.pill_width / 2);
+        assert!(mute.left >= layout.pill_left + 100 + 170);
+        assert_eq!(mute.right + LISTENING_BUTTON_GAP, toggle.left);
         assert_eq!(toggle.right + LISTENING_BUTTON_GAP, stop.left);
         assert_eq!(stop.right, pill_right - LISTENING_BUTTON_MARGIN);
 
-        // Hit-testing in the listening state: [pause][stop].
+        // Hit-testing in the listening state: [mute][pause][stop].
         let mode = ListeningMode::Listening;
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, toggle.left, toggle.top),
-            Some(ListeningControl::TogglePause)
-        );
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, toggle.right - 1, toggle.bottom - 1),
-            Some(ListeningControl::TogglePause)
-        );
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, stop.left, stop.top),
-            Some(ListeningControl::Stop)
-        );
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, stop.right - 1, stop.bottom - 1),
-            Some(ListeningControl::Stop)
-        );
-        // Rectangles are half-open: the right/bottom edges are outside.
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, toggle.right, toggle.top),
-            None
-        );
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, stop.right, stop.top),
-            None
-        );
-        assert_eq!(
-            hit_listening_control(&layout, 1.0, mode, stop.left, stop.bottom),
-            None
-        );
-        // Gap between the buttons, pill body (icon and text area), caption
+        for (rect, expected) in [
+            (mute, ListeningControl::Mute),
+            (toggle, ListeningControl::TogglePause),
+            (stop, ListeningControl::Stop),
+        ] {
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, mode, rect.left, rect.top),
+                Some(expected)
+            );
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, mode, rect.right - 1, rect.bottom - 1),
+                Some(expected)
+            );
+            // Rectangles are half-open: the right/bottom edges are outside.
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, mode, rect.right, rect.top),
+                None
+            );
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, mode, rect.left, rect.bottom),
+                None
+            );
+        }
+        // Gaps between the buttons, pill body (icon and text area), caption
         // area, glow margins and points outside the window never hit.
         assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, mute.right + 1, mute.top + 5),
+            None
+        );
+        assert_eq!(
             hit_listening_control(&layout, 1.0, mode, toggle.right + 1, toggle.top + 5),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, mute.left - 1, pill_cy),
             None
         );
         assert_eq!(
@@ -811,10 +840,19 @@ mod tests {
             None
         );
 
-        // Paused state: same two buttons, the left one is now play/resume.
-        let paused =
-            listening_controls(&layout, 1.0, ListeningMode::Paused).expect("paused controls");
+        // Paused state: same three buttons, TogglePause is now play/resume.
+        let paused = listening_controls(&layout, 1.0, ListeningMode::Paused);
         assert_eq!(paused, controls);
+        assert_eq!(
+            hit_listening_control(
+                &layout,
+                1.0,
+                ListeningMode::Paused,
+                mute.left + 4,
+                mute.top + 4
+            ),
+            Some(ListeningControl::Mute)
+        );
         assert_eq!(
             hit_listening_control(
                 &layout,
@@ -840,54 +878,84 @@ mod tests {
             None
         );
 
-        // Control buttons only exist and hit-test in the listening/paused modes.
-        for hidden in [
+        // Working modes keep only the mute button, placed in the stop slot;
+        // pause/stop are not exposed there.
+        for working in [
             ListeningMode::Transcribing,
             ListeningMode::Thinking,
             ListeningMode::Acting,
         ] {
-            assert!(listening_controls(&layout, 1.0, hidden).is_none());
-            for rect in [toggle, stop] {
-                let cx = rect.left + rect.width() / 2;
-                let cy = rect.top + rect.height() / 2;
-                assert_eq!(hit_listening_control(&layout, 1.0, hidden, cx, cy), None);
-            }
+            let list = listening_controls(&layout, 1.0, working);
+            assert_eq!(list.len(), 1);
+            let (control, rect) = list[0];
+            assert_eq!(control, ListeningControl::Mute);
+            assert_eq!(rect, stop, "mute reuses the stop slot in working modes");
+            assert_eq!(rect.right, pill_right - LISTENING_BUTTON_MARGIN);
+            let cx = rect.left + rect.width() / 2;
+            let cy = rect.top + rect.height() / 2;
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, working, cx, cy),
+                Some(ListeningControl::Mute)
+            );
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, working, rect.left, rect.top),
+                Some(ListeningControl::Mute)
+            );
+            let tcx = toggle.left + toggle.width() / 2;
+            let tcy = toggle.top + toggle.height() / 2;
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, working, tcx, tcy),
+                None
+            );
         }
 
         // At 150 % DPI the buttons scale with the layout and remain inside.
         let scaled_layout = listening_layout((0, 0, 1920, 1040), 1.5);
-        let scaled = listening_controls(&scaled_layout, 1.5, ListeningMode::Listening)
-            .expect("scaled controls");
-        let scaled_toggle = scaled[0].1;
-        let scaled_stop = scaled[1].1;
-        assert_eq!(scaled_toggle.width(), 51);
-        assert_eq!(scaled_toggle.height(), 51);
-        assert_eq!(scaled_stop.width(), 51);
+        let scaled = listening_controls(&scaled_layout, 1.5, ListeningMode::Listening);
+        assert_eq!(scaled.len(), 3);
+        let (_, scaled_mute) = scaled[0];
+        let (_, scaled_toggle) = scaled[1];
+        let (_, scaled_stop) = scaled[2];
+        for rect in [scaled_mute, scaled_toggle, scaled_stop] {
+            assert_eq!(rect.width(), 51);
+            assert_eq!(rect.height(), 51);
+            assert!(rect.left >= scaled_layout.pill_left);
+            assert!(rect.right <= scaled_layout.pill_left + scaled_layout.pill_width);
+        }
+        assert_eq!(scaled_mute.right + 12, scaled_toggle.left);
+        assert_eq!(scaled_toggle.right + 12, scaled_stop.left);
         assert!(scaled_stop.right <= scaled_layout.pill_left + scaled_layout.pill_width - 24);
-        assert!(scaled_toggle.left > scaled_layout.pill_left + scaled_layout.pill_width / 2);
-        let tcx = scaled_toggle.left + scaled_toggle.width() / 2;
-        let tcy = scaled_toggle.top + scaled_toggle.height() / 2;
+        assert!(scaled_mute.left > scaled_layout.pill_left + scaled_layout.pill_width / 2);
+        for (rect, expected) in [
+            (scaled_mute, ListeningControl::Mute),
+            (scaled_toggle, ListeningControl::TogglePause),
+            (scaled_stop, ListeningControl::Stop),
+        ] {
+            let cx = rect.left + rect.width() / 2;
+            let cy = rect.top + rect.height() / 2;
+            assert_eq!(
+                hit_listening_control(&scaled_layout, 1.5, ListeningMode::Paused, cx, cy),
+                Some(expected)
+            );
+        }
+        // Working mode at 150 %: the single mute button stays clickable in the
+        // right control slot.
+        let scaled_working =
+            listening_controls(&scaled_layout, 1.5, ListeningMode::Thinking);
+        assert_eq!(scaled_working.len(), 1);
+        assert_eq!(scaled_working[0].0, ListeningControl::Mute);
+        assert_eq!(scaled_working[0].1, scaled_stop);
+        let wcx = scaled_working[0].1.left + scaled_working[0].1.width() / 2;
+        let wcy = scaled_working[0].1.top + scaled_working[0].1.height() / 2;
         assert_eq!(
-            hit_listening_control(
-                &scaled_layout,
-                1.5,
-                ListeningMode::Listening,
-                tcx,
-                tcy
-            ),
-            Some(ListeningControl::TogglePause)
-        );
-        let scx = scaled_stop.left + scaled_stop.width() / 2;
-        let scy = scaled_stop.top + scaled_stop.height() / 2;
-        assert_eq!(
-            hit_listening_control(&scaled_layout, 1.5, ListeningMode::Paused, scx, scy),
-            Some(ListeningControl::Stop)
+            hit_listening_control(&scaled_layout, 1.5, ListeningMode::Acting, wcx, wcy),
+            Some(ListeningControl::Mute)
         );
 
         // An invalid scale falls back to 1.0, matching `listening_layout`.
         assert_eq!(
             listening_controls(&layout, f32::NAN, ListeningMode::Listening),
-            Some(controls)
+            controls
         );
     }
 
@@ -903,39 +971,49 @@ mod tests {
         );
 
         // Hidden overlay: clicks are not delivered.
+        assert!(!overlay.click_control(ListeningControl::Mute));
         assert!(!overlay.click_control(ListeningControl::Stop));
+        assert!(!overlay.click_control(ListeningControl::TogglePause));
         assert!(rx.try_recv().is_err());
 
         overlay.show_listening();
+        assert!(overlay.click_control(ListeningControl::Mute));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
         assert!(overlay.click_control(ListeningControl::TogglePause));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
         assert!(overlay.click_control(ListeningControl::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
 
-        // Paused: play emits TogglePause, stop emits Stop.
+        // Paused: mute, play/resume and stop all emit their actions.
         overlay.show_paused();
+        assert!(overlay.click_control(ListeningControl::Mute));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
         assert!(overlay.click_control(ListeningControl::TogglePause));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
         assert!(overlay.click_control(ListeningControl::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
 
-        // Transcribing / thinking / acting hide the controls.
+        // Transcribing / thinking / acting keep only the mute button clickable.
         for show in [
             ListeningOverlay::show_transcribing as fn(&ListeningOverlay),
             ListeningOverlay::show_thinking,
             ListeningOverlay::show_acting,
         ] {
             show(&overlay);
+            assert!(overlay.click_control(ListeningControl::Mute));
+            assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
             assert!(!overlay.click_control(ListeningControl::TogglePause));
             assert!(!overlay.click_control(ListeningControl::Stop));
+            assert!(rx.try_recv().is_err());
         }
-        assert!(rx.try_recv().is_err());
 
         // Test hook: simulated actions arrive through the same channel.
         overlay.push_action(ListeningAction::Stop);
         overlay.push_action(ListeningAction::TogglePause);
+        overlay.push_action(ListeningAction::ToggleMute);
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
         assert!(rx.try_recv().is_err());
     }
 
@@ -1008,7 +1086,10 @@ mod tests {
         let copied = action;
         assert_eq!(action, copied);
         assert_ne!(ListeningAction::TogglePause, ListeningAction::Stop);
+        assert_ne!(ListeningAction::ToggleMute, ListeningAction::TogglePause);
+        assert_ne!(ListeningAction::ToggleMute, ListeningAction::Stop);
         assert!(format!("{:?}", ListeningAction::Stop).contains("Stop"));
+        assert!(format!("{:?}", ListeningAction::ToggleMute).contains("ToggleMute"));
 
         // The handle is Sync, so it can be shared and the receiver taken from
         // another thread.

@@ -137,6 +137,7 @@ pub struct AppState {
     stt_test_stop: AtomicBool,
     overlay_editor_active: AtomicBool,
     overlay_preview: Mutex<Option<AppearanceConfig>>,
+    muted: AtomicBool,
     tracer: Arc<DebugTracer>,
 }
 
@@ -176,6 +177,7 @@ impl AppState {
             stt_test_stop: AtomicBool::new(false),
             overlay_editor_active: AtomicBool::new(false),
             overlay_preview: Mutex::new(None),
+            muted: AtomicBool::new(false),
             tracer,
         };
         (state, !existed)
@@ -387,6 +389,23 @@ impl AppState {
     /// True once the user asked to stop the active test.
     pub fn stt_test_stop_requested(&self) -> bool {
         self.stt_test_stop.load(Ordering::SeqCst)
+    }
+
+    /// True while the microphone is muted via the overlay mic button.
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::SeqCst)
+    }
+
+    /// Sets the runtime microphone mute flag and returns the new value.
+    pub fn set_muted(&self, muted: bool) -> bool {
+        self.muted.store(muted, Ordering::SeqCst);
+        muted
+    }
+
+    /// Toggles the runtime microphone mute flag and returns the new value.
+    pub fn toggle_muted(&self) -> bool {
+        let next = !self.is_muted();
+        self.set_muted(next)
     }
 
     /// True while Settings → Appearance has the on-screen overlay editor open.
@@ -711,6 +730,19 @@ mod tests {
         assert!(redacted.ends_with('…'));
         assert!(redacted.chars().count() <= 401);
         assert!(!redacted.contains(&"a".repeat(10)));
+    }
+
+    #[test]
+    fn mute_flag_toggles_and_starts_unmuted() {
+        let (state, _) = AppState::load();
+        assert!(!state.is_muted());
+        assert!(state.toggle_muted());
+        assert!(state.is_muted());
+        assert!(!state.toggle_muted());
+        assert!(!state.is_muted());
+        assert!(state.set_muted(true));
+        assert!(state.is_muted());
+        assert!(!state.set_muted(false));
     }
 
     #[test]

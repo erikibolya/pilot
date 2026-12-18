@@ -6,23 +6,24 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.8** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.9** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
 - **Tray-first app** — no desktop or Start menu clutter. Left-click the tray icon to open Settings; the menu has *Pause/Resume Listening*, *Check for Updates* and *Quit*.
 - **Modern Settings window** (Tauri v2 + React 19 + Tailwind CSS 4) — dark/light themes, accent colors, English and Czech, auto-save, inline help and diagnostics. Same desktop stack as [Atrium](https://github.com/erikibolya/atrium).
 - **Hands-free voice** — the microphone is always ready; speak, pause briefly, and Pilot transcribes, understands and acts. Push-to-talk toggle is available in Settings.
+- **Keep listening while working + mute** — Pilot keeps transcribing while a task runs so you can add missing information or interrupt with a new instruction; the planner decides whether to incorporate it or switch goals. The microphone button on the listening overlay mutes capture (muted audio is never transcribed or sent); it works before, during and after recording.
 - **Fast streaming speech-to-text** — persistent local faster-whisper worker on GPU (CUDA) or CPU with live partial transcripts; cloud HTTP (Groq/OpenAI-compatible), Deepgram streaming, hybrid (local partials + cloud final) and a native ONNX slot. Choose the engine in **Settings → Voice** — the **Test speech recognition** button there records one utterance straight into the selected engine, shows live partials plus the final transcript with recording and finalize latency, and never sends anything to the brain or performs actions.
 - **Vision + multi-monitor** — one screenshot of the active monitor is attached to the task automatically (OpenCode vision sessions or OpenAI-compatible `image_url`), and click coordinates are translated from that monitor to the virtual desktop. **Settings → General → Monitor & multi-monitor** chooses *Follow active window* (default: capture/control whichever monitor owns the foreground window) or *Always primary monitor* (bring the foreground window / newly opened apps to the primary monitor before acting). Vision toggle stays in **Settings → Brain & Integrations**.
 - **Overlays** — animated listening pill + live caption, redesigned glass CHIP for answers, colored control-frame glow around all monitors while Pilot is acting, and a clickable confirmation card with `Ctrl+Alt+Enter` / `Ctrl+Alt+Esc` (timeout = deny). Every overlay is configurable in **Settings → Appearance → Configure overlays on screen**: the real CHIP, listening pill, confirmation card and control frame appear on the desktop so you can drag them with the mouse (across monitors) and fine-tune position, size, opacity, colour and frame thickness; defaults keep the CHIP above the listening pill so they never overlap.
-- **Autonomy 0–4** — from *Prepare only* (nothing executes, everything is just proposed) through *Confirm everything* and *Cautious* (default) to *Independent* and *Full autonomy* (opt-in). Password-field typing and payments are separate opt-in switches; Pilot never reads or sends your passwords to any model.
+- **Autonomy 0–4** — from *Prepare only* (nothing executes, everything is just proposed) through *Confirm everything* and *Cautious* (default) to *Independent* and *Full autonomy* (opt-in). Password-field typing, payments and terminal/script launches (`cmd`, PowerShell, `.bat`/`.ps1`, …) are separate opt-in switches at Full autonomy; Pilot never reads or sends your passwords to any model.
 - **Any brain** — OpenCode locally (`opencode:deepseek/deepseek-flash`), OpenAI-compatible endpoints with SSE streaming (OpenRouter, DeepSeek, OpenAI, Ollama, LM Studio, vLLM), or the offline `fake:demo`.
 - **Instant commands** — common requests (`scroll down`, `next tab`, `zoom in`, `open notepad`, `type …`) run without a model call through the same safety gate.
 - **MCP server** — expose Pilot to Claude Code, Codex and Cursor over stdio (`pilot mcp`) or the tray app's authenticated local HTTP endpoint `http://127.0.0.1:<port>/mcp` (Bearer token from Settings → MCP & Tools): `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`.
 - **Installer + signed updates** — GitHub Release installer (`Pilot-Setup-<version>.exe`) with an **Ed25519-signed update manifest** (`Pilot-Update.json` + `.sig`, public key compiled into the updater); one-click update check and silent install from Settings or `pilot update`. (The exe itself is not Authenticode-signed yet.)
 - **Consent before the first frame** — a first-run onboarding screen explains what leaves the computer and blocks screen capture, voice and tasks until you agree (or choose *Keep paused*). No telemetry.
-- **Persistent session + multi-turn** — the tray app keeps one brain session across utterances (conversation history, task list, per-app notes, autonomy), and a task can take up to 4 observe → replan turns with fresh screenshots/elements and command results.
+- **Persistent session + multi-turn** — the tray app keeps one brain session across utterances (conversation history, task list, per-app notes, autonomy), and a task can take up to 8 observe → replan turns with fresh screenshots/elements and command results. Pilot performs obvious substeps itself and stores unfinished work in the task list so it can resume once missing information arrives.
 - **Debug & Logs** — optional per-task tracing in **Settings → Debug & Logs**: transcript, planner prompt and raw output, commands and results, UI element snapshots, logs and captured screenshots with timing. Add a note about what went wrong, copy the annotated Markdown report and open the trace folder to attach screenshots to a bug report. Off by default; traces may contain sensitive screen/text content.
 
 ## Install
@@ -32,7 +33,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.8.exe
+dist\Pilot-Setup-0.2.9.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.
@@ -43,7 +44,7 @@ Open **Pilot Settings** from the tray and press **Check for updates** (or run `p
 
 ### Releasing a new build
 
-1. Bump `version` in the root `Cargo.toml` and `apps/desktop/src-tauri/Cargo.toml` / `apps/desktop/src-tauri/tauri.conf.json` and `apps/desktop/src/lib/types.ts`.
+1. Bump `version` in the root `Cargo.toml`, `apps/desktop/src-tauri/Cargo.toml` / `tauri.conf.json`, `apps/desktop/package.json` / `package-lock.json` and `apps/desktop/src/lib/types.ts` (plus the version assertion in `apps/desktop/tests/settings.test.tsx`).
 2. Commit and push a tag: `git tag v0.2.1 && git push origin v0.2.1`.
 3. [`.github/workflows/release.yml`](.github/workflows/release.yml) builds `pilot.exe`, `pilot-desktop.exe`, `Pilot-Setup-<version>.exe` and `SHA256SUMS`, then publishes the GitHub Release. Installed apps find it on the next check.
 

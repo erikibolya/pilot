@@ -78,6 +78,7 @@ struct LiveSignals {
     results_tx: watch::Sender<u64>,
     frames_tx: watch::Sender<u64>,
     elements_tx: watch::Sender<u64>,
+    followups: Arc<Mutex<Vec<String>>>,
 }
 
 impl LiveSignals {
@@ -90,7 +91,27 @@ impl LiveSignals {
             results_tx,
             frames_tx,
             elements_tx,
+            followups: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    async fn clear_followups(&self) {
+        self.followups.lock().await.clear();
+    }
+
+    async fn push_followup(&self, text: String) {
+        let mut followups = self.followups.lock().await;
+        followups.push(text);
+        // Keep the steering context bounded.
+        if followups.len() > 12 {
+            let excess = followups.len() - 12;
+            followups.drain(..excess);
+        }
+    }
+
+    async fn take_followups(&self) -> Vec<String> {
+        let mut followups = self.followups.lock().await;
+        std::mem::take(&mut *followups)
     }
 
     async fn clear_results(&self) {
@@ -699,7 +720,9 @@ async fn handle_client_message(
                 previous_outcomes: Vec::new(),
                 active_app: meta.active_app.clone(),
                 app_notes: meta.app_notes.clone(),
+                user_followups: Vec::new(),
             };
+            signals.clear_followups().await;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let context = TaskContext {
                 backend: state.backend.clone(),
@@ -819,6 +842,44 @@ async fn handle_client_message(
             signals.frames_tx.send_modify(|v| *v = v.wrapping_add(1));
             Flow::Continue
         }
+        ClientToBrain::UserFollowUp { session, text } => {
+            if session != meta.id {
+                if send_log(
+                    sink,
+                    &meta.id,
+                    "warn",
+                    "Neznámá session – dodatečný pokyn ignoruji.",
+                )
+                .await
+                .is_err()
+                {
+                    return Flow::Close;
+                }
+                return Flow::Continue;
+            }
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return Flow::Continue;
+            }
+            let has_active_task = active
+                .as_ref()
+                .map(|task| !task.handle.is_finished())
+                .unwrap_or(false);
+            if has_active_task {
+                signals.push_followup(text).await;
+            } else if send_log(
+                sink,
+                &meta.id,
+                "warn",
+                "Dodatečný pokyn přišel, ale žádný úkol neběží – ignoruji.",
+            )
+            .await
+            .is_err()
+            {
+                return Flow::Close;
+            }
+            Flow::Continue
+        }
         ClientToBrain::Stop { session } => {
             if session != meta.id {
                 if send_log(
@@ -874,8 +935,17 @@ async fn run_task(
     let mut frames_rx = context.signals.frames_tx.subscribe();
     let mut elements_rx = context.signals.elements_tx.subscribe();
     let mut previous_outcomes: Vec<String> = Vec::new();
+    let mut user_followups: Vec<String> = Vec::new();
     let mut last_speech: Option<String> = None;
     let mut instant_script = instant;
+    const MAX_FOLLOWUPS: usize = 10;
+
+    let trim_followups = |followups: &mut Vec<String>| {
+        if followups.len() > MAX_FOLLOWUPS {
+            let excess = followups.len() - MAX_FOLLOWUPS;
+            followups.drain(..excess);
+        }
+    };
 
     let outcome = 'turns: loop {
         for turn_index in 0..MAX_PLANNER_TURNS {
@@ -890,8 +960,13 @@ async fn run_task(
             let mut processor = TurnProcessor::new(context.mode, elements.clone())
                 .with_autonomy(Some(context.autonomy.clone()))
                 .secure_focus(secure_focus);
+            for follow in context.signals.take_followups().await {
+                user_followups.push(follow);
+            }
+            trim_followups(&mut user_followups);
             let mut turn_request = request.clone();
             turn_request.previous_outcomes = previous_outcomes.clone();
+            turn_request.user_followups = user_followups.clone();
             turn_request.history = context.history.lock().await.clone();
             let tasks_summary = {
                 let store = context.tasks.lock().await;
@@ -930,6 +1005,7 @@ async fn run_task(
                             "source": "model",
                             "instruction": &turn_request.instruction,
                             "previous_outcomes": &turn_request.previous_outcomes,
+                            "user_followups": &turn_request.user_followups,
                             "active_app": &turn_request.active_app,
                             "app_notes": &turn_request.app_notes,
                             "history": &turn_request.history,
@@ -998,6 +1074,14 @@ async fn run_task(
                 }
             };
 
+            // Speech captured while this turn was being planned/executed.
+            let mut followup_during_turn = false;
+            for follow in context.signals.take_followups().await {
+                user_followups.push(follow);
+                followup_during_turn = true;
+            }
+            trim_followups(&mut user_followups);
+
             let mut turn_outcome = turn_outcome;
             if matches!(&turn_outcome, TurnOutcome::EndedWithoutDone)
                 && !dispatched.is_empty()
@@ -1028,6 +1112,7 @@ async fn run_task(
                     }).collect::<Vec<_>>(),
                     "outcome": outcome_label,
                     "done_summary": &done_summary,
+                    "followup_during_turn": followup_during_turn,
                 }),
             );
 
@@ -1037,26 +1122,41 @@ async fn run_task(
             // normally finishes immediately, EXCEPT when its summary promises
             // more work in a "next turn" (a known model mistake) — then treat it
             // as provisional, run the commands, and hand the model the fresh
-            // screenshot/outcomes for the real next step.
+            // screenshot/outcomes for the real next step. New speech captured
+            // while the turn ran also keeps the task alive for another turn so
+            // the planner can decide whether to incorporate or switch goals.
+            let within_turn_budget = turn_index + 1 < MAX_PLANNER_TURNS;
             let wait_for_next_turn = match &turn_outcome {
                 TurnOutcome::Done { summary } => {
                     let promises_more = !dispatched.is_empty()
                         && turn_source != "instant"
-                        && turn_index + 1 < MAX_PLANNER_TURNS
+                        && within_turn_budget
                         && done_promises_more(summary);
-                    if promises_more {
+                    let followup_continues = followup_during_turn && within_turn_budget;
+                    if promises_more || followup_continues {
                         context.log(
                             "info",
-                            "Model ukončil kolo přes done, ale slibuje pokračování – čekám na výsledky a předám nový snímek.",
+                            if followup_continues {
+                                "Uživatel během kola doplnil pokyn – pokračuji dalším kolem."
+                            } else {
+                                "Model ukončil kolo přes done, ale slibuje pokračování – čekám na výsledky a předám nový snímek."
+                            },
                         );
                     }
-                    promises_more
+                    promises_more || followup_continues
                 }
-                TurnOutcome::EndedWithoutDone => !dispatched.is_empty(),
+                TurnOutcome::EndedWithoutDone => {
+                    !dispatched.is_empty() || (followup_during_turn && within_turn_budget)
+                }
                 TurnOutcome::Failed(_) | TurnOutcome::Cancelled => false,
             };
             if !wait_for_next_turn {
                 break 'turns turn_outcome;
+            }
+            if dispatched.is_empty() {
+                // A follow-up arrived while the planner was only talking (no
+                // commands to execute): go straight to the next turn.
+                continue;
             }
 
             let results = match wait_for_command_results(
@@ -2318,6 +2418,92 @@ mod tests {
             !prompt3.contains("--- POZNÁMKY PRO APLIKACI ---"),
             "{prompt3}"
         );
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn user_followup_during_running_task_is_forwarded_to_next_planner_turn() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &[
+                "click 10 20\n",
+                "say \"Měním plán\"\ndone \"Hotovo po doplnění\"\n",
+            ],
+            Mode::Drive,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "klikni".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let commands = wait_for_commands(&mut ws).await;
+        assert_eq!(commands[0].line, "click 10 20");
+
+        // User speaks again while the command is being executed.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserFollowUp {
+                session: session.clone(),
+                text: "počkej, klikni radši jinam".to_string(),
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::CommandResult {
+                session: session.clone(),
+                task_id: "t1".to_string(),
+                cmd_id: "c1".to_string(),
+                ok: true,
+                outcome: "[fake] click 10 20".to_string(),
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![frame(1, 800, "CCCC")],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Elements {
+                session: session.clone(),
+                elements: vec![ElementInfo::new(1, "Novy")],
+                secure_focus: false,
+            },
+        )
+        .await;
+
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo po doplnění");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2, "planner must be asked again with the follow-up");
+        assert_eq!(
+            calls[1].request.user_followups,
+            vec!["počkej, klikni radši jinam".to_string()]
+        );
+        let prompt = crate::prompt::build_prompt_with_frames(
+            &calls[1].request,
+            &calls[1].elements,
+            &calls[1].tasks_summary,
+            Mode::Drive,
+            &calls[1].frames,
+        );
+        assert!(prompt.contains("DODATEČNÉ POKYNY BĚHEM PRÁCE"));
+        assert!(prompt.contains("počkej, klikni radši jinam"));
 
         drop(ws);
         handle.shutdown();

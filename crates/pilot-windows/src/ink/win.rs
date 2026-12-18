@@ -156,6 +156,7 @@ impl Drop for InkOverlay {
 // ---------------------------------------------------------------------------
 
 fn ink_thread(rx: Receiver<InkMsg>, ready_tx: Sender<Result<isize, String>>) {
+    crate::ensure_dpi_awareness();
     // SAFETY: called on the dedicated ink UI thread; all Win32 calls below run
     // on the same thread that owns the window.
     let hwnd = match unsafe { create_window() } {

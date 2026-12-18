@@ -5,13 +5,18 @@
 //! transcript via [`DeepgramSession::finish`]. Pure URL/JSON helpers are unit-tested without
 //! touching the network.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{Sink, SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::Value;
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -23,7 +28,14 @@ use crate::{Transcript, VoiceError};
 pub const DEEPGRAM_DEFAULT_MODEL: &str = "nova-3";
 const DEEPGRAM_LISTEN_URL: &str = "wss://api.deepgram.com/v1/listen";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time [`DeepgramLive::finish`] waits for Deepgram to flush finals after CloseStream.
+const LIVE_FINISH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Maximum time [`DeepgramLive::finish`] waits for the writer task to send its close frame.
+const LIVE_WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const LIVE_EVENT_CAPACITY: usize = 128;
+const LIVE_AUDIO_QUEUE_CAPACITY: usize = 1024;
 const CLOSE_STREAM_MESSAGE: &str = r#"{"type":"CloseStream"}"#;
 
 /// One streaming partial (or final segment) returned by Deepgram.
@@ -149,6 +161,67 @@ pub fn parse_deepgram_message(message: &str) -> Result<Option<PartialResult>, Vo
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+fn pcm16_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+/// Build the WebSocket upgrade request with `Authorization: Token <api_key>`.
+fn build_deepgram_request(url: &str, api_key: &str) -> Result<Request, VoiceError> {
+    let mut request = url.into_client_request().map_err(|error| {
+        VoiceError::SttConfig(format!(
+            "nepodařilo se sestavit WebSocket požadavek pro Deepgram: {error}"
+        ))
+    })?;
+    let header_value = HeaderValue::from_str(&format!("Token {api_key}")).map_err(|error| {
+        VoiceError::SttConfig(format!(
+            "neplatný Deepgram API klíč pro HTTP hlavičku: {error}"
+        ))
+    })?;
+    request
+        .headers_mut()
+        .insert("Authorization", header_value);
+    Ok(request)
+}
+
+/// Open the Deepgram WebSocket with a bounded connect timeout.
+async fn open_deepgram_ws(url: &str, api_key: &str) -> Result<WsStream, VoiceError> {
+    let request = build_deepgram_request(url, api_key)?;
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
+        .await
+        .map_err(|_| {
+            VoiceError::SttHttp(format!(
+                "připojení k Deepgram WebSocket vypršelo ({} s)",
+                CONNECT_TIMEOUT.as_secs()
+            ))
+        })?;
+    let (stream, _response) = connect.map_err(|error| {
+        VoiceError::SttHttp(format!(
+            "nepodařilo se připojit k Deepgram WebSocket: {error}"
+        ))
+    })?;
+    Ok(stream)
+}
+
+/// Send one WebSocket message with [`WS_SEND_TIMEOUT`] so a stalled socket never hangs.
+async fn send_ws_message<S>(sink: &mut S, message: Message) -> Result<(), String>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "odeslání zprávy do Deepgram vypršelo ({} s)",
+            WS_SEND_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 /// Live Deepgram WebSocket session for streaming 16 kHz mono PCM16 audio.
 ///
 /// Usage in async code:
@@ -171,34 +244,7 @@ impl DeepgramSession {
     pub async fn connect(cfg: &CloudStreamConfig) -> Result<Self, VoiceError> {
         validate_deepgram_config(cfg)?;
         let url = deepgram_listen_url(cfg)?;
-        let api_key = cfg.api_key.trim();
-        let mut request = url.as_str().into_client_request().map_err(|error| {
-            VoiceError::SttConfig(format!(
-                "nepodařilo se sestavit WebSocket požadavek pro Deepgram: {error}"
-            ))
-        })?;
-        let header_value = HeaderValue::from_str(&format!("Token {api_key}")).map_err(|error| {
-            VoiceError::SttConfig(format!(
-                "neplatný Deepgram API klíč pro HTTP hlavičku: {error}"
-            ))
-        })?;
-        request
-            .headers_mut()
-            .insert("Authorization", header_value);
-
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
-            .await
-            .map_err(|_| {
-                VoiceError::SttHttp(format!(
-                    "připojení k Deepgram WebSocket vypršelo ({} s)",
-                    CONNECT_TIMEOUT.as_secs()
-                ))
-            })?;
-        let (stream, _response) = connect.map_err(|error| {
-            VoiceError::SttHttp(format!(
-                "nepodařilo se připojit k Deepgram WebSocket: {error}"
-            ))
-        })?;
+        let stream = open_deepgram_ws(&url, cfg.api_key.trim()).await?;
         Ok(Self {
             stream,
             accumulated: String::new(),
@@ -208,16 +254,14 @@ impl DeepgramSession {
     }
 
     /// Send a chunk of 16 kHz mono PCM16 samples as a binary WebSocket frame.
+    ///
+    /// The send is bounded by `WS_SEND_TIMEOUT` so a stalled socket cannot hang the caller.
     pub async fn send_pcm(&mut self, samples: &[i16]) -> Result<(), VoiceError> {
         if samples.is_empty() {
             return Ok(());
         }
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        self.stream
-            .send(Message::Binary(bytes.into()))
+        let bytes = pcm16_le_bytes(samples);
+        send_ws_message(&mut self.stream, Message::Binary(bytes.into()))
             .await
             .map_err(|error| {
                 VoiceError::SttHttp(format!(
@@ -253,7 +297,7 @@ impl DeepgramSession {
                 },
                 Message::Ping(payload) => {
                     // Queue/send a pong so the connection stays alive while we wait.
-                    let _ = self.stream.send(Message::Pong(payload)).await;
+                    let _ = send_ws_message(&mut self.stream, Message::Pong(payload)).await;
                 }
                 Message::Close(_) => return Ok(None),
                 _ => {}
@@ -269,10 +313,9 @@ impl DeepgramSession {
         }
         if !self.finished {
             self.finished = true;
-            let send_result = self
-                .stream
-                .send(Message::Text(CLOSE_STREAM_MESSAGE.into()))
-                .await;
+            let send_result =
+                send_ws_message(&mut self.stream, Message::Text(CLOSE_STREAM_MESSAGE.into()))
+                    .await;
             if let Err(error) = send_result {
                 if self.accumulated.trim().is_empty() {
                     return Err(VoiceError::SttHttp(format!(
@@ -290,16 +333,415 @@ impl DeepgramSession {
                     }
                     Ok::<(), VoiceError>(())
                 };
-                // Some servers close right after CloseStream; if not, keep finalized text.
+                // Some servers close right after CloseStream; if they do not, or the
+                // collection errors/times out, keep whatever finalized segments we already
+                // accumulated instead of losing the transcript.
                 let _ = tokio::time::timeout(FINISH_TIMEOUT, collect).await;
             }
-            let _ = self.stream.close(None).await;
+            // Close handshake is best-effort and bounded so finish() cannot hang.
+            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, self.stream.close(None)).await;
         }
         let transcript = Transcript {
             text: self.accumulated.trim().to_string(),
         };
         self.final_transcript = Some(transcript.clone());
         Ok(transcript)
+    }
+}
+
+/// Event emitted by a live [`DeepgramLive`] stream, polled with [`DeepgramLive::try_recv`].
+///
+/// - `Partial { is_final: false }` carries the current interim segment text.
+/// - `Partial { is_final: true }` carries the accumulated finalized transcript so far after
+///   each finalized Deepgram segment (`is_final` / `speech_final`).
+/// - `Final` carries the complete accumulated transcript when Deepgram closes the stream.
+/// - `Error` reports a server/parse/transport error; the accumulated transcript is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// Interim text of the current segment, or the accumulated finalized transcript.
+    Partial { text: String, is_final: bool },
+    /// Complete finalized transcript emitted when the server closes the stream.
+    Final { text: String },
+    /// Error reported by the server, in parsing, or on the WebSocket transport.
+    Error { message: String },
+}
+
+/// Commands sent from the session handle / reader task to the writer task.
+enum WriterCommand {
+    CloseStream,
+    Close,
+}
+
+#[derive(Default)]
+struct LiveState {
+    accumulated: Mutex<String>,
+    last_error: Mutex<Option<String>>,
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl LiveState {
+    fn accumulated(&self) -> String {
+        lock_or_recover(&self.accumulated).clone()
+    }
+
+    fn append_final(&self, segment: &str) -> String {
+        let mut accumulated = lock_or_recover(&self.accumulated);
+        append_final_segment(&mut accumulated, segment);
+        accumulated.clone()
+    }
+
+    fn record_error(&self, message: String) {
+        let mut slot = lock_or_recover(&self.last_error);
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        lock_or_recover(&self.last_error).clone()
+    }
+}
+
+fn emit_event(event_tx: &mpsc::Sender<LiveEvent>, event: LiveEvent) {
+    // Never block the reader/writer tasks on a slow consumer; the accumulated transcript lives
+    // in LiveState so finish() is unaffected by dropped intermediate events.
+    let _ = event_tx.try_send(event);
+}
+
+fn fail_live_writer(state: &LiveState, event_tx: &mpsc::Sender<LiveEvent>, message: String) {
+    state.record_error(message.clone());
+    emit_event(event_tx, LiveEvent::Error { message });
+}
+
+async fn live_reader_task(
+    mut read: SplitStream<WsStream>,
+    state: Arc<LiveState>,
+    event_tx: mpsc::Sender<LiveEvent>,
+    control_tx: mpsc::UnboundedSender<WriterCommand>,
+    mut writer_shutdown: watch::Receiver<bool>,
+) {
+    let mut clean_close = false;
+    loop {
+        if *writer_shutdown.borrow() {
+            break;
+        }
+        let next = tokio::select! {
+            biased;
+            changed = writer_shutdown.changed() => {
+                if changed.is_err() || *writer_shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            next = read.next() => next,
+        };
+        let message = match next {
+            Some(Ok(message)) => message,
+            Some(Err(error)) => {
+                let message = format!("chyba Deepgram streamu: {error}");
+                state.record_error(message.clone());
+                emit_event(&event_tx, LiveEvent::Error { message });
+                break;
+            }
+            None => {
+                clean_close = true;
+                break;
+            }
+        };
+        match message {
+            Message::Text(text) => match parse_deepgram_message(text.as_str()) {
+                Ok(Some(result)) => {
+                    if result.is_final {
+                        let accumulated = state.append_final(&result.text);
+                        emit_event(
+                            &event_tx,
+                            LiveEvent::Partial {
+                                text: accumulated,
+                                is_final: true,
+                            },
+                        );
+                    } else {
+                        emit_event(
+                            &event_tx,
+                            LiveEvent::Partial {
+                                text: result.text,
+                                is_final: false,
+                            },
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let message = error.to_string();
+                    state.record_error(message.clone());
+                    emit_event(&event_tx, LiveEvent::Error { message });
+                }
+            },
+            // tungstenite answers Ping frames with a Pong automatically and flushes it on the
+            // next read/flush, so no manual Pong is queued here (that would send it twice).
+            Message::Ping(_) => {}
+            Message::Pong(_) => {}
+            Message::Close(_) => {
+                clean_close = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if clean_close && state.last_error().is_none() {
+        emit_event(
+            &event_tx,
+            LiveEvent::Final {
+                text: state.accumulated(),
+            },
+        );
+    }
+    // Ask the writer to send a close frame and stop (best-effort if it already exited).
+    let _ = control_tx.send(WriterCommand::Close);
+}
+
+async fn live_writer_task(
+    mut write: SplitSink<WsStream, Message>,
+    mut audio_rx: mpsc::Receiver<Vec<u8>>,
+    mut control_rx: mpsc::UnboundedReceiver<WriterCommand>,
+    state: Arc<LiveState>,
+    event_tx: mpsc::Sender<LiveEvent>,
+    writer_shutdown: watch::Sender<bool>,
+) {
+    let mut failed = false;
+    'outer: loop {
+        tokio::select! {
+            biased;
+            control = control_rx.recv() => match control {
+                Some(WriterCommand::CloseStream) => {
+                    // FIFO: flush audio queued before finish() before asking Deepgram to finalize.
+                    let mut audio_failed = false;
+                    while let Ok(bytes) = audio_rx.try_recv() {
+                        if let Err(error) = send_ws_message(
+                            &mut write,
+                            Message::Binary(bytes.into()),
+                        )
+                        .await
+                        {
+                            fail_live_writer(
+                                &state,
+                                &event_tx,
+                                format!("nepodařilo se odeslat audio do Deepgram: {error}"),
+                            );
+                            audio_failed = true;
+                            break;
+                        }
+                    }
+                    if audio_failed {
+                        failed = true;
+                        break 'outer;
+                    }
+                    if let Err(error) = send_ws_message(
+                        &mut write,
+                        Message::Text(CLOSE_STREAM_MESSAGE.into()),
+                    )
+                    .await
+                    {
+                        fail_live_writer(
+                            &state,
+                            &event_tx,
+                            format!("nepodařilo se ukončit Deepgram stream: {error}"),
+                        );
+                        failed = true;
+                        break 'outer;
+                    }
+                }
+                Some(WriterCommand::Close) => {
+                    // Best-effort close frame; bounded so the writer cannot hang on shutdown.
+                    let _ = send_ws_message(&mut write, Message::Close(None)).await;
+                    let _ = tokio::time::timeout(LIVE_WRITER_CLOSE_TIMEOUT, write.flush()).await;
+                    break 'outer;
+                }
+                None => break 'outer,
+            },
+            audio = audio_rx.recv() => match audio {
+                Some(bytes) => {
+                    if let Err(error) =
+                        send_ws_message(&mut write, Message::Binary(bytes.into())).await
+                    {
+                        fail_live_writer(
+                            &state,
+                            &event_tx,
+                            format!("nepodařilo se odeslat audio do Deepgram: {error}"),
+                        );
+                        failed = true;
+                        break 'outer;
+                    }
+                }
+                None => break 'outer,
+            },
+        }
+    }
+    if failed {
+        // Stop the reader even if the socket never delivers a close/error frame.
+        let _ = writer_shutdown.send(true);
+    }
+}
+
+/// Live, non-blocking Deepgram session intended for a tokio voice loop / VAD loop.
+///
+/// Unlike [`DeepgramSession`], which exposes async `send_pcm` / `next_partial`, this handle
+/// spawns internal reader and writer tasks:
+/// - [`DeepgramLive::send_samples`] only queues PCM16 into a bounded channel (never awaits).
+/// - [`DeepgramLive::try_recv`] polls events without blocking (call it from the VAD loop).
+/// - [`DeepgramLive::finish`] flushes audio, sends `CloseStream`, waits at most
+///   `LIVE_FINISH_TIMEOUT` for final segments and returns the accumulated transcript, or an
+///   error when no final transcript was produced (e.g. server error/close or empty stream).
+/// - [`DeepgramLive::abort`] (and `Drop`) immediately aborts the background tasks.
+pub struct DeepgramLive {
+    audio_tx: mpsc::Sender<Vec<u8>>,
+    control_tx: mpsc::UnboundedSender<WriterCommand>,
+    event_rx: mpsc::Receiver<LiveEvent>,
+    state: Arc<LiveState>,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl DeepgramLive {
+    /// Connect to Deepgram (same URL/auth as [`DeepgramSession::connect`]) and spawn the
+    /// internal reader/writer tasks.
+    pub async fn connect(cfg: &CloudStreamConfig) -> Result<Self, VoiceError> {
+        validate_deepgram_config(cfg)?;
+        let url = deepgram_listen_url(cfg)?;
+        let stream = open_deepgram_ws(&url, cfg.api_key.trim()).await?;
+        Ok(Self::start(stream))
+    }
+
+    /// Connect to an explicit WebSocket URL (tests, mock servers or proxies) with the same
+    /// provider/API-key validation and `Authorization: Token <api_key>` header.
+    pub async fn connect_with_url(
+        cfg: &CloudStreamConfig,
+        url: &str,
+    ) -> Result<Self, VoiceError> {
+        validate_deepgram_config(cfg)?;
+        let stream = open_deepgram_ws(url, cfg.api_key.trim()).await?;
+        Ok(Self::start(stream))
+    }
+
+    fn start(stream: WsStream) -> Self {
+        let (write, read) = stream.split();
+        let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(LIVE_AUDIO_QUEUE_CAPACITY);
+        let (control_tx, control_rx) = mpsc::unbounded_channel::<WriterCommand>();
+        let (event_tx, event_rx) = mpsc::channel::<LiveEvent>(LIVE_EVENT_CAPACITY);
+        let (writer_shutdown_tx, writer_shutdown_rx) = watch::channel(false);
+        let state = Arc::new(LiveState::default());
+        let reader = tokio::spawn(live_reader_task(
+            read,
+            Arc::clone(&state),
+            event_tx.clone(),
+            control_tx.clone(),
+            writer_shutdown_rx,
+        ));
+        let writer = tokio::spawn(live_writer_task(
+            write,
+            audio_rx,
+            control_rx,
+            Arc::clone(&state),
+            event_tx,
+            writer_shutdown_tx,
+        ));
+        Self {
+            audio_tx,
+            control_tx,
+            event_rx,
+            state,
+            reader: Some(reader),
+            writer: Some(writer),
+        }
+    }
+
+    /// Queue PCM16 samples for sending without awaiting.
+    ///
+    /// Returns an error when the stream is closed or the bounded audio queue is full.
+    pub fn send_samples(&self, samples: &[i16]) -> Result<(), VoiceError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let bytes = pcm16_le_bytes(samples);
+        self.audio_tx.try_send(bytes).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => VoiceError::SttHttp(
+                "fronta zvuku pro Deepgram je plná, vzorek nebyl odeslán".to_string(),
+            ),
+            mpsc::error::TrySendError::Closed(_) => {
+                VoiceError::SttHttp("Deepgram stream již není aktivní".to_string())
+            }
+        })
+    }
+
+    /// Non-blocking poll of the next event from the server.
+    pub fn try_recv(&mut self) -> Option<LiveEvent> {
+        self.event_rx.try_recv().ok()
+    }
+
+    /// Close the stream, wait (bounded) for final segments and return the full transcript.
+    ///
+    /// - Sends any queued audio, then `{"type":"CloseStream"}`.
+    /// - Waits up to `LIVE_FINISH_TIMEOUT` for the reader to finish (server Close/error).
+    /// - Returns the accumulated final segments if non-empty, even when a timeout/error
+    ///   happened after they arrived.
+    /// - Returns `VoiceError::SttHttp` when no final transcript was accumulated.
+    pub async fn finish(mut self) -> Result<Transcript, VoiceError> {
+        let _ = self.control_tx.send(WriterCommand::CloseStream);
+
+        if let Some(reader) = self.reader.as_mut() {
+            if tokio::time::timeout(LIVE_FINISH_TIMEOUT, &mut *reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
+        }
+        self.reader.take();
+
+        // Make sure the writer flushes/sends its close frame and exits; never hang on it.
+        let _ = self.control_tx.send(WriterCommand::Close);
+        if let Some(mut writer) = self.writer.take() {
+            if tokio::time::timeout(LIVE_WRITER_CLOSE_TIMEOUT, &mut writer)
+                .await
+                .is_err()
+            {
+                writer.abort();
+            }
+        }
+
+        let accumulated = self.state.accumulated();
+        let text = accumulated.trim().to_string();
+        if !text.is_empty() {
+            return Ok(Transcript { text });
+        }
+        let message = match self.state.last_error() {
+            Some(error) => format!("Deepgram stream selhal bez přepisu: {error}"),
+            None => "Deepgram stream se ukončil bez přepisu".to_string(),
+        };
+        Err(VoiceError::SttHttp(message))
+    }
+
+    /// Abort the background tasks immediately.
+    pub fn abort(mut self) {
+        self.abort_tasks();
+    }
+
+    fn abort_tasks(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+    }
+}
+
+impl Drop for DeepgramLive {
+    fn drop(&mut self) {
+        self.abort_tasks();
     }
 }
 
@@ -479,5 +921,80 @@ mod tests {
         append_final_segment(&mut text, "  ");
         append_final_segment(&mut text, "světe");
         assert_eq!(text, "Ahoj světe");
+    }
+
+    #[test]
+    fn pcm16_le_bytes_encodes_little_endian_samples() {
+        assert!(pcm16_le_bytes(&[]).is_empty());
+        assert_eq!(
+            pcm16_le_bytes(&[1, -2, 0x1234, i16::MIN]),
+            vec![0x01, 0x00, 0xfe, 0xff, 0x34, 0x12, 0x00, 0x80]
+        );
+    }
+
+    #[test]
+    fn build_deepgram_request_sets_authorization_token_header() {
+        let request =
+            build_deepgram_request("ws://127.0.0.1:9000/v1/listen", "secret").expect("request");
+        assert_eq!(
+            request
+                .headers()
+                .get("Authorization")
+                .expect("auth header"),
+            "Token secret"
+        );
+        assert_eq!(request.uri().to_string(), "ws://127.0.0.1:9000/v1/listen");
+
+        let error = build_deepgram_request("not a url", "secret").expect_err("invalid url");
+        assert!(matches!(error, VoiceError::SttConfig(_)));
+        let error = build_deepgram_request("ws://127.0.0.1:9000/", "bad\nkey")
+            .expect_err("invalid header value");
+        assert!(matches!(error, VoiceError::SttConfig(_)));
+    }
+
+    #[test]
+    fn live_state_accumulates_finals_and_keeps_first_error() {
+        let state = LiveState::default();
+        assert_eq!(state.append_final(" Ahoj "), "Ahoj");
+        assert_eq!(state.append_final("  "), "Ahoj");
+        assert_eq!(state.append_final("světe"), "Ahoj světe");
+        assert_eq!(state.accumulated(), "Ahoj světe");
+        assert_eq!(state.last_error(), None);
+
+        state.record_error("first".to_string());
+        state.record_error("second".to_string());
+        assert_eq!(state.last_error().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn live_event_is_cloneable_and_comparable() {
+        let partial = LiveEvent::Partial {
+            text: "ahoj".to_string(),
+            is_final: false,
+        };
+        assert_eq!(partial.clone(), partial);
+        assert_ne!(
+            partial,
+            LiveEvent::Partial {
+                text: "ahoj".to_string(),
+                is_final: true,
+            }
+        );
+        assert_eq!(
+            LiveEvent::Final {
+                text: "ahoj".to_string()
+            },
+            LiveEvent::Final {
+                text: "ahoj".to_string()
+            }
+        );
+        assert_eq!(
+            LiveEvent::Error {
+                message: "boom".to_string()
+            },
+            LiveEvent::Error {
+                message: "boom".to_string()
+            }
+        );
     }
 }

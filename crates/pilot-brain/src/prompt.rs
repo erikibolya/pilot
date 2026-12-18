@@ -6,7 +6,7 @@
 //! the on-screen chip.
 
 use pilot_core::PlanRequest;
-use pilot_protocol::{ElementInfo, FrameImage, Mode};
+use pilot_protocol::{AppNoteEntry, ElementInfo, FrameImage, Mode};
 
 /// System instructions shared by all model-backed planners.
 pub const SYSTEM_PROMPT: &str = r#"Jsi Pilot, český hlasový asistent pro Windows. Uživatel na tebe mluví a ty ovládáš počítač myší, klávesnicí a prvky přístupnosti.
@@ -99,6 +99,24 @@ fn normalize_language(language: &str) -> &str {
     }
 }
 
+/// Case-insensitive app match: exact or either name contains the other
+/// (so `notepad` matches `Notepad.exe` and vice versa).
+fn app_matches(active: &str, note_app: &str) -> bool {
+    let active = active.trim().to_lowercase();
+    let note_app = note_app.trim().to_lowercase();
+    if active.is_empty() || note_app.is_empty() {
+        return false;
+    }
+    active == note_app || active.contains(&note_app) || note_app.contains(&active)
+}
+
+fn relevant_app_notes<'a>(active: &str, notes: &'a [AppNoteEntry]) -> Vec<&'a AppNoteEntry> {
+    notes
+        .iter()
+        .filter(|entry| app_matches(active, &entry.app) && !entry.note.trim().is_empty())
+        .collect()
+}
+
 fn format_element(element: &ElementInfo) -> String {
     let role = element.role.trim();
     let role = if role.is_empty() { "prvek" } else { role };
@@ -158,6 +176,23 @@ pub fn build_user_prompt_with_frames(
         autonomy_description(autonomy.level)
     ));
 
+    if let Some(active_app) = request
+        .active_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|app| !app.is_empty())
+    {
+        out.push_str("\n--- APLIKACE ---\n");
+        out.push_str(&format!("Aktivní aplikace: {active_app}\n"));
+        let notes = relevant_app_notes(active_app, &request.app_notes);
+        if !notes.is_empty() {
+            out.push_str("\n--- POZNÁMKY PRO APLIKACI ---\n");
+            for entry in notes {
+                out.push_str(&format!("- {}\n", entry.note.trim()));
+            }
+        }
+    }
+
     out.push_str("\n--- OBRAZOVKA ---\n");
     if let Some(primary) = frames.first() {
         out.push_str(&format!(
@@ -189,6 +224,16 @@ pub fn build_user_prompt_with_frames(
             out.push_str(&format_element(element));
             out.push('\n');
         }
+    }
+
+    if !request.previous_outcomes.is_empty() {
+        out.push_str("\n--- VÝSLEDKY PŘEDCHOZÍCH KROKŮ ---\n");
+        for outcome in &request.previous_outcomes {
+            out.push_str(&format!("- {}\n", outcome.trim()));
+        }
+        out.push_str(
+            "Ověř nový snímek obrazovky a aktualizovaný seznam ELEMENTY. Pokud je potřeba další krok, napiš ho; jinak úkol ukonči řádkem done \"...\".\n",
+        );
     }
 
     if !request.history.is_empty() {
@@ -243,6 +288,9 @@ mod tests {
             language: "cs".to_string(),
             history: Vec::new(),
             autonomy: AutonomySettings::default(),
+            previous_outcomes: Vec::new(),
+            active_app: None,
+            app_notes: Vec::new(),
         }
     }
 
@@ -405,5 +453,95 @@ mod tests {
         };
         let clamped = build_prompt(&req, &[], "", Mode::Drive);
         assert!(clamped.contains("Stupeň 4 (full)"), "{clamped}");
+    }
+
+    #[test]
+    fn prompt_includes_active_app_and_matching_notes_only() {
+        let mut req = request("Pomoz mi");
+        req.active_app = Some("  Notepad  ".into());
+        req.app_notes = vec![
+            AppNoteEntry {
+                app: "NOTEPAD".into(),
+                note: "Ulož přes Ctrl+S".into(),
+            },
+            AppNoteEntry {
+                app: "notepad.exe".into(),
+                note: "Pozor na kodování".into(),
+            },
+            AppNoteEntry {
+                app: "chrome".into(),
+                note: "Nesouvisejici poznámka".into(),
+            },
+            AppNoteEntry {
+                app: "note".into(),
+                note: "Částečná shoda".into(),
+            },
+        ];
+        let prompt = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(prompt.contains("--- APLIKACE ---"), "{prompt}");
+        assert!(prompt.contains("Aktivní aplikace: Notepad"), "{prompt}");
+        assert!(prompt.contains("--- POZNÁMKY PRO APLIKACI ---"), "{prompt}");
+        assert!(prompt.contains("- Ulož přes Ctrl+S"), "{prompt}");
+        assert!(prompt.contains("- Pozor na kodování"), "{prompt}");
+        assert!(prompt.contains("- Částečná shoda"), "{prompt}");
+        assert!(!prompt.contains("Nesouvisejici poznámka"), "{prompt}");
+        // Chrome is unrelated; its note must not leak into the prompt.
+        assert!(!prompt.contains("- Nesouvisejici"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_omits_app_sections_without_active_app_or_matching_notes() {
+        let mut req = request("Pomoz mi");
+        req.app_notes = vec![AppNoteEntry {
+            app: "notepad".into(),
+            note: "Ulož".into(),
+        }];
+        let without_active = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(!without_active.contains("--- APLIKACE ---"), "{without_active}");
+        assert!(
+            !without_active.contains("--- POZNÁMKY PRO APLIKACI ---"),
+            "{without_active}"
+        );
+        assert!(!without_active.contains("Ulož"), "{without_active}");
+
+        req.active_app = Some("   ".into());
+        let blank_active = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(!blank_active.contains("--- APLIKACE ---"), "{blank_active}");
+
+        req.active_app = Some("Calculator".into());
+        let no_matching_notes = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(
+            no_matching_notes.contains("--- APLIKACE ---"),
+            "{no_matching_notes}"
+        );
+        assert!(
+            no_matching_notes.contains("Aktivní aplikace: Calculator"),
+            "{no_matching_notes}"
+        );
+        assert!(
+            !no_matching_notes.contains("--- POZNÁMKY PRO APLIKACI ---"),
+            "{no_matching_notes}"
+        );
+        assert!(!no_matching_notes.contains("Ulož"), "{no_matching_notes}");
+    }
+
+    #[test]
+    fn prompt_includes_previous_outcomes_and_replan_instruction() {
+        let mut req = request("Dokonči úkol");
+        let without = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(!without.contains("--- VÝSLEDKY PŘEDCHOZÍCH KROKŮ ---"));
+        assert!(!without.contains("Ověř nový snímek obrazovky"));
+
+        req.previous_outcomes = vec![
+            "c1 click 10 20 -> ok: [fake] click 10 20".into(),
+            "c2 press #2 -> chyba: prvek nenalezen".into(),
+        ];
+        let with = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(with.contains("--- VÝSLEDKY PŘEDCHOZÍCH KROKŮ ---"), "{with}");
+        assert!(with.contains("- c1 click 10 20 -> ok: [fake] click 10 20"), "{with}");
+        assert!(with.contains("- c2 press #2 -> chyba: prvek nenalezen"), "{with}");
+        assert!(with.contains("Ověř nový snímek obrazovky"), "{with}");
+        assert!(with.contains("seznam ELEMENTY"), "{with}");
+        assert!(with.contains("done \"...\""), "{with}");
     }
 }

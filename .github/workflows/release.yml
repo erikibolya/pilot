@@ -74,7 +74,15 @@ jobs:
 
       - name: Build installer
         shell: pwsh
+        env:
+          PILOT_RELEASE_NOTES: ""
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version ${{ steps.version.outputs.version }}
+
+      - name: Sign update manifest
+        shell: pwsh
+        env:
+          PILOT_UPDATE_SIGNING_KEY: ${{ secrets.PILOT_UPDATE_SIGNING_KEY }}
+        run: node scripts/sign-update-manifest.mjs
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
@@ -87,3 +95,5 @@ jobs:
             dist/pilot.exe
             dist/pilot-desktop.exe
             dist/SHA256SUMS
+            dist/Pilot-Update.json
+            dist/Pilot-Update.json.sig

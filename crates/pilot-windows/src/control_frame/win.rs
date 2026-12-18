@@ -9,7 +9,9 @@
 
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Instant;
 
@@ -30,8 +32,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    border_alpha, edge_color, frame_intensity, label_for, label_position, state_palette,
-    ControlFrameState, FramePalette, FRAME_THICKNESS, FRAME_TICK_MS,
+    border_alpha, clamp_frame_opacity, edge_color, frame_intensity, label_for, label_position,
+    state_palette, ControlFrameState, FramePalette, FRAME_OPACITY_DEFAULT, FRAME_THICKNESS,
+    FRAME_TICK_MS,
 };
 use crate::helpers::{scale_px, to_wide_nul};
 use crate::render::{
@@ -49,6 +52,7 @@ const TEXT_COLOR: [u8; 3] = [246, 247, 250];
 enum FrameMsg {
     Show(ControlFrameState),
     Hide,
+    Refresh,
     Quit,
 }
 
@@ -68,12 +72,14 @@ struct FrameUi {
     state: ControlFrameState,
     mode_at: Instant,
     label: Option<LabelCache>,
+    opacity: Arc<AtomicU32>,
 }
 
 /// A handle to the control frame overlay thread.
 pub struct ControlFrame {
     hwnd: isize,
     tx: MsgSender<FrameMsg>,
+    opacity: Arc<AtomicU32>,
     join: Option<JoinHandle<()>>,
     thread_id: ThreadId,
 }
@@ -84,9 +90,11 @@ impl ControlFrame {
     pub fn spawn() -> Result<ControlFrame, String> {
         let (tx, rx) = mpsc::channel::<FrameMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+        let opacity = Arc::new(AtomicU32::new(FRAME_OPACITY_DEFAULT.to_bits()));
+        let thread_opacity = Arc::clone(&opacity);
         let join = thread::Builder::new()
             .name("pilot-control-frame".to_string())
-            .spawn(move || frame_thread(rx, ready_tx))
+            .spawn(move || frame_thread(rx, ready_tx, thread_opacity))
             .map_err(|e| format!("nelze spustit vlákno control frame: {e}"))?;
         let hwnd = match ready_rx.recv() {
             Ok(Ok(hwnd)) => hwnd,
@@ -103,6 +111,7 @@ impl ControlFrame {
         Ok(ControlFrame {
             hwnd,
             tx: MsgSender::new(tx),
+            opacity,
             join: Some(join),
             thread_id,
         })
@@ -118,6 +127,17 @@ impl ControlFrame {
     /// Hide the frame right away.
     pub fn hide(&self) {
         if self.tx.send(FrameMsg::Hide) {
+            self.wake();
+        }
+    }
+
+    /// Set the opacity multiplier of the rendered border and label, clamped
+    /// to `0.2..=1.0` (`0.85` by default). Thread-safe; a visible frame is
+    /// re-rendered immediately.
+    pub fn set_opacity(&self, opacity: f32) {
+        let opacity = clamp_frame_opacity(opacity);
+        self.opacity.store(opacity.to_bits(), Ordering::Relaxed);
+        if self.tx.send(FrameMsg::Refresh) {
             self.wake();
         }
     }
@@ -148,7 +168,12 @@ impl Drop for ControlFrame {
 // UI thread and layered window
 // ---------------------------------------------------------------------------
 
-fn frame_thread(rx: Receiver<FrameMsg>, ready_tx: Sender<Result<isize, String>>) {
+fn frame_thread(
+    rx: Receiver<FrameMsg>,
+    ready_tx: Sender<Result<isize, String>>,
+    opacity: Arc<AtomicU32>,
+) {
+    crate::ensure_dpi_awareness();
     // SAFETY: called on the dedicated UI thread; the window is created and
     // only ever touched from this thread.
     let hwnd = match unsafe { create_window() } {
@@ -169,6 +194,7 @@ fn frame_thread(rx: Receiver<FrameMsg>, ready_tx: Sender<Result<isize, String>>)
         state: ControlFrameState::Guide,
         mode_at: Instant::now(),
         label: None,
+        opacity,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -308,6 +334,11 @@ unsafe fn process_messages(state: &mut FrameUi) {
             }
             FrameMsg::Hide => state.hide_now(),
             FrameMsg::Show(mode) => state.show_now(mode),
+            FrameMsg::Refresh => {
+                if state.visible && state.canvas.is_some() {
+                    state.render_frame();
+                }
+            }
         }
     }
 }
@@ -394,6 +425,8 @@ impl FrameUi {
     // SAFETY: `self.hwnd` is a live layered window owned by the current thread.
     unsafe fn render_frame(&mut self) {
         self.ensure_label();
+        let opacity =
+            clamp_frame_opacity(f32::from_bits(self.opacity.load(Ordering::Relaxed)));
         let Some(canvas) = self.canvas.as_mut() else {
             return;
         };
@@ -446,6 +479,10 @@ impl FrameUi {
             canvas.composite_mask(tx, ty, &label.mask, TEXT_COLOR, 0.96);
         }
 
+        // Scale the alpha of the rendered border and label together.
+        if opacity < 1.0 {
+            canvas.scale_alpha(opacity);
+        }
         present_layered(self.hwnd, canvas, vx, vy);
     }
 }

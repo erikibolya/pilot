@@ -1,5 +1,7 @@
-//! Pilot updater: checks GitHub Releases, downloads and verifies the installer
-//! (`SHA-256` against `SHA256SUMS`) and launches it silently on Windows.
+//! Pilot updater: checks GitHub Releases, verifies the Ed25519-signed update
+//! manifest (`Pilot-Update.json` + `Pilot-Update.json.sig`), downloads and
+//! verifies the installer (`SHA-256` from the signed manifest) and launches it
+//! silently on Windows.
 //!
 //! The crate is async ([`UpdateClient`]) and deliberately small:
 //!
@@ -25,6 +27,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -33,6 +38,14 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_REPO: &str = "erikibolya/pilot";
 /// Default GitHub API base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+/// Base64-encoded raw 32-byte Ed25519 public key used to verify signed update
+/// manifests. The matching private seed is kept outside the repository.
+pub const UPDATE_PUBLIC_KEY_B64: &str = "w0q5f8yDgAy7KvandfTuRfgZPeM1HMk1mjQjT9gOMvY=";
+/// Release asset name of the signed update manifest.
+pub const MANIFEST_ASSET_NAME: &str = "Pilot-Update.json";
+/// Release asset name of the detached Ed25519 signature over the exact
+/// manifest bytes.
+pub const MANIFEST_SIGNATURE_ASSET_NAME: &str = "Pilot-Update.json.sig";
 
 const USER_AGENT_VALUE: &str = concat!("pilot-updater/", env!("CARGO_PKG_VERSION"));
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -50,6 +63,10 @@ pub enum UpdateError {
     NotFound,
     #[error("Neplatná data vydání: {0}")]
     InvalidRelease(String),
+    #[error("Vydání neobsahuje podepsaný manifest aktualizace (Pilot-Update.json a Pilot-Update.json.sig).")]
+    MissingManifest,
+    #[error("Podpis aktualizačního manifestu je neplatný.")]
+    BadSignature,
     #[error("Vydání neobsahuje instalátor Pilot-Setup-*.exe.")]
     NoInstallerAsset,
     #[error("Vydání neobsahuje kontrolní součet SHA-256 pro instalátor.")]
@@ -73,21 +90,27 @@ pub struct ReleaseAsset {
 }
 
 /// Parsed GitHub release with the installer and checksum assets pre-selected.
+///
+/// Metadata and the installer name come from the verified signed manifest;
+/// `assets` keeps every asset attached to the release (including
+/// `Pilot-Update.json` and `Pilot-Update.json.sig`, which [`UpdateClient::download`]
+/// re-verifies before saving the installer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     /// Original tag, e.g. `v0.2.0`.
     pub tag: String,
     /// Tag without a leading `v`/`V`, e.g. `0.2.0`.
     pub version: String,
-    /// Release title; falls back to the tag when GitHub has no name.
+    /// Release title; falls back to the tag when the manifest has no name.
     pub name: String,
-    /// Release body (markdown notes); empty when absent.
+    /// Release notes; empty when absent.
     pub notes: String,
     /// Link to the release page on GitHub.
     pub html_url: String,
-    /// Selected installer asset (`Pilot-Setup-*.exe`).
+    /// Selected installer asset (matched by the signed manifest).
     pub installer: Option<ReleaseAsset>,
-    /// Selected checksum asset (`SHA256SUMS` and similar).
+    /// Selected checksum asset (`SHA256SUMS` and similar), kept for
+    /// compatibility. The signed manifest hash is authoritative.
     pub checksum: Option<ReleaseAsset>,
     /// All assets attached to the release.
     pub assets: Vec<ReleaseAsset>,
@@ -183,6 +206,9 @@ fn parse_version(input: &str) -> Option<Vec<u64>> {
 /// Accepts the usual `sha256sum` formats (`<hex>  <file>` and `<hex> *<file>`)
 /// and tolerates tabs, CRLF and extra spaces after the digest. Blank lines and
 /// lines starting with `#` are ignored, as are malformed lines.
+///
+/// Kept for compatibility with older releases; the updater verifies the
+/// installer hash from the signed manifest.
 pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for raw_line in text.lines() {
@@ -259,10 +285,6 @@ fn select_checksum_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
 /// GitHub release JSON as returned by `/repos/{repo}/releases/latest`.
 #[derive(Debug, Deserialize)]
 struct GhRelease {
-    tag_name: Option<String>,
-    name: Option<String>,
-    body: Option<String>,
-    html_url: Option<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -275,75 +297,146 @@ struct GhAsset {
     size: u64,
 }
 
-fn parse_release(body: &str) -> Result<ReleaseInfo, UpdateError> {
+/// Signed update manifest stored as release asset `Pilot-Update.json`.
+#[derive(Debug, Deserialize)]
+struct UpdateManifest {
+    version: String,
+    tag: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    html_url: String,
+    installer: ManifestInstaller,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestInstaller {
+    name: String,
+    sha256: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Decode a base64-encoded raw 32-byte Ed25519 public key and validate it.
+fn decode_public_key(public_key_b64: &str) -> Result<[u8; 32], UpdateError> {
+    let compact: String = public_key_b64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let bytes = BASE64.decode(compact.as_bytes()).map_err(|err| {
+        UpdateError::Config(format!("neplatný veřejný klíč aktualizací: {err}"))
+    })?;
+    let key: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        UpdateError::Config(format!(
+            "veřejný klíč aktualizací musí mít 32 bajtů, má {}",
+            bytes.len()
+        ))
+    })?;
+    VerifyingKey::from_bytes(&key).map_err(|err| {
+        UpdateError::Config(format!("neplatný veřejný klíč aktualizací: {err}"))
+    })?;
+    Ok(key)
+}
+
+fn find_manifest_assets(
+    assets: &[ReleaseAsset],
+) -> Result<(&ReleaseAsset, &ReleaseAsset), UpdateError> {
+    let manifest = assets
+        .iter()
+        .find(|asset| asset.name == MANIFEST_ASSET_NAME)
+        .ok_or(UpdateError::MissingManifest)?;
+    let signature = assets
+        .iter()
+        .find(|asset| asset.name == MANIFEST_SIGNATURE_ASSET_NAME)
+        .ok_or(UpdateError::MissingManifest)?;
+    Ok((manifest, signature))
+}
+
+fn parse_release_assets(body: &str) -> Result<Vec<ReleaseAsset>, UpdateError> {
     let raw: GhRelease =
         serde_json::from_str(body).map_err(|err| UpdateError::InvalidRelease(err.to_string()))?;
-    let tag = raw.tag_name.unwrap_or_default().trim().to_string();
-    if tag.is_empty() {
-        return Err(UpdateError::InvalidRelease("chybí tag_name".to_string()));
-    }
-    let version = tag_version(&tag).to_string();
-    if version.is_empty() {
-        return Err(UpdateError::InvalidRelease(format!(
-            "z tagu {tag:?} nelze odvodit verzi"
-        )));
-    }
-    let name = raw
-        .name
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| tag.clone());
-    let notes = raw.body.unwrap_or_default();
-    let html_url = raw.html_url.unwrap_or_default();
-    let assets: Vec<ReleaseAsset> = raw
-        .assets
-        .into_iter()
-        .map(|asset| ReleaseAsset {
+    let mut assets = Vec::with_capacity(raw.assets.len());
+    for asset in raw.assets {
+        if asset.browser_download_url.trim().is_empty() {
+            return Err(UpdateError::InvalidRelease(format!(
+                "asset {:?} nemá URL ke stažení",
+                asset.name
+            )));
+        }
+        assets.push(ReleaseAsset {
             name: asset.name,
             url: asset.browser_download_url,
             size: asset.size,
-        })
+        });
+    }
+    Ok(assets)
+}
+
+/// Verify the detached Ed25519 signature over the exact manifest bytes.
+fn verify_manifest_bytes(
+    public_key: &[u8; 32],
+    manifest_bytes: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), UpdateError> {
+    let verifying_key = VerifyingKey::from_bytes(public_key)
+        .map_err(|_| UpdateError::Config("neplatný veřejný klíč aktualizací".to_string()))?;
+    let signature_text = std::str::from_utf8(signature_bytes).map_err(|_| UpdateError::BadSignature)?;
+    let compact: String = signature_text
+        .chars()
+        .filter(|c| !c.is_whitespace())
         .collect();
-    let (installer, checksum) = select_assets(&assets);
-    Ok(ReleaseInfo {
-        tag,
-        version,
-        name,
-        notes,
-        html_url,
-        installer,
-        checksum,
-        assets,
-    })
+    let raw = BASE64
+        .decode(compact.as_bytes())
+        .map_err(|_| UpdateError::BadSignature)?;
+    let signature_array: [u8; 64] = raw.try_into().map_err(|_| UpdateError::BadSignature)?;
+    let signature = Signature::from_bytes(&signature_array);
+    verifying_key
+        .verify_strict(manifest_bytes, &signature)
+        .map_err(|_| UpdateError::BadSignature)
 }
 
-fn tag_version(tag: &str) -> &str {
-    let trimmed = tag.trim();
-    trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed)
+fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest, UpdateError> {
+    let manifest: UpdateManifest = serde_json::from_slice(bytes).map_err(|err| {
+        UpdateError::InvalidRelease(format!("neplatný manifest aktualizace: {err}"))
+    })?;
+    validate_manifest(manifest)
 }
 
-fn find_checksum(sums: &HashMap<String, String>, filename: &str) -> Option<String> {
-    if let Some(value) = sums.get(filename) {
-        return Some(value.clone());
+fn validate_manifest(mut manifest: UpdateManifest) -> Result<UpdateManifest, UpdateError> {
+    manifest.version = manifest.version.trim().to_string();
+    manifest.tag = manifest.tag.trim().to_string();
+    manifest.name = manifest.name.trim().to_string();
+    manifest.html_url = manifest.html_url.trim().to_string();
+    manifest.installer.sha256 = manifest.installer.sha256.trim().to_ascii_lowercase();
+
+    if manifest.version.is_empty() {
+        return Err(UpdateError::InvalidRelease(
+            "manifest aktualizace neobsahuje verzi".to_string(),
+        ));
     }
-    let lower = filename.to_ascii_lowercase();
-    if let Some((_, value)) = sums
-        .iter()
-        .find(|(name, _)| name.to_ascii_lowercase() == lower)
-    {
-        return Some(value.clone());
+    if manifest.tag.is_empty() {
+        return Err(UpdateError::InvalidRelease(
+            "manifest aktualizace neobsahuje tag".to_string(),
+        ));
     }
-    let base = file_basename(filename).to_ascii_lowercase();
-    sums.iter()
-        .find(|(name, _)| file_basename(name).to_ascii_lowercase() == base)
-        .map(|(_, value)| value.clone())
-}
-
-fn file_basename(name: &str) -> &str {
-    name.rsplit(['/', '\\']).next().unwrap_or(name)
+    if manifest.name.is_empty() {
+        manifest.name = manifest.tag.clone();
+    }
+    if !is_safe_file_name(&manifest.installer.name) {
+        return Err(UpdateError::InvalidRelease(format!(
+            "neplatný název instalátoru v manifestu {:?}",
+            manifest.installer.name
+        )));
+    }
+    let sha = &manifest.installer.sha256;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UpdateError::InvalidRelease(
+            "manifest aktualizace neobsahuje platný SHA-256 instalátoru".to_string(),
+        ));
+    }
+    Ok(manifest)
 }
 
 fn is_safe_file_name(name: &str) -> bool {
@@ -389,21 +482,41 @@ pub struct UpdateClient {
     api_base: String,
     repo: String,
     timeout: Duration,
+    public_key: [u8; 32],
 }
 
 impl UpdateClient {
-    /// Create a client for `repo` (`owner/name`). The API base defaults to
-    /// `PILOT_UPDATE_API_BASE` or [`DEFAULT_API_BASE`].
+    /// Create a client for `repo` (`owner/name`) using the embedded production
+    /// public key. The API base defaults to `PILOT_UPDATE_API_BASE` or
+    /// [`DEFAULT_API_BASE`].
     pub fn new(repo: impl Into<String>) -> Self {
         let api_base =
             non_empty_env("PILOT_UPDATE_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.to_string());
         Self::with_api_base(repo, api_base)
     }
 
-    /// Create a client with an explicit API base (useful for tests/mirrors).
+    /// Create a client with an explicit API base and the embedded production
+    /// public key (useful for tests/mirrors).
     pub fn with_api_base(repo: impl Into<String>, api_base: impl Into<String>) -> Self {
-        let repo = repo.into().trim().trim_matches('/').to_string();
-        let api_base = normalize_api_base(&api_base.into());
+        let public_key = decode_public_key(UPDATE_PUBLIC_KEY_B64)
+            .expect("embedded update public key must be a valid Ed25519 key");
+        Self::build(repo.into(), api_base.into(), public_key)
+    }
+
+    /// Create a client with an explicit API base and base64-encoded raw
+    /// 32-byte Ed25519 public key. Useful for tests with a throwaway key.
+    pub fn with_public_key(
+        repo: impl Into<String>,
+        api_base: impl Into<String>,
+        public_key_b64: impl AsRef<str>,
+    ) -> Result<Self, UpdateError> {
+        let public_key = decode_public_key(public_key_b64.as_ref())?;
+        Ok(Self::build(repo.into(), api_base.into(), public_key))
+    }
+
+    fn build(repo: String, api_base: String, public_key: [u8; 32]) -> Self {
+        let repo = repo.trim().trim_matches('/').to_string();
+        let api_base = normalize_api_base(&api_base);
         let http = reqwest::Client::builder()
             .connect_timeout(CHECK_TIMEOUT)
             .build()
@@ -413,6 +526,7 @@ impl UpdateClient {
             api_base,
             repo,
             timeout: CHECK_TIMEOUT,
+            public_key,
         }
     }
 
@@ -426,6 +540,11 @@ impl UpdateClient {
         &self.api_base
     }
 
+    /// Raw 32-byte Ed25519 public key used to verify update manifests.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.public_key
+    }
+
     fn request(&self, url: &str) -> reqwest::RequestBuilder {
         self.http
             .get(url)
@@ -433,10 +552,14 @@ impl UpdateClient {
             .header(ACCEPT, GITHUB_ACCEPT)
     }
 
-    /// Fetch the latest release and compare it with `current_version`.
+    /// Fetch the latest release, verify its signed manifest and compare it
+    /// with `current_version`.
     ///
     /// A `404` from the API means the repository has no published release yet
-    /// and yields [`UpdateStatus::NoReleases`].
+    /// and yields [`UpdateStatus::NoReleases`]. A release without both
+    /// `Pilot-Update.json` and `Pilot-Update.json.sig`, or with an invalid
+    /// signature, is rejected; the updater never falls back to unsigned
+    /// release metadata.
     pub async fn check(&self, current_version: &str) -> Result<UpdateStatus, UpdateError> {
         let url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
         let response = self
@@ -456,7 +579,34 @@ impl UpdateClient {
             .text()
             .await
             .map_err(|err| UpdateError::Http(err.to_string()))?;
-        let release = parse_release(&body)?;
+        let assets = parse_release_assets(&body)?;
+        let manifest = self.fetch_signed_manifest(&assets).await?;
+
+        let installer = assets
+            .iter()
+            .find(|asset| asset.name == manifest.installer.name)
+            .cloned()
+            .ok_or(UpdateError::NoInstallerAsset)?;
+        if installer.size > 0
+            && manifest.installer.size > 0
+            && installer.size != manifest.installer.size
+        {
+            return Err(UpdateError::InvalidRelease(format!(
+                "velikost instalátoru v manifestu ({}) neodpovídá velikosti assetu ({})",
+                manifest.installer.size, installer.size
+            )));
+        }
+        let checksum = select_checksum_asset(&assets);
+        let release = ReleaseInfo {
+            tag: manifest.tag,
+            version: manifest.version,
+            name: manifest.name,
+            notes: manifest.notes,
+            html_url: manifest.html_url,
+            installer: Some(installer),
+            checksum,
+            assets,
+        };
         let latest = release.version.clone();
         if is_newer(current_version, &latest) {
             Ok(UpdateStatus::Available {
@@ -473,8 +623,8 @@ impl UpdateClient {
     }
 
     /// Download the installer asset into `dest_dir`, verify its SHA-256
-    /// against the release checksum asset and only then write
-    /// `<dest_dir>/<installer.name>`.
+    /// against the signed manifest (re-fetched and re-verified from
+    /// `release.assets`) and only then write `<dest_dir>/<installer.name>`.
     ///
     /// The file is never created when verification fails.
     pub async fn download(
@@ -482,29 +632,34 @@ impl UpdateClient {
         release: &ReleaseInfo,
         dest_dir: &Path,
     ) -> Result<DownloadResult, UpdateError> {
+        let manifest = self.fetch_signed_manifest(&release.assets).await?;
         let installer = release
-            .installer
-            .as_ref()
+            .assets
+            .iter()
+            .find(|asset| asset.name == manifest.installer.name)
+            .cloned()
+            .or_else(|| {
+                release
+                    .installer
+                    .clone()
+                    .filter(|asset| asset.name == manifest.installer.name)
+            })
             .ok_or(UpdateError::NoInstallerAsset)?;
-        let checksum_asset = release
-            .checksum
-            .as_ref()
-            .ok_or(UpdateError::MissingChecksum)?;
-        if !is_safe_file_name(&installer.name) {
-            return Err(UpdateError::InvalidRelease(format!(
-                "neplatný název instalátoru {:?}",
-                installer.name
-            )));
-        }
-
-        let sums_text = self.fetch_text(&checksum_asset.url).await?;
-        let sums = parse_sha256sums(&sums_text);
-        let expected = find_checksum(&sums, &installer.name).ok_or(UpdateError::MissingChecksum)?;
 
         let bytes = self.fetch_bytes(&installer.url).await?;
         let actual = sha256_hex(&bytes);
-        if actual != expected {
-            return Err(UpdateError::ChecksumMismatch { expected, actual });
+        if actual != manifest.installer.sha256 {
+            return Err(UpdateError::ChecksumMismatch {
+                expected: manifest.installer.sha256,
+                actual,
+            });
+        }
+        if manifest.installer.size > 0 && bytes.len() as u64 != manifest.installer.size {
+            return Err(UpdateError::InvalidRelease(format!(
+                "velikost instalátoru neodpovídá manifestu (očekáváno {}, získáno {})",
+                manifest.installer.size,
+                bytes.len()
+            )));
         }
 
         std::fs::create_dir_all(dest_dir).map_err(|err| {
@@ -513,7 +668,7 @@ impl UpdateClient {
                 dest_dir.display()
             ))
         })?;
-        let path = dest_dir.join(&installer.name);
+        let path = dest_dir.join(&manifest.installer.name);
         std::fs::write(&path, &bytes)
             .map_err(|err| UpdateError::Io(format!("nelze uložit {}: {err}", path.display())))?;
         Ok(DownloadResult {
@@ -523,21 +678,15 @@ impl UpdateClient {
         })
     }
 
-    async fn fetch_text(&self, url: &str) -> Result<String, UpdateError> {
-        let response = self
-            .request(url)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| UpdateError::Http(err.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(UpdateError::Http(format!("HTTP {status}")));
-        }
-        response
-            .text()
-            .await
-            .map_err(|err| UpdateError::Http(err.to_string()))
+    async fn fetch_signed_manifest(
+        &self,
+        assets: &[ReleaseAsset],
+    ) -> Result<UpdateManifest, UpdateError> {
+        let (manifest_asset, signature_asset) = find_manifest_assets(assets)?;
+        let manifest_bytes = self.fetch_bytes(&manifest_asset.url).await?;
+        let signature_bytes = self.fetch_bytes(&signature_asset.url).await?;
+        verify_manifest_bytes(&self.public_key, &manifest_bytes, &signature_bytes)?;
+        parse_manifest(&manifest_bytes)
     }
 
     async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, UpdateError> {
@@ -606,853 +755,4 @@ pub fn run_installer(path: &Path) -> Result<(), UpdateError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-    const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-    const ABC_SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-
-    type Responder = Box<dyn Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync>;
-
-    struct MockServer {
-        base: String,
-        requests: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl MockServer {
-        async fn start(expected_requests: usize, responder: Responder) -> Self {
-            let listener = TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .expect("bind mock server");
-            let addr = listener.local_addr().expect("mock server address");
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let recorded = Arc::clone(&requests);
-            tokio::spawn(async move {
-                for _ in 0..expected_requests {
-                    let accepted = tokio::time::timeout(TEST_TIMEOUT, listener.accept()).await;
-                    let Ok(Ok((mut stream, _))) = accepted else {
-                        break;
-                    };
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 2048];
-                    loop {
-                        let read =
-                            tokio::time::timeout(TEST_TIMEOUT, stream.read(&mut chunk)).await;
-                        match read {
-                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                            Ok(Ok(n)) => {
-                                buf.extend_from_slice(&chunk[..n]);
-                                if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    let path = text
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/")
-                        .to_string();
-                    recorded.lock().expect("requests lock").push(text);
-                    let (status, content_type, body) = responder(&path);
-                    let reason = match status {
-                        200 => "OK",
-                        404 => "Not Found",
-                        500 => "Internal Server Error",
-                        _ => "Status",
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(&body).await;
-                    let _ = stream.shutdown().await;
-                }
-            });
-            Self {
-                base: format!("http://{addr}"),
-                requests,
-            }
-        }
-
-        fn requests(&self) -> Vec<String> {
-            self.requests.lock().expect("requests lock").clone()
-        }
-    }
-
-    fn release_json(
-        tag: &str,
-        name: Option<&str>,
-        body: Option<&str>,
-        assets: &[(&str, &str, u64)],
-    ) -> Vec<u8> {
-        let mut json = serde_json::json!({
-            "tag_name": tag,
-            "html_url": format!("https://github.com/erikibolya/pilot/releases/tag/{tag}"),
-            "assets": assets
-                .iter()
-                .map(|(asset_name, url, size)| {
-                    serde_json::json!({
-                        "name": asset_name,
-                        "browser_download_url": url,
-                        "size": size,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        });
-        if let Some(name) = name {
-            json["name"] = serde_json::Value::String(name.to_string());
-        }
-        if let Some(body) = body {
-            json["body"] = serde_json::Value::String(body.to_string());
-        }
-        serde_json::to_vec(&json).expect("serialize release json")
-    }
-
-    fn fixture_release(
-        base: &str,
-        installer_name: &str,
-        with_checksum: bool,
-        with_installer: bool,
-    ) -> ReleaseInfo {
-        ReleaseInfo {
-            tag: "v0.2.0".to_string(),
-            version: "0.2.0".to_string(),
-            name: "Pilot 0.2.0".to_string(),
-            notes: String::new(),
-            html_url: "https://github.com/erikibolya/pilot/releases/tag/v0.2.0".to_string(),
-            installer: with_installer.then(|| ReleaseAsset {
-                name: installer_name.to_string(),
-                url: format!("{base}/download/{installer_name}"),
-                size: 0,
-            }),
-            checksum: with_checksum.then(|| ReleaseAsset {
-                name: "SHA256SUMS".to_string(),
-                url: format!("{base}/download/SHA256SUMS"),
-                size: 0,
-            }),
-            assets: Vec::new(),
-        }
-    }
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let path = std::env::temp_dir().join(format!(
-                "pilot-update-test-{}-{label}-{n}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Pure helpers
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn sha256_matches_known_vector() {
-        assert_eq!(sha256_hex(b"abc"), ABC_SHA);
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
-    fn is_newer_orders_versions() {
-        assert!(is_newer("0.1.0", "0.2.0"));
-        assert!(is_newer("0.9.0", "0.10.0"));
-        assert!(is_newer("0.1.9", "0.2.0"));
-        assert!(is_newer("0.1.0", "v0.2.0"));
-        assert!(is_newer("v0.1.0", "V0.2.0"));
-        assert!(is_newer("0.1.0", "0.2"));
-        assert!(is_newer("1.0", "1.0.1"));
-        assert!(is_newer("0.1", "0.1.0.1"));
-        assert!(is_newer("0.1.0", "0.1.1-beta"));
-        assert!(is_newer(" 0.1.0 ", " 0.2.0 "));
-    }
-
-    #[test]
-    fn is_newer_rejects_equal_or_older() {
-        assert!(!is_newer("0.2.0", "0.2.0"));
-        assert!(!is_newer("v0.2.0", "0.2.0"));
-        assert!(!is_newer("0.2.0", "v0.2"));
-        assert!(!is_newer("1.0.0", "1.0"));
-        assert!(!is_newer("0.2.0", "0.1.9"));
-        assert!(!is_newer("0.10.0", "0.9.0"));
-        assert!(!is_newer("1.0.1", "1.0"));
-        assert!(!is_newer("0.2.0", "0.2.0-rc1"));
-    }
-
-    #[test]
-    fn is_newer_handles_non_numeric_input() {
-        assert!(!is_newer("dev", "0.2.0"));
-        assert!(!is_newer("0.1.0", "dev"));
-        assert!(!is_newer("", "0.1.0"));
-        assert!(!is_newer("0.1.0", ""));
-        assert!(!is_newer("abc", "def"));
-        assert!(!is_newer("1.2.beta", "1.2.0"));
-    }
-
-    #[test]
-    fn parse_sha256sums_variants() {
-        let text = "\
-# komentář
-
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Pilot-Setup-0.2.0.exe
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *pilot.exe\r
-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\tSoubor s mezerou.zip
-not-a-hash  x.exe
-deadbeef  short.exe
-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee  *hvezdicka.bin
-";
-        let sums = parse_sha256sums(text);
-        assert_eq!(sums.len(), 4);
-        assert_eq!(
-            sums.get("Pilot-Setup-0.2.0.exe").map(String::as_str),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
-        assert_eq!(
-            sums.get("pilot.exe").map(String::as_str),
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-        );
-        assert_eq!(
-            sums.get("Soubor s mezerou.zip").map(String::as_str),
-            Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
-        );
-        assert_eq!(
-            sums.get("hvezdicka.bin").map(String::as_str),
-            Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
-        );
-        assert!(!sums.contains_key("x.exe"));
-        assert!(!sums.contains_key("short.exe"));
-    }
-
-    #[test]
-    fn parse_sha256sums_empty_text() {
-        assert!(parse_sha256sums("").is_empty());
-        assert!(parse_sha256sums("# jen komentář\n\n   \n").is_empty());
-    }
-
-    fn asset(name: &str) -> ReleaseAsset {
-        ReleaseAsset {
-            name: name.to_string(),
-            url: format!("https://example.invalid/{name}"),
-            size: 1,
-        }
-    }
-
-    #[test]
-    fn select_assets_prefers_pilot_setup_and_sha256sums() {
-        let assets = vec![
-            asset("pilot.exe"),
-            asset("Pilot-Setup-0.2.0.exe"),
-            asset("SHA256SUMS"),
-            asset("README.txt"),
-        ];
-        let (installer, checksum) = select_assets(&assets);
-        assert_eq!(
-            installer.map(|a| a.name),
-            Some("Pilot-Setup-0.2.0.exe".to_string())
-        );
-        assert_eq!(checksum.map(|a| a.name), Some("SHA256SUMS".to_string()));
-    }
-
-    #[test]
-    fn select_assets_is_case_insensitive() {
-        let assets = vec![
-            asset("PILOT-SETUP-0.3.0.EXE"),
-            asset("pilot-setup-0.3.0.exe.sha256"),
-        ];
-        let (installer, checksum) = select_assets(&assets);
-        assert_eq!(
-            installer.map(|a| a.name),
-            Some("PILOT-SETUP-0.3.0.EXE".to_string())
-        );
-        assert_eq!(
-            checksum.map(|a| a.name),
-            Some("pilot-setup-0.3.0.exe.sha256".to_string())
-        );
-    }
-
-    #[test]
-    fn select_assets_falls_back_to_any_setup_exe() {
-        let assets = vec![
-            asset("pilot.exe"),
-            asset("MyApp-Setup-1.0.exe"),
-            asset("MyApp-Setup-1.0.exe.sha256sum"),
-        ];
-        let (installer, checksum) = select_assets(&assets);
-        assert_eq!(
-            installer.map(|a| a.name),
-            Some("MyApp-Setup-1.0.exe".to_string())
-        );
-        assert_eq!(
-            checksum.map(|a| a.name),
-            Some("MyApp-Setup-1.0.exe.sha256sum".to_string())
-        );
-    }
-
-    #[test]
-    fn select_assets_checksum_variants() {
-        let cases = [
-            (vec![asset("SHA256SUMS.txt")], Some("SHA256SUMS.txt")),
-            (vec![asset("checksums.txt")], None),
-            (vec![asset("release.sha256")], Some("release.sha256")),
-            (
-                vec![asset("checksums.sha256sum")],
-                Some("checksums.sha256sum"),
-            ),
-            (vec![asset("sha256sums")], Some("sha256sums")),
-            (
-                vec![asset("SHA256SUMS"), asset("other.sha256")],
-                Some("SHA256SUMS"),
-            ),
-        ];
-        for (assets, expected) in cases {
-            let (_, checksum) = select_assets(&assets);
-            assert_eq!(checksum.map(|a| a.name).as_deref(), expected);
-        }
-    }
-
-    #[test]
-    fn select_assets_returns_none_when_missing() {
-        let assets = vec![asset("pilot.exe"), asset("README.md"), asset("notes.txt")];
-        let (installer, checksum) = select_assets(&assets);
-        assert!(installer.is_none());
-        assert!(checksum.is_none());
-        assert!(select_assets(&[]).0.is_none());
-        assert!(select_assets(&[]).1.is_none());
-    }
-
-    #[test]
-    fn new_honours_api_base_env_and_normalizes() {
-        let key = "PILOT_UPDATE_API_BASE";
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, "http://127.0.0.1:9999/api/");
-        let client = UpdateClient::new("erikibolya/pilot");
-        assert_eq!(client.api_base(), "http://127.0.0.1:9999/api");
-        assert_eq!(client.repo(), "erikibolya/pilot");
-        std::env::remove_var(key);
-        let default_client = UpdateClient::new("erikibolya/pilot");
-        assert_eq!(default_client.api_base(), DEFAULT_API_BASE);
-        if let Some(previous) = previous {
-            std::env::set_var(key, previous);
-        }
-    }
-
-    #[test]
-    fn with_api_base_trims_slashes_and_empty_falls_back() {
-        let client = UpdateClient::with_api_base("/owner/repo/", "https://example.invalid/api///");
-        assert_eq!(client.repo(), "owner/repo");
-        assert_eq!(client.api_base(), "https://example.invalid/api");
-        let fallback = UpdateClient::with_api_base("owner/repo", "   ");
-        assert_eq!(fallback.api_base(), DEFAULT_API_BASE);
-    }
-
-    // -----------------------------------------------------------------------
-    // check()
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn check_404_means_no_releases() {
-        let server = MockServer::start(
-            1,
-            Box::new(|_| {
-                (
-                    404,
-                    "application/json".to_string(),
-                    br#"{"message":"Not Found"}"#.to_vec(),
-                )
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let status = tokio::time::timeout(TEST_TIMEOUT, client.check("0.1.0"))
-            .await
-            .expect("check timed out")
-            .expect("check failed");
-        assert_eq!(status, UpdateStatus::NoReleases);
-        assert_eq!(server.requests().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn check_available_release_selects_assets_and_headers() {
-        let body = release_json(
-            "v0.2.0",
-            Some("Pilot 0.2.0"),
-            Some("## Novinky\n- oprava"),
-            &[
-                (
-                    "Pilot-Setup-0.2.0.exe",
-                    "https://example.invalid/Pilot-Setup-0.2.0.exe",
-                    1234,
-                ),
-                ("pilot.exe", "https://example.invalid/pilot.exe", 500),
-                ("SHA256SUMS", "https://example.invalid/SHA256SUMS", 130),
-            ],
-        );
-        let server = MockServer::start(
-            1,
-            Box::new(move |_| (200, "application/json".to_string(), body.clone())),
-        )
-        .await;
-        // Trailing slash on the base must not produce a double slash.
-        let client = UpdateClient::with_api_base("erikibolya/pilot", format!("{}/", server.base));
-        let status = tokio::time::timeout(TEST_TIMEOUT, client.check("0.1.0"))
-            .await
-            .expect("check timed out")
-            .expect("check failed");
-        match status {
-            UpdateStatus::Available {
-                current,
-                latest,
-                release,
-            } => {
-                assert_eq!(current, "0.1.0");
-                assert_eq!(latest, "0.2.0");
-                assert_eq!(release.tag, "v0.2.0");
-                assert_eq!(release.version, "0.2.0");
-                assert_eq!(release.name, "Pilot 0.2.0");
-                assert_eq!(release.notes, "## Novinky\n- oprava");
-                assert_eq!(
-                    release.html_url,
-                    "https://github.com/erikibolya/pilot/releases/tag/v0.2.0"
-                );
-                assert_eq!(
-                    release.installer.as_ref().map(|a| a.name.as_str()),
-                    Some("Pilot-Setup-0.2.0.exe")
-                );
-                assert_eq!(release.installer.as_ref().map(|a| a.size), Some(1234));
-                assert_eq!(
-                    release.checksum.as_ref().map(|a| a.name.as_str()),
-                    Some("SHA256SUMS")
-                );
-                assert_eq!(release.assets.len(), 3);
-            }
-            other => panic!("expected Available, got {other:?}"),
-        }
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        let request = requests[0].to_ascii_lowercase();
-        assert!(
-            request.starts_with("get /repos/erikibolya/pilot/releases/latest http/1.1"),
-            "unexpected request line: {}",
-            requests[0]
-        );
-        assert!(
-            request.contains(&format!("user-agent: pilot-updater/{}", env!("CARGO_PKG_VERSION"))),
-            "missing user agent: {}",
-            requests[0]
-        );
-        assert!(
-            request.contains("accept: application/vnd.github+json"),
-            "missing accept header: {}",
-            requests[0]
-        );
-    }
-
-    #[tokio::test]
-    async fn check_same_version_is_up_to_date() {
-        let body = release_json(
-            "v0.2.0",
-            Some("Pilot 0.2.0"),
-            None,
-            &[(
-                "Pilot-Setup-0.2.0.exe",
-                "https://example.invalid/Pilot-Setup-0.2.0.exe",
-                1234,
-            )],
-        );
-        let server = MockServer::start(
-            1,
-            Box::new(move |_| (200, "application/json".to_string(), body.clone())),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let status = tokio::time::timeout(TEST_TIMEOUT, client.check("0.2.0"))
-            .await
-            .expect("check timed out")
-            .expect("check failed");
-        assert_eq!(
-            status,
-            UpdateStatus::UpToDate {
-                current: "0.2.0".to_string(),
-                latest: "0.2.0".to_string(),
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn check_newer_current_is_up_to_date() {
-        let body = release_json("v0.2.0", None, None, &[]);
-        let server = MockServer::start(
-            1,
-            Box::new(move |_| (200, "application/json".to_string(), body.clone())),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let status = tokio::time::timeout(TEST_TIMEOUT, client.check("0.3.0"))
-            .await
-            .expect("check timed out")
-            .expect("check failed");
-        assert_eq!(
-            status,
-            UpdateStatus::UpToDate {
-                current: "0.3.0".to_string(),
-                latest: "0.2.0".to_string(),
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn check_falls_back_to_tag_for_missing_name_and_body() {
-        let json = serde_json::json!({
-            "tag_name": "v0.5.0",
-            "html_url": "https://github.com/erikibolya/pilot/releases/tag/v0.5.0",
-            "assets": [],
-        });
-        let body = serde_json::to_vec(&json).expect("json");
-        let server = MockServer::start(
-            1,
-            Box::new(move |_| (200, "application/json".to_string(), body.clone())),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let status = tokio::time::timeout(TEST_TIMEOUT, client.check("0.1.0"))
-            .await
-            .expect("check timed out")
-            .expect("check failed");
-        match status {
-            UpdateStatus::Available { release, .. } => {
-                assert_eq!(release.tag, "v0.5.0");
-                assert_eq!(release.version, "0.5.0");
-                assert_eq!(release.name, "v0.5.0");
-                assert_eq!(release.notes, "");
-                assert!(release.installer.is_none());
-                assert!(release.checksum.is_none());
-            }
-            other => panic!("expected Available, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn check_malformed_json_is_invalid_release() {
-        let server = MockServer::start(
-            1,
-            Box::new(|_| (200, "application/json".to_string(), b"{not json".to_vec())),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let result = tokio::time::timeout(TEST_TIMEOUT, client.check("0.1.0"))
-            .await
-            .expect("check timed out");
-        assert!(matches!(result, Err(UpdateError::InvalidRelease(_))));
-    }
-
-    #[tokio::test]
-    async fn check_missing_tag_is_invalid_release() {
-        let server = MockServer::start(
-            1,
-            Box::new(|_| {
-                (
-                    200,
-                    "application/json".to_string(),
-                    br#"{"name":"bez tagu","assets":[]}"#.to_vec(),
-                )
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let result = tokio::time::timeout(TEST_TIMEOUT, client.check("0.1.0"))
-            .await
-            .expect("check timed out");
-        assert!(matches!(result, Err(UpdateError::InvalidRelease(_))));
-    }
-
-    #[tokio::test]
-    async fn check_500_is_http_error() {
-        let server = MockServer::start(
-            1,
-            Box::new(|_| {
-                (
-                    500,
-                    "application/json".to_string(),
-                    br#"{"message":"boom"}"#.to_vec(),
-                )
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let result = tokio::time::timeout(TEST_TIMEOUT, client.check("0.1.0"))
-            .await
-            .expect("check timed out");
-        match result {
-            Err(UpdateError::Http(message)) => assert!(message.contains("500")),
-            other => panic!("expected Http error, got {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // download()
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn download_verifies_checksum_and_writes_file() {
-        let installer_bytes = b"MZ falesny instalator \x00\x01\x02".to_vec();
-        let installer_sha = sha256_hex(&installer_bytes);
-        let sums = format!(
-            "{}  Pilot-Setup-0.2.0.exe\n{} *pilot.exe\n",
-            installer_sha.to_ascii_uppercase(),
-            ZERO_SHA
-        );
-        let served_bytes = installer_bytes.clone();
-        let server = MockServer::start(
-            2,
-            Box::new(move |path| match path {
-                "/download/SHA256SUMS" => {
-                    (200, "text/plain".to_string(), sums.clone().into_bytes())
-                }
-                "/download/Pilot-Setup-0.2.0.exe" => (
-                    200,
-                    "application/octet-stream".to_string(),
-                    served_bytes.clone(),
-                ),
-                _ => (404, "text/plain".to_string(), b"not found".to_vec()),
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let release = fixture_release(&server.base, "Pilot-Setup-0.2.0.exe", true, true);
-        let tmp = TempDir::new("download-ok");
-        let dest = tmp.path.join("nested").join("PilotUpdates");
-        let result = tokio::time::timeout(TEST_TIMEOUT, client.download(&release, &dest))
-            .await
-            .expect("download timed out")
-            .expect("download failed");
-        assert_eq!(result.path, dest.join("Pilot-Setup-0.2.0.exe"));
-        assert_eq!(result.sha256, installer_sha);
-        assert!(result.verified);
-        assert_eq!(
-            std::fs::read(&result.path).expect("read file"),
-            installer_bytes
-        );
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].starts_with("GET /download/SHA256SUMS HTTP/1.1"));
-        assert!(requests[1].starts_with("GET /download/Pilot-Setup-0.2.0.exe HTTP/1.1"));
-    }
-
-    #[tokio::test]
-    async fn download_checksum_mismatch_leaves_no_file() {
-        let tampered = b"tohle neni to, co je v SHA256SUMS".to_vec();
-        let actual = sha256_hex(&tampered);
-        let sums = format!("{ZERO_SHA}  Pilot-Setup-0.2.0.exe\n");
-        let served_bytes = tampered.clone();
-        let server = MockServer::start(
-            2,
-            Box::new(move |path| match path {
-                "/download/SHA256SUMS" => {
-                    (200, "text/plain".to_string(), sums.clone().into_bytes())
-                }
-                "/download/Pilot-Setup-0.2.0.exe" => (
-                    200,
-                    "application/octet-stream".to_string(),
-                    served_bytes.clone(),
-                ),
-                _ => (404, "text/plain".to_string(), b"not found".to_vec()),
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let release = fixture_release(&server.base, "Pilot-Setup-0.2.0.exe", true, true);
-        let tmp = TempDir::new("download-mismatch");
-        let dest = tmp.path.join("out");
-        let result = tokio::time::timeout(TEST_TIMEOUT, client.download(&release, &dest))
-            .await
-            .expect("download timed out");
-        match result {
-            Err(UpdateError::ChecksumMismatch {
-                expected,
-                actual: got,
-            }) => {
-                assert_eq!(expected, ZERO_SHA);
-                assert_eq!(got, actual);
-            }
-            other => panic!("expected ChecksumMismatch, got {other:?}"),
-        }
-        assert!(!dest.join("Pilot-Setup-0.2.0.exe").exists());
-        assert!(!dest.exists());
-    }
-
-    #[tokio::test]
-    async fn download_missing_checksum_asset_is_error() {
-        let client = UpdateClient::with_api_base("erikibolya/pilot", "http://127.0.0.1:1");
-        let release = fixture_release("http://127.0.0.1:1", "Pilot-Setup-0.2.0.exe", false, true);
-        let tmp = TempDir::new("download-no-checksum");
-        let result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            client.download(&release, &tmp.path.join("out")),
-        )
-        .await
-        .expect("download timed out");
-        assert!(matches!(result, Err(UpdateError::MissingChecksum)));
-    }
-
-    #[tokio::test]
-    async fn download_checksum_without_installer_entry_is_missing_checksum() {
-        let sums = format!("{ZERO_SHA}  jiny-soubor.exe\n");
-        let server = MockServer::start(
-            1,
-            Box::new(move |path| match path {
-                "/download/SHA256SUMS" => {
-                    (200, "text/plain".to_string(), sums.clone().into_bytes())
-                }
-                _ => (404, "text/plain".to_string(), b"not found".to_vec()),
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let release = fixture_release(&server.base, "Pilot-Setup-0.2.0.exe", true, true);
-        let tmp = TempDir::new("download-no-entry");
-        let result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            client.download(&release, &tmp.path.join("out")),
-        )
-        .await
-        .expect("download timed out");
-        assert!(matches!(result, Err(UpdateError::MissingChecksum)));
-        assert!(!tmp.path.join("out").exists());
-    }
-
-    #[tokio::test]
-    async fn download_missing_installer_asset_is_error() {
-        let client = UpdateClient::with_api_base("erikibolya/pilot", "http://127.0.0.1:1");
-        let release = fixture_release("http://127.0.0.1:1", "Pilot-Setup-0.2.0.exe", true, false);
-        let tmp = TempDir::new("download-no-installer");
-        let result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            client.download(&release, &tmp.path.join("out")),
-        )
-        .await
-        .expect("download timed out");
-        assert!(matches!(result, Err(UpdateError::NoInstallerAsset)));
-    }
-
-    #[tokio::test]
-    async fn download_rejects_path_traversal_name() {
-        let client = UpdateClient::with_api_base("erikibolya/pilot", "http://127.0.0.1:1");
-        let release = fixture_release("http://127.0.0.1:1", "..\\evil.exe", true, true);
-        let tmp = TempDir::new("download-traversal");
-        let result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            client.download(&release, &tmp.path.join("out")),
-        )
-        .await
-        .expect("download timed out");
-        assert!(matches!(result, Err(UpdateError::InvalidRelease(_))));
-    }
-
-    #[tokio::test]
-    async fn download_checksum_http_error_is_http_error() {
-        let server = MockServer::start(
-            1,
-            Box::new(|_| (404, "text/plain".to_string(), b"missing".to_vec())),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let release = fixture_release(&server.base, "Pilot-Setup-0.2.0.exe", true, true);
-        let tmp = TempDir::new("download-checksum-http");
-        let result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            client.download(&release, &tmp.path.join("out")),
-        )
-        .await
-        .expect("download timed out");
-        assert!(matches!(result, Err(UpdateError::Http(_))));
-    }
-
-    #[tokio::test]
-    async fn download_installer_http_error_is_http_error() {
-        let installer_sha = sha256_hex(b"data");
-        let sums = format!("{installer_sha}  Pilot-Setup-0.2.0.exe\n");
-        let server = MockServer::start(
-            2,
-            Box::new(move |path| match path {
-                "/download/SHA256SUMS" => {
-                    (200, "text/plain".to_string(), sums.clone().into_bytes())
-                }
-                _ => (500, "text/plain".to_string(), b"boom".to_vec()),
-            }),
-        )
-        .await;
-        let client = UpdateClient::with_api_base("erikibolya/pilot", &server.base);
-        let release = fixture_release(&server.base, "Pilot-Setup-0.2.0.exe", true, true);
-        let tmp = TempDir::new("download-installer-http");
-        let result = tokio::time::timeout(
-            TEST_TIMEOUT,
-            client.download(&release, &tmp.path.join("out")),
-        )
-        .await
-        .expect("download timed out");
-        match result {
-            Err(UpdateError::Http(message)) => assert!(message.contains("500")),
-            other => panic!("expected Http error, got {other:?}"),
-        }
-        assert!(!tmp.path.join("out").exists());
-    }
-
-    // -----------------------------------------------------------------------
-    // run_installer()
-    // -----------------------------------------------------------------------
-
-    #[cfg(windows)]
-    #[test]
-    fn run_installer_missing_file_is_installer_failed() {
-        let missing = std::env::temp_dir().join("pilot-update-neexistuje-12345.exe");
-        let err = run_installer(&missing).expect_err("chybějící instalátor musí selhat");
-        assert!(matches!(err, UpdateError::InstallerFailed(_)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn run_installer_nonzero_exit_is_installer_failed() {
-        let exe = Path::new(r"C:\Windows\System32\where.exe");
-        if !exe.exists() {
-            return;
-        }
-        let err = run_installer(exe).expect_err("where.exe musí skončit nenulovým kódem");
-        assert!(matches!(err, UpdateError::InstallerFailed(_)));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn run_installer_non_windows_is_config_error() {
-        let err = run_installer(Path::new("pilot-setup.exe")).expect_err("non-windows");
-        assert!(matches!(err, UpdateError::Config(_)));
-    }
-}
+mod tests;

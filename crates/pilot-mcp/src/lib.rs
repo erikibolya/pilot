@@ -1,8 +1,15 @@
-//! Pilot MCP server: exposes Pilot tasks to MCP clients over stdio.
+//! Pilot MCP server: exposes Pilot tasks to MCP clients over stdio or HTTP.
 //!
-//! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout — one JSON object
-//! per line, no `Content-Length` framing. stdout carries protocol messages
-//! only; diagnostics never go to stdout.
+//! Stdio transport: newline-delimited JSON-RPC 2.0 on stdin/stdout — one JSON
+//! object per line, no `Content-Length` framing. stdout carries protocol
+//! messages only; diagnostics never go to stdout.
+//!
+//! HTTP transport ([`serve_http`], [`serve_http_with_ready`]): authenticated
+//! JSON-RPC 2.0 over HTTP. `GET /health` reports liveness without auth and
+//! `POST /mcp` requires `Authorization: Bearer <token>`. Requests are single
+//! JSON-RPC objects; notifications return `202 Accepted` with an empty body and
+//! requests return a plain `application/json` response (also valid for MCP
+//! Streamable HTTP clients that accept `application/json, text/event-stream`).
 //!
 //! Tools: `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`
 //! and `pilot_health`. `pilot_run_task` runs one Pilot task through
@@ -11,16 +18,23 @@
 //! always denied ([`pilot_client::DenyConfirmer`]). `Drive` mode is refused
 //! unless [`McpConfig::allow_drive`] is set.
 //!
-//! While a task runs, the stdio loop keeps reading requests and selects
-//! between the task finishing and the next input line, so `pilot_stop`,
-//! `pilot_task_status`, `pilot_tasks`, `pilot_health` and `ping` stay
-//! responsive. `pilot_stop` aborts the spawned task (dropping the WebSocket
-//! session), marks the task cancelled and answers the pending
-//! `pilot_run_task` request with a cancelled outcome.
+//! Both transports share the same session state and JSON-RPC handling. While a
+//! task runs, other requests (`pilot_stop`, `pilot_task_status`, `pilot_tasks`,
+//! `pilot_health`, `ping`) stay responsive, and `pilot_stop` aborts the spawned
+//! task (dropping the WebSocket session), marks the task cancelled and answers
+//! the pending `pilot_run_task` request with a cancelled outcome.
 
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use pilot_client::{
     run_text, ClientConfig, ClientError, DenyConfirmer, Executor, FakeExecutor, Presenter,
     TaskOutcome,
@@ -29,7 +43,7 @@ use pilot_protocol::{Mode, Platform, SpeechKind, TaskStatus};
 use pilot_windows::WindowsExecutor;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 
 /// Protocol version used when the client does not request one in `initialize`.
@@ -69,10 +83,198 @@ impl Default for McpConfig {
     }
 }
 
+/// Configuration of the HTTP MCP server.
+#[derive(Debug, Clone)]
+pub struct HttpMcpConfig {
+    /// Address to bind, e.g. `127.0.0.1:8766`. Port 0 lets the OS pick a port.
+    pub bind: SocketAddr,
+    /// Bearer token required by `POST /mcp`. Must not be empty.
+    pub token: String,
+    /// Shared Pilot MCP configuration (brain URL, mode, fake, flags, timeouts).
+    pub mcp: McpConfig,
+}
+
 /// Run the MCP server on the process stdin/stdout until stdin reaches EOF.
 pub async fn serve_stdio(config: McpConfig) -> Result<(), String> {
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     serve_io(config, reader, tokio::io::stdout()).await
+}
+
+/// Runs an authenticated JSON-RPC 2.0 MCP endpoint over HTTP until `shutdown`
+/// resolves.
+pub async fn serve_http<F>(config: HttpMcpConfig, shutdown: F) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_http_inner(config, None, shutdown).await
+}
+
+/// Same as [`serve_http`], but reports the actual bound address through
+/// `ready` once the listener is bound (useful with port 0 in tests).
+pub async fn serve_http_with_ready<F>(
+    config: HttpMcpConfig,
+    ready: oneshot::Sender<SocketAddr>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_http_inner(config, Some(ready), shutdown).await
+}
+
+async fn serve_http_inner<F>(
+    config: HttpMcpConfig,
+    ready: Option<oneshot::Sender<SocketAddr>>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let HttpMcpConfig { bind, token, mcp } = config;
+    if token.trim().is_empty() {
+        return Err("MCP HTTP token must not be empty".to_string());
+    }
+
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|err| format!("nelze navázat MCP HTTP server na {bind}: {err}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("nelze zjistit adresu MCP HTTP serveru: {err}"))?;
+    if let Some(ready) = ready {
+        let _ = ready.send(addr);
+    }
+
+    let session = Arc::new(StdMutex::new(Session::new(mcp)));
+    let state = HttpState {
+        session: session.clone(),
+        token: Arc::new(token),
+    };
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/mcp", post(mcp_handler))
+        .with_state(state);
+
+    let shutdown_session = session.clone();
+    let shutdown_signal = async move {
+        shutdown.await;
+        // Cancel a task that is still running so a pending HTTP run_task
+        // request resolves and graceful shutdown does not wait for its timeout.
+        let _ = stop_running(&shutdown_session).await;
+    };
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal)
+        .await
+        .map_err(|err| format!("chyba MCP HTTP serveru: {err}"))?;
+
+    // Cover a task that was started while shutdown was in progress.
+    let _ = stop_running(&session).await;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct HttpState {
+    session: Arc<StdMutex<Session>>,
+    token: Arc<String>,
+}
+
+async fn health_handler() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "name": "pilot-mcp",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn mcp_handler(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, state.token.as_str()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "unauthorized",
+                "message": "Missing or invalid Authorization: Bearer token",
+            })),
+        )
+            .into_response();
+    }
+
+    let body = match std::str::from_utf8(&body) {
+        Ok(body) => body,
+        Err(err) => {
+            return json_response(rpc_error(
+                &Value::Null,
+                -32700,
+                &format!("Parse error: vstup není platné UTF-8: {err}"),
+            ));
+        }
+    };
+
+    match parse_rpc_message(body) {
+        ParsedMessage::ParseError(detail) => json_response(rpc_error(
+            &Value::Null,
+            -32700,
+            &format!("Parse error: {detail}"),
+        )),
+        ParsedMessage::InvalidRequest { id, message } => {
+            json_response(rpc_error(&id, -32600, &message))
+        }
+        // JSON-RPC notifications are accepted with an empty 202 response.
+        ParsedMessage::Notification => StatusCode::ACCEPTED.into_response(),
+        ParsedMessage::Request {
+            id,
+            method,
+            params,
+        } => match dispatch_request(&state.session, id.clone(), &method, &params) {
+            RpcDispatch::Response(value) => json_response(value),
+            RpcDispatch::Stop { id } => {
+                let stopped = stop_running(&state.session).await;
+                json_response(rpc_result(
+                    &id,
+                    tool_text_value(&pretty(&json!({ "stopped": stopped })), false),
+                ))
+            }
+            RpcDispatch::PendingRun { completion } => {
+                let reply = completion.wait().await;
+                json_response(rpc_result(
+                    &id,
+                    tool_text_value(&reply.text, reply.is_error),
+                ))
+            }
+        },
+    }
+}
+
+fn json_response(value: Value) -> Response {
+    (StatusCode::OK, Json(value)).into_response()
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let expected = format!("Bearer {token}");
+    constant_time_eq(value.as_bytes(), expected.as_bytes())
+}
+
+/// Length check plus byte-wise XOR accumulation; avoids early exit on content
+/// mismatch so the comparison time does not depend on the token prefix.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Testable core: handles the stdio loop over any buffered reader / writer.
@@ -86,50 +288,67 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     let mut reader = reader;
-    let mut server = Server::new(config, writer);
+    let mut writer = writer;
+    let session = Arc::new(StdMutex::new(Session::new(config)));
+    let mut pending_run: Option<PendingStdioRun> = None;
     // Persistent buffer for the cancel-safe `read_until`: when the select
     // branch for task completion wins while a line is partially read, the
     // bytes stay here and the next `read_until` call continues appending.
     let mut pending: Vec<u8> = Vec::new();
 
     loop {
-        let event = if let Some(run) = server.running.as_mut() {
+        // Flush a completed run response before waiting for more input.
+        let ready = pending_run
+            .as_ref()
+            .and_then(|run| run.completion.try_get());
+        if let Some(reply) = ready {
+            let run = pending_run.take().expect("pending run checked above");
+            send_tool_text(&mut writer, &run.request_id, &reply.text, reply.is_error).await?;
+            continue;
+        }
+
+        let event = if let Some(run) = pending_run.as_ref() {
+            let completion = run.completion.clone();
             tokio::select! {
-                res = &mut run.rx => LoopEvent::Completed(res),
-                read = reader.read_until(b'\n', &mut pending) => LoopEvent::Line(read),
+                reply = completion.wait() => StdioEvent::Completed(reply),
+                read = reader.read_until(b'\n', &mut pending) => StdioEvent::Line(read),
             }
         } else {
-            LoopEvent::Line(reader.read_until(b'\n', &mut pending).await)
+            StdioEvent::Line(reader.read_until(b'\n', &mut pending).await)
         };
 
         match event {
-            LoopEvent::Completed(res) => server.on_completed(res).await?,
-            LoopEvent::Line(Ok(0)) => {
-                server.on_eof().await;
+            StdioEvent::Completed(reply) => {
+                let run = pending_run.take().expect("pending run checked above");
+                send_tool_text(&mut writer, &run.request_id, &reply.text, reply.is_error).await?;
+            }
+            StdioEvent::Line(Ok(0)) => {
+                cancel_running_on_eof(&session).await;
                 break;
             }
-            LoopEvent::Line(Ok(_)) => {
+            StdioEvent::Line(Ok(_)) => {
                 let raw_bytes = std::mem::take(&mut pending);
                 match String::from_utf8(raw_bytes) {
                     Ok(line) => {
                         let raw = line.trim_end_matches(['\r', '\n']);
                         if !raw.trim().is_empty() {
-                            server.handle_line(raw).await?;
+                            handle_stdio_line(&session, &mut writer, &mut pending_run, raw)
+                                .await?;
                         }
                     }
                     Err(err) => {
-                        server
-                            .send_error(
-                                &Value::Null,
-                                -32700,
-                                &format!("Parse error: vstup není platné UTF-8: {err}"),
-                            )
-                            .await?;
+                        send_error(
+                            &mut writer,
+                            &Value::Null,
+                            -32700,
+                            &format!("Parse error: vstup není platné UTF-8: {err}"),
+                        )
+                        .await?;
                     }
                 }
             }
-            LoopEvent::Line(Err(err)) => {
-                server.on_eof().await;
+            StdioEvent::Line(Err(err)) => {
+                cancel_running_on_eof(&session).await;
                 return Err(format!("chyba čtení vstupu: {err}"));
             }
         }
@@ -138,9 +357,274 @@ where
     Ok(())
 }
 
-enum LoopEvent {
-    Completed(Result<Result<TaskOutcome, ClientError>, oneshot::error::RecvError>),
+enum StdioEvent {
+    Completed(ToolReply),
     Line(std::io::Result<usize>),
+}
+
+struct PendingStdioRun {
+    request_id: Value,
+    completion: Arc<CompletionSlot>,
+}
+
+async fn handle_stdio_line<W: AsyncWrite + Unpin + Send>(
+    session: &Arc<StdMutex<Session>>,
+    writer: &mut W,
+    pending_run: &mut Option<PendingStdioRun>,
+    line: &str,
+) -> Result<(), String> {
+    match parse_rpc_message(line) {
+        ParsedMessage::ParseError(detail) => {
+            send_error(
+                writer,
+                &Value::Null,
+                -32700,
+                &format!("Parse error: {detail}"),
+            )
+            .await
+        }
+        ParsedMessage::InvalidRequest { id, message } => {
+            send_error(writer, &id, -32600, &message).await
+        }
+        // JSON-RPC notification (e.g. `notifications/initialized`): never
+        // answered, even if the method is unknown.
+        ParsedMessage::Notification => Ok(()),
+        ParsedMessage::Request {
+            id,
+            method,
+            params,
+        } => match dispatch_request(session, id.clone(), &method, &params) {
+            RpcDispatch::Response(value) => send_value(writer, &value).await,
+            RpcDispatch::PendingRun { completion } => {
+                // A previous run may have finalized between the notification
+                // check and this request; flush it so its response is not lost.
+                if let Some(old) = pending_run.take() {
+                    let reply = old.completion.wait().await;
+                    send_tool_text(writer, &old.request_id, &reply.text, reply.is_error).await?;
+                }
+                *pending_run = Some(PendingStdioRun {
+                    request_id: id,
+                    completion,
+                });
+                Ok(())
+            }
+            RpcDispatch::Stop { id } => {
+                let stopped = stop_running(session).await;
+                // The pending pilot_run_task request is answered before
+                // pilot_stop, matching the historical stdio ordering.
+                if pending_run.is_some() {
+                    let run = pending_run.take().expect("pending run checked above");
+                    let reply = run.completion.wait().await;
+                    send_tool_text(writer, &run.request_id, &reply.text, reply.is_error).await?;
+                }
+                send_tool_text(
+                    writer,
+                    &id,
+                    &pretty(&json!({ "stopped": stopped })),
+                    false,
+                )
+                .await
+            }
+        },
+    }
+}
+
+async fn send_value<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &Value,
+) -> Result<(), String> {
+    let mut line = serde_json::to_string(message)
+        .map_err(|err| format!("nelze serializovat odpověď: {err}"))?;
+    line.push('\n');
+    // One request/response line per write, flushed immediately; only the
+    // stdio loop writes, so responses can never interleave.
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|err| format!("chyba zápisu odpovědi: {err}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|err| format!("chyba zápisu odpovědi: {err}"))?;
+    Ok(())
+}
+
+async fn send_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: &Value,
+    code: i64,
+    message: &str,
+) -> Result<(), String> {
+    send_value(writer, &rpc_error(id, code, message)).await
+}
+
+async fn send_tool_text<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: &Value,
+    text: &str,
+    is_error: bool,
+) -> Result<(), String> {
+    send_value(writer, &rpc_result(id, tool_text_value(text, is_error))).await
+}
+
+fn rpc_result(id: &Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message},
+    })
+}
+
+fn tool_text_value(text: &str, is_error: bool) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    })
+}
+
+fn tool_text_dispatch(id: &Value, text: &str, is_error: bool) -> RpcDispatch {
+    RpcDispatch::Response(rpc_result(id, tool_text_value(text, is_error)))
+}
+
+enum ParsedMessage {
+    ParseError(String),
+    InvalidRequest {
+        id: Value,
+        message: String,
+    },
+    Notification,
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
+fn parse_rpc_message(body: &str) -> ParsedMessage {
+    let value: Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(err) => return ParsedMessage::ParseError(err.to_string()),
+    };
+    let Some(obj) = value.as_object() else {
+        return ParsedMessage::InvalidRequest {
+            id: Value::Null,
+            message: "Invalid Request: expected a JSON object".to_string(),
+        };
+    };
+    let id = obj.get("id").cloned();
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return ParsedMessage::InvalidRequest {
+            id: id.unwrap_or(Value::Null),
+            message: "Invalid Request: missing method".to_string(),
+        };
+    };
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    match id {
+        // JSON-RPC notification (e.g. `notifications/initialized`).
+        None => ParsedMessage::Notification,
+        Some(id) => ParsedMessage::Request {
+            id,
+            method,
+            params,
+        },
+    }
+}
+
+enum RpcDispatch {
+    /// Complete JSON-RPC response value.
+    Response(Value),
+    /// `pilot_stop` must abort/await the running task outside the lock.
+    Stop { id: Value },
+    /// `pilot_run_task` started; the response resolves via the completion slot.
+    PendingRun { completion: Arc<CompletionSlot> },
+}
+
+fn dispatch_request(
+    session: &Arc<StdMutex<Session>>,
+    id: Value,
+    method: &str,
+    params: &Value,
+) -> RpcDispatch {
+    let mut state = lock_session(session.as_ref());
+    match method {
+        "initialize" => {
+            let protocol_version = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let result = json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            });
+            RpcDispatch::Response(rpc_result(&id, result))
+        }
+        // Only reached when a client sends it with an id; normally it is a
+        // notification and was already ignored above.
+        "notifications/initialized" => RpcDispatch::Response(rpc_result(&id, json!({}))),
+        "ping" => RpcDispatch::Response(rpc_result(&id, json!({}))),
+        "tools/list" => RpcDispatch::Response(rpc_result(
+            &id,
+            json!({"tools": tool_definitions()}),
+        )),
+        "tools/call" => dispatch_tools_call(session, &mut state, &id, params),
+        _ => RpcDispatch::Response(rpc_error(
+            &id,
+            -32601,
+            &format!("Method not found: {method}"),
+        )),
+    }
+}
+
+fn dispatch_tools_call(
+    session: &Arc<StdMutex<Session>>,
+    state: &mut Session,
+    id: &Value,
+    params: &Value,
+) -> RpcDispatch {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return RpcDispatch::Response(rpc_error(id, -32602, "Invalid params: missing tool name"));
+    };
+    let empty = json!({});
+    let args = match params.get("arguments") {
+        Some(value) if !value.is_null() => value,
+        _ => &empty,
+    };
+    match name {
+        "pilot_run_task" => state.tool_run_task(session, id, args),
+        "pilot_task_status" => {
+            let text = state.task_status_text();
+            tool_text_dispatch(id, &text, false)
+        }
+        "pilot_tasks" => {
+            let text = state.tasks_text();
+            tool_text_dispatch(id, &text, false)
+        }
+        "pilot_stop" => RpcDispatch::Stop { id: id.clone() },
+        "pilot_health" => {
+            let text = state.health_text();
+            tool_text_dispatch(id, &text, false)
+        }
+        other => {
+            let message = format!("Neznámý nástroj: {other}");
+            tool_text_dispatch(id, &message, true)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,227 +757,113 @@ impl TaskRecord {
     }
 }
 
-struct RunningTask {
-    task_index: usize,
-    request_id: Value,
-    handle: JoinHandle<()>,
-    rx: oneshot::Receiver<Result<TaskOutcome, ClientError>>,
-    presenter: RecordingPresenter,
-}
-
 enum Completion {
     Result(Result<TaskOutcome, ClientError>),
-    /// The spawned task ended without sending a result (e.g. it panicked).
+    /// The spawned task ended without a result (e.g. it panicked or aborted).
     Lost,
 }
 
-struct Server<W> {
+/// Tool result payload (`content` + `isError`) delivered to whoever awaits a
+/// run (the stdio loop or the HTTP request handler).
+#[derive(Debug, Clone)]
+struct ToolReply {
+    text: String,
+    is_error: bool,
+}
+
+/// One-shot async slot for a finished task's tool reply.
+#[derive(Default)]
+struct CompletionSlot {
+    value: StdMutex<Option<ToolReply>>,
+    notify: Notify,
+}
+
+impl CompletionSlot {
+    fn set(&self, reply: ToolReply) {
+        let mut guard = self
+            .value
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reply);
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    fn try_get(&self) -> Option<ToolReply> {
+        self.value
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    async fn wait(&self) -> ToolReply {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(reply) = self.try_get() {
+                return reply;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct RunningTask {
+    task_index: usize,
+    handle: JoinHandle<()>,
+    presenter: RecordingPresenter,
+    completion: Arc<CompletionSlot>,
+}
+
+struct Session {
     config: McpConfig,
-    writer: W,
     tasks: Vec<TaskRecord>,
     next_task_id: u64,
     running: Option<RunningTask>,
 }
 
-impl<W: AsyncWrite + Unpin + Send> Server<W> {
-    fn new(config: McpConfig, writer: W) -> Self {
+fn lock_session(session: &StdMutex<Session>) -> std::sync::MutexGuard<'_, Session> {
+    session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Session {
+    fn new(config: McpConfig) -> Self {
         Self {
             config,
-            writer,
             tasks: Vec::new(),
             next_task_id: 0,
             running: None,
         }
     }
 
-    async fn send(&mut self, message: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(message)
-            .map_err(|err| format!("nelze serializovat odpověď: {err}"))?;
-        line.push('\n');
-        // One request/response line per write, flushed immediately; only the
-        // stdio loop writes, so responses can never interleave.
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|err| format!("chyba zápisu odpovědi: {err}"))?;
-        self.writer
-            .flush()
-            .await
-            .map_err(|err| format!("chyba zápisu odpovědi: {err}"))?;
-        Ok(())
-    }
-
-    async fn send_result(&mut self, id: &Value, result: Value) -> Result<(), String> {
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }))
-        .await
-    }
-
-    async fn send_error(&mut self, id: &Value, code: i64, message: &str) -> Result<(), String> {
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": code, "message": message},
-        }))
-        .await
-    }
-
-    async fn send_tool_text(
+    fn tool_run_task(
         &mut self,
+        session: &Arc<StdMutex<Session>>,
         id: &Value,
-        text: &str,
-        is_error: bool,
-    ) -> Result<(), String> {
-        self.send_result(
-            id,
-            json!({
-                "content": [{"type": "text", "text": text}],
-                "isError": is_error,
-            }),
-        )
-        .await
-    }
-
-    async fn handle_line(&mut self, line: &str) -> Result<(), String> {
-        let value: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(err) => {
-                return self
-                    .send_error(&Value::Null, -32700, &format!("Parse error: {err}"))
-                    .await;
-            }
-        };
-        let Some(obj) = value.as_object() else {
-            return self
-                .send_error(
-                    &Value::Null,
-                    -32600,
-                    "Invalid Request: expected a JSON object",
-                )
-                .await;
-        };
-        let id = obj.get("id").cloned();
-        let Some(method) = obj
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            let id = id.unwrap_or(Value::Null);
-            return self
-                .send_error(&id, -32600, "Invalid Request: missing method")
-                .await;
-        };
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        match id {
-            // JSON-RPC notification (e.g. `notifications/initialized`): never
-            // answered, even if the method is unknown.
-            None => Ok(()),
-            Some(id) => self.handle_request(id, &method, &params).await,
-        }
-    }
-
-    async fn handle_request(
-        &mut self,
-        id: Value,
-        method: &str,
-        params: &Value,
-    ) -> Result<(), String> {
-        match method {
-            "initialize" => {
-                let protocol_version = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-                let result = json!({
-                    "protocolVersion": protocol_version,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                });
-                self.send_result(&id, result).await
-            }
-            // Only reached when a client sends it with an id; normally it is a
-            // notification and was already ignored above.
-            "notifications/initialized" => self.send_result(&id, json!({})).await,
-            "ping" => self.send_result(&id, json!({})).await,
-            "tools/list" => {
-                self.send_result(&id, json!({"tools": tool_definitions()}))
-                    .await
-            }
-            "tools/call" => self.handle_tools_call(&id, params).await,
-            _ => {
-                self.send_error(&id, -32601, &format!("Method not found: {method}"))
-                    .await
-            }
-        }
-    }
-
-    async fn handle_tools_call(&mut self, id: &Value, params: &Value) -> Result<(), String> {
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return self
-                .send_error(id, -32602, "Invalid params: missing tool name")
-                .await;
-        };
-        let empty = json!({});
-        let args = match params.get("arguments") {
-            Some(value) if !value.is_null() => value,
-            _ => &empty,
-        };
-        match name {
-            "pilot_run_task" => self.tool_run_task(id, args).await,
-            "pilot_task_status" => {
-                let text = self.task_status_text();
-                self.send_tool_text(id, &text, false).await
-            }
-            "pilot_tasks" => {
-                let text = self.tasks_text();
-                self.send_tool_text(id, &text, false).await
-            }
-            "pilot_stop" => self.tool_stop(id).await,
-            "pilot_health" => {
-                let text = self.health_text();
-                self.send_tool_text(id, &text, false).await
-            }
-            other => {
-                let message = format!("Neznámý nástroj: {other}");
-                self.send_tool_text(id, &message, true).await
-            }
-        }
-    }
-
-    async fn tool_run_task(&mut self, id: &Value, args: &Value) -> Result<(), String> {
+        args: &Value,
+    ) -> RpcDispatch {
         let Some(obj) = args.as_object() else {
-            return self
-                .send_tool_text(
-                    id,
-                    "Parametry nástroje pilot_run_task musí být JSON objekt.",
-                    true,
-                )
-                .await;
+            return tool_text_dispatch(
+                id,
+                "Parametry nástroje pilot_run_task musí být JSON objekt.",
+                true,
+            );
         };
 
         let text = match obj.get("text") {
             Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
             Some(Value::String(_)) => {
-                return self
-                    .send_tool_text(id, "Parametr text nesmí být prázdný.", true)
-                    .await
+                return tool_text_dispatch(id, "Parametr text nesmí být prázdný.", true)
             }
             Some(_) => {
-                return self
-                    .send_tool_text(id, "Parametr text musí být řetězec.", true)
-                    .await
+                return tool_text_dispatch(id, "Parametr text musí být řetězec.", true)
             }
-            None => {
-                return self
-                    .send_tool_text(id, "Chybí povinný parametr text.", true)
-                    .await
-            }
+            None => return tool_text_dispatch(id, "Chybí povinný parametr text.", true),
         };
 
         let mode = match obj.get("mode") {
@@ -504,36 +874,28 @@ impl<W: AsyncWrite + Unpin + Send> Server<W> {
                     let message = format!(
                         "Neplatný režim \"{value}\". Povolené hodnoty: dry-run, background, guide, drive."
                     );
-                    return self.send_tool_text(id, &message, true).await;
+                    return tool_text_dispatch(id, &message, true);
                 }
             },
-            Some(_) => {
-                return self
-                    .send_tool_text(id, "Parametr mode musí být řetězec.", true)
-                    .await
-            }
+            Some(_) => return tool_text_dispatch(id, "Parametr mode musí být řetězec.", true),
         };
 
         let fake_arg = match obj.get("fake") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(value)) => *value,
-            Some(_) => {
-                return self
-                    .send_tool_text(id, "Parametr fake musí být boolean.", true)
-                    .await
-            }
+            Some(_) => return tool_text_dispatch(id, "Parametr fake musí být boolean.", true),
         };
         let fake = fake_arg || self.config.fake;
 
         if mode == Mode::Drive && !self.config.allow_drive {
-            return self.send_tool_text(id, DRIVE_REFUSED, true).await;
+            return tool_text_dispatch(id, DRIVE_REFUSED, true);
         }
 
         if let Some(run) = &self.running {
             let running_id = &self.tasks[run.task_index].id;
             let message =
                 format!("Úloha {running_id} už běží. Nejdřív ji zastav nástrojem pilot_stop.");
-            return self.send_tool_text(id, &message, true).await;
+            return tool_text_dispatch(id, &message, true);
         }
 
         // Build the executor before spawning so setup errors are ordinary tool
@@ -546,7 +908,7 @@ impl<W: AsyncWrite + Unpin + Send> Server<W> {
                 Ok(executor) => Box::new(executor),
                 Err(err) => {
                     let message = format!("Windows executor není dostupný: {err}");
-                    return self.send_tool_text(id, &message, true).await;
+                    return tool_text_dispatch(id, &message, true);
                 }
             }
         };
@@ -579,9 +941,20 @@ impl<W: AsyncWrite + Unpin + Send> Server<W> {
 
         let presenter = RecordingPresenter::default();
         let mut presenter_in_task = presenter.clone();
+        let presenter_for_task = presenter.clone();
+        let completion = Arc::new(CompletionSlot::default());
+        let session_for_task = session.clone();
+        let completion_for_task = completion.clone();
         let task_text = text;
-        let (tx, rx) = oneshot::channel();
+
         let handle = tokio::spawn(async move {
+            let mut guard = RunGuard {
+                session: session_for_task,
+                task_index,
+                presenter: presenter_for_task,
+                completion: completion_for_task,
+                armed: true,
+            };
             let mut executor = executor;
             // Risky actions can never be confirmed through a non-interactive
             // MCP tool call, so the safe default is to deny them.
@@ -593,139 +966,16 @@ impl<W: AsyncWrite + Unpin + Send> Server<W> {
                 &DenyConfirmer,
             )
             .await;
-            let _ = tx.send(result);
+            guard.complete(Completion::Result(result));
         });
 
         self.running = Some(RunningTask {
             task_index,
-            request_id: id.clone(),
             handle,
-            rx,
             presenter,
+            completion: completion.clone(),
         });
-        Ok(())
-    }
-
-    async fn on_completed(
-        &mut self,
-        res: Result<Result<TaskOutcome, ClientError>, oneshot::error::RecvError>,
-    ) -> Result<(), String> {
-        let completion = match res {
-            Ok(result) => Completion::Result(result),
-            Err(_) => Completion::Lost,
-        };
-        self.finish_running(completion).await
-    }
-
-    async fn finish_running(&mut self, completion: Completion) -> Result<(), String> {
-        let Some(run) = self.running.take() else {
-            return Ok(());
-        };
-        let recorded = run.presenter.snapshot();
-        let (outcome, is_error) = {
-            let record = &mut self.tasks[run.task_index];
-            record.apply_recorded(recorded);
-            match completion {
-                Completion::Result(Ok(outcome)) => {
-                    record.brain_task_id = Some(outcome.task_id);
-                    record.summary = outcome.summary;
-                    match outcome.status {
-                        TaskStatus::Done => {
-                            record.status = TaskState::Done;
-                            record.error = None;
-                        }
-                        TaskStatus::Cancelled => {
-                            record.status = TaskState::Cancelled;
-                            record.error = None;
-                        }
-                        other => {
-                            record.status = TaskState::Failed;
-                            record.error = Some(format!("neočekávaný stav úlohy: {other:?}"));
-                        }
-                    }
-                }
-                Completion::Result(Err(err)) => {
-                    record.status = TaskState::Failed;
-                    if let ClientError::TaskFailed(summary) = &err {
-                        record.summary = summary.clone();
-                    }
-                    record.error = Some(err.to_string());
-                }
-                Completion::Lost => {
-                    record.status = TaskState::Failed;
-                    record.error = Some("úloha byla neočekávaně ukončena".to_string());
-                }
-            }
-            let is_error = record.status == TaskState::Failed;
-            (record.outcome_json(), is_error)
-        };
-        self.send_tool_text(&run.request_id, &pretty(&outcome), is_error)
-            .await
-    }
-
-    async fn tool_stop(&mut self, id: &Value) -> Result<(), String> {
-        if self.running.is_none() {
-            return self
-                .send_tool_text(id, &pretty(&json!({"stopped": false})), false)
-                .await;
-        }
-
-        // The task may have finished just before this request was read; its
-        // completion is then already waiting in the channel. Report the real
-        // outcome instead of pretending to stop a finished task.
-        let early = {
-            let run = self.running.as_mut().expect("checked above");
-            match run.rx.try_recv() {
-                Ok(result) => Some(Completion::Result(result)),
-                Err(oneshot::error::TryRecvError::Closed) => Some(Completion::Lost),
-                Err(oneshot::error::TryRecvError::Empty) => None,
-            }
-        };
-        if let Some(completion) = early {
-            self.finish_running(completion).await?;
-            return self
-                .send_tool_text(id, &pretty(&json!({"stopped": false})), false)
-                .await;
-        }
-
-        let run = self.running.take().expect("checked above");
-        run.handle.abort();
-        // Aborting drops the client session future (and with it the WebSocket
-        // to the brain). Give cancellation a brief moment so the presenter has
-        // settled, then record and answer the pending run_task request.
-        let _ = tokio::time::timeout(Duration::from_millis(500), run.handle).await;
-        let recorded = run.presenter.snapshot();
-        let outcome = {
-            let record = &mut self.tasks[run.task_index];
-            record.apply_recorded(recorded);
-            record.status = TaskState::Cancelled;
-            record.summary = "Zastaveno".to_string();
-            record.error = None;
-            record.outcome_json()
-        };
-        self.send_tool_text(&run.request_id, &pretty(&outcome), false)
-            .await?;
-        self.send_tool_text(id, &pretty(&json!({"stopped": true})), false)
-            .await
-    }
-
-    async fn on_eof(&mut self) {
-        if let Some(run) = self.running.take() {
-            let RunningTask {
-                task_index,
-                handle,
-                presenter,
-                ..
-            } = run;
-            handle.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-            let recorded = presenter.snapshot();
-            let record = &mut self.tasks[task_index];
-            record.apply_recorded(recorded);
-            record.status = TaskState::Cancelled;
-            record.summary = "Zastaveno".to_string();
-            record.error = None;
-        }
+        RpcDispatch::PendingRun { completion }
     }
 
     fn task_status_text(&self) -> String {
@@ -765,6 +1015,169 @@ impl<W: AsyncWrite + Unpin + Send> Server<W> {
     }
 }
 
+/// Finalizes the running task record if `task_index` is still the active run.
+fn finalize_run(
+    session: &StdMutex<Session>,
+    task_index: usize,
+    presenter: &RecordingPresenter,
+    completion: Completion,
+) -> Option<ToolReply> {
+    let mut state = lock_session(session);
+    if state.running.as_ref().map(|run| run.task_index) != Some(task_index) {
+        return None;
+    }
+    state.running = None;
+    let recorded = presenter.snapshot();
+    let (outcome, is_error) = {
+        let record = &mut state.tasks[task_index];
+        record.apply_recorded(recorded);
+        match completion {
+            Completion::Result(Ok(outcome)) => {
+                record.brain_task_id = Some(outcome.task_id);
+                record.summary = outcome.summary;
+                match outcome.status {
+                    TaskStatus::Done => {
+                        record.status = TaskState::Done;
+                        record.error = None;
+                    }
+                    TaskStatus::Cancelled => {
+                        record.status = TaskState::Cancelled;
+                        record.error = None;
+                    }
+                    other => {
+                        record.status = TaskState::Failed;
+                        record.error = Some(format!("neočekávaný stav úlohy: {other:?}"));
+                    }
+                }
+            }
+            Completion::Result(Err(err)) => {
+                record.status = TaskState::Failed;
+                if let ClientError::TaskFailed(summary) = &err {
+                    record.summary = summary.clone();
+                }
+                record.error = Some(err.to_string());
+            }
+            Completion::Lost => {
+                record.status = TaskState::Failed;
+                record.error = Some("úloha byla neočekávaně ukončena".to_string());
+            }
+        }
+        let is_error = record.status == TaskState::Failed;
+        (record.outcome_json(), is_error)
+    };
+    Some(ToolReply {
+        text: pretty(&outcome),
+        is_error,
+    })
+}
+
+/// Owns the spawned task's completion path: normal completion finalizes the
+/// record explicitly; panic or unexpected drop finalizes as `Lost` unless the
+/// task was already taken over by `pilot_stop`/shutdown.
+struct RunGuard {
+    session: Arc<StdMutex<Session>>,
+    task_index: usize,
+    presenter: RecordingPresenter,
+    completion: Arc<CompletionSlot>,
+    armed: bool,
+}
+
+impl RunGuard {
+    fn complete(&mut self, completion: Completion) {
+        self.armed = false;
+        if let Some(reply) = finalize_run(
+            self.session.as_ref(),
+            self.task_index,
+            &self.presenter,
+            completion,
+        ) {
+            self.completion.set(reply);
+        }
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(reply) = finalize_run(
+                self.session.as_ref(),
+                self.task_index,
+                &self.presenter,
+                Completion::Lost,
+            ) {
+                self.completion.set(reply);
+            }
+        }
+    }
+}
+
+/// Aborts the running task (if any), records it as cancelled and resolves its
+/// pending request with a cancelled outcome. Returns whether a task was
+/// running/stopped.
+async fn stop_running(session: &Arc<StdMutex<Session>>) -> bool {
+    let (task_index, mut handle, presenter, completion) = {
+        let mut state = lock_session(session.as_ref());
+        let Some(run) = state.running.take() else {
+            return false;
+        };
+        let RunningTask {
+            task_index,
+            handle,
+            presenter,
+            completion,
+        } = run;
+        let record = &mut state.tasks[task_index];
+        record.status = TaskState::Cancelled;
+        record.summary = "Zastaveno".to_string();
+        record.error = None;
+        (task_index, handle, presenter, completion)
+    };
+
+    handle.abort();
+    // Aborting drops the client session future (and with it the WebSocket to
+    // the brain). Give cancellation a brief moment so the presenter has
+    // settled, then record and answer the pending run_task request.
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut handle).await;
+    let recorded = presenter.snapshot();
+    let reply = {
+        let mut state = lock_session(session.as_ref());
+        let record = &mut state.tasks[task_index];
+        record.apply_recorded(recorded);
+        record.status = TaskState::Cancelled;
+        record.summary = "Zastaveno".to_string();
+        record.error = None;
+        ToolReply {
+            text: pretty(&record.outcome_json()),
+            is_error: false,
+        }
+    };
+    completion.set(reply);
+    true
+}
+
+async fn cancel_running_on_eof(session: &Arc<StdMutex<Session>>) {
+    let (task_index, mut handle, presenter) = {
+        let mut state = lock_session(session.as_ref());
+        let Some(run) = state.running.take() else {
+            return;
+        };
+        let record = &mut state.tasks[run.task_index];
+        record.status = TaskState::Cancelled;
+        record.summary = "Zastaveno".to_string();
+        record.error = None;
+        (run.task_index, run.handle, run.presenter)
+    };
+
+    handle.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+    let recorded = presenter.snapshot();
+    let mut state = lock_session(session.as_ref());
+    let record = &mut state.tasks[task_index];
+    record.apply_recorded(recorded);
+    record.status = TaskState::Cancelled;
+    record.summary = "Zastaveno".to_string();
+    record.error = None;
+}
 fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }

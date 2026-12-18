@@ -21,8 +21,8 @@ mod wav;
 mod worker;
 
 pub use deepgram::{
-    deepgram_listen_url, parse_deepgram_message, validate_deepgram_config, DeepgramSession,
-    PartialResult, DEEPGRAM_DEFAULT_MODEL,
+    deepgram_listen_url, parse_deepgram_message, validate_deepgram_config, DeepgramLive,
+    DeepgramSession, LiveEvent, PartialResult, DEEPGRAM_DEFAULT_MODEL,
 };
 pub use engine::{
     CloudStreamConfig, EngineConfig, EngineKind, SttEngine, NATIVE_ONNX_MESSAGE,

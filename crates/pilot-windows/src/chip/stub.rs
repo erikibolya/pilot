@@ -1,5 +1,7 @@
 //! Non-Windows stub for the chip overlay.
 
+use super::ChipPosition;
+
 const UNAVAILABLE: &str = "Pilot Windows overlay je dostupný jen na Windows";
 
 /// A handle to the speech chip overlay thread (stub on non-Windows).
@@ -18,6 +20,9 @@ impl Chip {
 
     /// Hide the chip right away.
     pub fn hide(&self) {}
+
+    /// Set the vertical placement; no-op on non-Windows.
+    pub fn set_position(&self, _position: ChipPosition) {}
 
     /// Close the overlay and wait for its thread to exit.
     pub fn close(self) {}

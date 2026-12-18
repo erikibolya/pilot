@@ -19,8 +19,8 @@ use pilot_core::{
 use pilot_gate::GateDecision;
 use pilot_lines::Command;
 use pilot_protocol::{
-    AutonomySettings, BrainToClient, ClientToBrain, CommandLine, ElementInfo, FrameImage, Mode,
-    Platform, SessionCreated, SpeechKind, TaskStatus, PROTOCOL_VERSION,
+    AppNoteEntry, AutonomySettings, BrainToClient, ClientToBrain, CommandLine, ElementInfo,
+    FrameImage, Mode, Platform, SessionCreated, SpeechKind, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -37,12 +37,23 @@ struct AppState {
     sessions: Arc<AtomicU64>,
 }
 
+/// Multi-turn observe/replan bounds.
+const MAX_PLANNER_TURNS: usize = 4;
+/// How long one planner turn waits for all dispatched command results.
+const COMMAND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for fresh frames/elements after the last command result.
+const FRESH_UI_WAIT: Duration = Duration::from_millis(400);
+/// Summary sent when the planner uses all turns without finishing.
+const TURN_LIMIT_SUMMARY: &str = "Limit kroků vyčerpán";
+
 struct SessionMeta {
     id: String,
     platform: Platform,
     mode: Mode,
     language: String,
     autonomy: AutonomySettings,
+    app_notes: Vec<AppNoteEntry>,
+    active_app: Option<String>,
 }
 
 struct ActiveTask {
@@ -54,6 +65,42 @@ struct ActiveTask {
 enum TaskMsg {
     Send(BrainToClient),
     Finished { task_id: String },
+}
+
+/// Session-wide observation signals shared by the socket loop and the active
+/// task: command results plus fresh-frame/element generations.
+#[derive(Clone)]
+struct LiveSignals {
+    command_results: Arc<Mutex<HashMap<String, (bool, String)>>>,
+    results_tx: watch::Sender<u64>,
+    frames_tx: watch::Sender<u64>,
+    elements_tx: watch::Sender<u64>,
+}
+
+impl LiveSignals {
+    fn new() -> Self {
+        let (results_tx, _) = watch::channel(0u64);
+        let (frames_tx, _) = watch::channel(0u64);
+        let (elements_tx, _) = watch::channel(0u64);
+        Self {
+            command_results: Arc::new(Mutex::new(HashMap::new())),
+            results_tx,
+            frames_tx,
+            elements_tx,
+        }
+    }
+
+    async fn clear_results(&self) {
+        self.command_results.lock().await.clear();
+    }
+
+    async fn record_result(&self, cmd_id: String, ok: bool, outcome: String) {
+        self.command_results
+            .lock()
+            .await
+            .insert(cmd_id, (ok, outcome));
+        self.results_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
 }
 
 #[derive(Clone)]
@@ -72,6 +119,7 @@ struct TaskContext {
     elements: Arc<Mutex<Vec<ElementInfo>>>,
     secure_focus: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<FrameImage>>>,
+    signals: LiveSignals,
 }
 
 impl TaskContext {
@@ -342,12 +390,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
 
     let number = state.sessions.fetch_add(1, Ordering::Relaxed) + 1;
-    let meta = SessionMeta {
+    let mut meta = SessionMeta {
         id: format!("s{number}"),
         platform: create.platform,
         mode: create.mode,
         language: resolve_language(create.language.as_deref(), &state.config.language),
         autonomy: create.autonomy.unwrap_or_default().clamped(),
+        app_notes: create.app_notes,
+        active_app: create.active_app,
     };
     let created = BrainToClient::SessionCreated(SessionCreated {
         session: meta.id.clone(),
@@ -369,6 +419,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let history: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let signals = LiveSignals::new();
     let mut active: Option<ActiveTask> = None;
     let mut task_counter: u64 = 0;
     let mut closed = false;
@@ -403,7 +454,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             Ok(message) => {
                                 let flow = handle_client_message(
                                     message,
-                                    &meta,
+                                    &mut meta,
                                     &state,
                                     &elements,
                                     &secure_focus,
@@ -411,6 +462,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                                     &tasks,
                                     &history,
                                     &pending,
+                                    &signals,
                                     &task_tx,
                                     &mut active,
                                     &mut task_counter,
@@ -462,7 +514,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_message(
     message: ClientToBrain,
-    meta: &SessionMeta,
+    meta: &mut SessionMeta,
     state: &AppState,
     elements: &Arc<Mutex<Vec<ElementInfo>>>,
     secure_focus: &Arc<AtomicBool>,
@@ -470,6 +522,7 @@ async fn handle_client_message(
     tasks: &Arc<Mutex<TaskStore>>,
     history: &Arc<Mutex<Vec<(String, String)>>>,
     pending: &Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    signals: &LiveSignals,
     task_tx: &mpsc::UnboundedSender<TaskMsg>,
     active: &mut Option<ActiveTask>,
     task_counter: &mut u64,
@@ -485,7 +538,13 @@ async fn handle_client_message(
             }
             Flow::Continue
         }
-        ClientToBrain::UserText { session, text } => {
+        ClientToBrain::UserText {
+            session,
+            text,
+            active_app,
+            app_notes,
+            autonomy,
+        } => {
             if session != meta.id {
                 if send_log(sink, &meta.id, "warn", "Neznámá session – text ignoruji.")
                     .await
@@ -520,6 +579,17 @@ async fn handle_client_message(
                     return Flow::Close;
                 }
                 return Flow::Continue;
+            }
+
+            // Apply per-task context from UserText before creating the task:
+            // active_app and app_notes replace the session values, autonomy
+            // only when supplied (None keeps the session default).
+            meta.active_app = active_app
+                .map(|app| app.trim().to_string())
+                .filter(|app| !app.is_empty());
+            meta.app_notes = app_notes;
+            if let Some(autonomy) = autonomy {
+                meta.autonomy = autonomy.clamped();
             }
 
             *task_counter += 1;
@@ -563,6 +633,9 @@ async fn handle_client_message(
                 language: meta.language.clone(),
                 history: history_snapshot,
                 autonomy: meta.autonomy.clone(),
+                previous_outcomes: Vec::new(),
+                active_app: meta.active_app.clone(),
+                app_notes: meta.app_notes.clone(),
             };
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let context = TaskContext {
@@ -580,6 +653,7 @@ async fn handle_client_message(
                 elements: elements.clone(),
                 secure_focus: secure_focus.clone(),
                 frames: frames.clone(),
+                signals: signals.clone(),
             };
             let handle = tokio::spawn(run_task(context, cancel_rx, request, instant));
             *active = Some(ActiveTask {
@@ -613,6 +687,38 @@ async fn handle_client_message(
             }
             Flow::Continue
         }
+        ClientToBrain::CommandResult {
+            session,
+            task_id,
+            cmd_id,
+            ok,
+            outcome,
+        } => {
+            if session != meta.id {
+                if send_log(
+                    sink,
+                    &meta.id,
+                    "warn",
+                    "Neznámá session – výsledek příkazu ignoruji.",
+                )
+                .await
+                .is_err()
+                {
+                    return Flow::Close;
+                }
+                return Flow::Continue;
+            }
+            // Results are useful only while their task is active; late or
+            // unexpected results are ignored gracefully.
+            let matches_active = active
+                .as_ref()
+                .map(|task| task.task_id == task_id && !task.handle.is_finished())
+                .unwrap_or(false);
+            if matches_active {
+                signals.record_result(cmd_id, ok, outcome).await;
+            }
+            Flow::Continue
+        }
         ClientToBrain::Elements {
             session,
             elements: fresh,
@@ -629,6 +735,7 @@ async fn handle_client_message(
             }
             *elements.lock().await = fresh;
             secure_focus.store(secure, Ordering::Relaxed);
+            signals.elements_tx.send_modify(|v| *v = v.wrapping_add(1));
             Flow::Continue
         }
         ClientToBrain::Frames {
@@ -645,6 +752,7 @@ async fn handle_client_message(
                 return Flow::Continue;
             }
             *frames.lock().await = fresh;
+            signals.frames_tx.send_modify(|v| *v = v.wrapping_add(1));
             Flow::Continue
         }
         ClientToBrain::Stop { session } => {
@@ -678,8 +786,6 @@ async fn run_task(
     request: PlanRequest,
     instant: Option<String>,
 ) {
-    let elements = context.elements.lock().await.clone();
-    let secure_focus = context.secure_focus.load(Ordering::Relaxed);
     let instruction = request.instruction.clone();
     if context.demo_dry_run_only {
         context.log(
@@ -687,50 +793,154 @@ async fn run_task(
             "Demo provider běží jen v dry-run; nastav OpenCode/model pro reálné akce.",
         );
     }
-    let mut processor = TurnProcessor::new(context.mode, elements.clone())
-        .with_autonomy(Some(context.autonomy.clone()))
-        .secure_focus(secure_focus);
-    let mut stream: PlanStream = match instant {
-        Some(script) => {
-            let item: Result<String, PlannerError> = Ok(script);
-            Box::pin(futures_util::stream::once(async move { item }))
-        }
-        None => {
-            let tasks_summary = {
-                let store = context.tasks.lock().await;
-                render_tasks(&store)
-            };
-            let frames = context.frames.lock().await.clone();
-            context
-                .backend
-                .plan_turn(request, elements, tasks_summary, frames)
-        }
-    };
+    let mut results_rx = context.signals.results_tx.subscribe();
+    let mut frames_rx = context.signals.frames_tx.subscribe();
+    let mut elements_rx = context.signals.elements_tx.subscribe();
+    let mut previous_outcomes: Vec<String> = Vec::new();
     let mut last_speech: Option<String> = None;
+    let mut instant_script = instant;
 
-    let outcome = 'turn: loop {
-        let next = tokio::select! {
-            biased;
-            _ = wait_cancelled(&mut cancel_rx) => break 'turn TurnOutcome::Cancelled,
-            next = stream.next() => next,
-        };
-        match next {
-            Some(Ok(chunk)) => {
-                let events = processor.push_chunk(&chunk);
-                match handle_events(&context, events, &mut cancel_rx, &mut last_speech).await {
-                    EventFlow::Continue => {}
-                    EventFlow::Outcome(result) => break 'turn result,
+    let outcome = 'turns: loop {
+        for turn_index in 0..MAX_PLANNER_TURNS {
+            // Fresh per-turn inputs: planner turns see the latest elements,
+            // frames and task list.
+            let elements = context.elements.lock().await.clone();
+            let secure_focus = context.secure_focus.load(Ordering::Relaxed);
+            context.signals.clear_results().await;
+            let frames_baseline = *frames_rx.borrow();
+            let elements_baseline = *elements_rx.borrow();
+
+            let mut processor = TurnProcessor::new(context.mode, elements.clone())
+                .with_autonomy(Some(context.autonomy.clone()))
+                .secure_focus(secure_focus);
+            let mut turn_request = request.clone();
+            turn_request.previous_outcomes = previous_outcomes.clone();
+            turn_request.history = context.history.lock().await.clone();
+
+            let mut stream: PlanStream = match instant_script.take() {
+                Some(script) => {
+                    let item: Result<String, PlannerError> = Ok(script);
+                    Box::pin(futures_util::stream::once(async move { item }))
                 }
-            }
-            Some(Err(error)) => break 'turn TurnOutcome::Failed(error),
-            None => {
-                let events = processor.finish();
-                match handle_events(&context, events, &mut cancel_rx, &mut last_speech).await {
-                    EventFlow::Continue => break 'turn TurnOutcome::EndedWithoutDone,
-                    EventFlow::Outcome(result) => break 'turn result,
+                None => {
+                    let tasks_summary = {
+                        let store = context.tasks.lock().await;
+                        render_tasks(&store)
+                    };
+                    let frames = context.frames.lock().await.clone();
+                    context
+                        .backend
+                        .plan_turn(turn_request, elements, tasks_summary, frames)
+                }
+            };
+            let mut dispatched: Vec<(String, String)> = Vec::new();
+
+            let turn_outcome = 'turn: loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break 'turn TurnOutcome::Cancelled,
+                    next = stream.next() => next,
+                };
+                match next {
+                    Some(Ok(chunk)) => {
+                        let events = processor.push_chunk(&chunk);
+                        match handle_events(
+                            &context,
+                            events,
+                            &mut cancel_rx,
+                            &mut last_speech,
+                            &mut dispatched,
+                        )
+                        .await
+                        {
+                            EventFlow::Continue => {}
+                            EventFlow::Outcome(result) => break 'turn result,
+                        }
+                    }
+                    Some(Err(error)) => break 'turn TurnOutcome::Failed(error),
+                    None => {
+                        let events = processor.finish();
+                        match handle_events(
+                            &context,
+                            events,
+                            &mut cancel_rx,
+                            &mut last_speech,
+                            &mut dispatched,
+                        )
+                        .await
+                        {
+                            EventFlow::Continue => break 'turn TurnOutcome::EndedWithoutDone,
+                            EventFlow::Outcome(result) => break 'turn result,
+                        }
+                    }
+                }
+            };
+
+            match turn_outcome {
+                TurnOutcome::Done { .. }
+                | TurnOutcome::Failed(_)
+                | TurnOutcome::Cancelled => break 'turns turn_outcome,
+                TurnOutcome::EndedWithoutDone => {
+                    if dispatched.is_empty() {
+                        break 'turns TurnOutcome::EndedWithoutDone;
+                    }
+                    if turn_index + 1 >= MAX_PLANNER_TURNS {
+                        context.emit(BrainToClient::Speech {
+                            session: context.session.clone(),
+                            text: TURN_LIMIT_SUMMARY.to_string(),
+                            kind: SpeechKind::Done,
+                        });
+                        break 'turns TurnOutcome::Done {
+                            summary: TURN_LIMIT_SUMMARY.to_string(),
+                        };
+                    }
+                    let results = match wait_for_command_results(
+                        &context,
+                        &dispatched,
+                        &mut results_rx,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        ResultsWait::Ready(results) => results,
+                        ResultsWait::Cancelled => break 'turns TurnOutcome::Cancelled,
+                        ResultsWait::Timeout => {
+                            context.log(
+                                "warn",
+                                "Nepřišly výsledky příkazů včas – úkol končím.",
+                            );
+                            break 'turns TurnOutcome::EndedWithoutDone;
+                        }
+                    };
+                    for ((id, line), result) in dispatched.iter().zip(results) {
+                        let text = result.1.trim();
+                        let entry = if result.0 {
+                            format!("{id} {line} -> ok: {text}")
+                        } else if text.is_empty() {
+                            format!("{id} {line} -> chyba")
+                        } else {
+                            format!("{id} {line} -> chyba: {text}")
+                        };
+                        previous_outcomes.push(entry);
+                    }
+                    let fresh = wait_for_fresh_ui(
+                        &mut frames_rx,
+                        frames_baseline,
+                        &mut elements_rx,
+                        elements_baseline,
+                        &mut cancel_rx,
+                    )
+                    .await;
+                    if !fresh {
+                        break 'turns TurnOutcome::Cancelled;
+                    }
                 }
             }
         }
+        // Unreachable while MAX_PLANNER_TURNS > 0; kept as a safe fallback.
+        break 'turns TurnOutcome::Done {
+            summary: TURN_LIMIT_SUMMARY.to_string(),
+        };
     };
 
     match outcome {
@@ -801,11 +1011,102 @@ async fn run_task(
     });
 }
 
+enum ResultsWait {
+    Ready(Vec<(bool, String)>),
+    Timeout,
+    Cancelled,
+}
+
+async fn wait_for_command_results(
+    context: &TaskContext,
+    dispatched: &[(String, String)],
+    results_rx: &mut watch::Receiver<u64>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> ResultsWait {
+    let deadline = tokio::time::Instant::now() + COMMAND_RESULT_TIMEOUT;
+    results_rx.borrow_and_update();
+    loop {
+        if *cancel_rx.borrow() {
+            return ResultsWait::Cancelled;
+        }
+        let ready = {
+            let map = context.signals.command_results.lock().await;
+            if dispatched.iter().all(|(id, _)| map.contains_key(id)) {
+                Some(
+                    dispatched
+                        .iter()
+                        .map(|(id, _)| map.get(id).cloned().unwrap_or_default())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(results) = ready {
+            return ResultsWait::Ready(results);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return ResultsWait::Timeout;
+        }
+        let remaining = deadline - now;
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return ResultsWait::Cancelled,
+            changed = tokio::time::timeout(remaining, results_rx.changed()) => {
+                match changed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => return ResultsWait::Timeout,
+                }
+            }
+        }
+    }
+}
+
+/// Wait briefly after the last command result for the client to push fresh
+/// frames/elements. Returns `false` when cancelled while waiting.
+async fn wait_for_fresh_ui(
+    frames_rx: &mut watch::Receiver<u64>,
+    frames_baseline: u64,
+    elements_rx: &mut watch::Receiver<u64>,
+    elements_baseline: u64,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let sleep = tokio::time::sleep(FRESH_UI_WAIT);
+    tokio::pin!(sleep);
+    loop {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        let frames_ready = *frames_rx.borrow() != frames_baseline;
+        let elements_ready = *elements_rx.borrow() != elements_baseline;
+        if frames_ready && elements_ready {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return false,
+            _ = &mut sleep => return true,
+            changed = frames_rx.changed(), if !frames_ready => {
+                if changed.is_err() {
+                    return true;
+                }
+            }
+            changed = elements_rx.changed(), if !elements_ready => {
+                if changed.is_err() {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_events(
     context: &TaskContext,
     events: Vec<TurnEvent>,
     cancel_rx: &mut watch::Receiver<bool>,
     last_speech: &mut Option<String>,
+    dispatched: &mut Vec<(String, String)>,
 ) -> EventFlow {
     for event in events {
         if *cancel_rx.borrow() {
@@ -840,7 +1141,17 @@ async fn handle_events(
                 line,
                 command,
                 decision,
-            } => match handle_command(context, id, line, command, decision, cancel_rx).await {
+            } => match handle_command(
+                context,
+                id,
+                line,
+                command,
+                decision,
+                cancel_rx,
+                dispatched,
+            )
+            .await
+            {
                 EventFlow::Continue => {}
                 outcome => return outcome,
             },
@@ -849,6 +1160,7 @@ async fn handle_events(
     EventFlow::Continue
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     context: &TaskContext,
     id: String,
@@ -856,6 +1168,7 @@ async fn handle_command(
     command: Command,
     decision: GateDecision,
     cancel_rx: &mut watch::Receiver<bool>,
+    dispatched: &mut Vec<(String, String)>,
 ) -> EventFlow {
     match command {
         Command::TaskAdd { text } => {
@@ -905,6 +1218,7 @@ async fn handle_command(
 
     match decision {
         GateDecision::Allow | GateDecision::DryRun { .. } => {
+            dispatched.push((id.clone(), line.clone()));
             context.emit(BrainToClient::Commands {
                 session: context.session.clone(),
                 task_id: context.task_id.clone(),
@@ -944,6 +1258,7 @@ async fn handle_command(
             context.pending.lock().await.remove(&id);
             match outcome {
                 ConfirmOutcome::Approved => {
+                    dispatched.push((id.clone(), line.clone()));
                     context.emit(BrainToClient::Commands {
                         session: context.session.clone(),
                         task_id: context.task_id.clone(),
@@ -978,6 +1293,7 @@ async fn handle_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
 
     use futures_util::stream;
@@ -1100,6 +1416,8 @@ mod tests {
                 private_app: None,
                 language: Some("cs".to_string()),
                 autonomy: None,
+                app_notes: Vec::new(),
+                active_app: None,
             }),
         )
         .await;
@@ -1123,6 +1441,9 @@ mod tests {
             &ClientToBrain::UserText {
                 session: session.clone(),
                 text: "co vidíš?".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
             },
         )
         .await;
@@ -1135,6 +1456,9 @@ mod tests {
             &ClientToBrain::UserText {
                 session: session.clone(),
                 text: "ještě jednou".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
             },
         )
         .await;
@@ -1160,6 +1484,9 @@ mod tests {
             &ClientToBrain::UserText {
                 session: session.clone(),
                 text: "scroll down".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
             },
         )
         .await;
@@ -1176,6 +1503,9 @@ mod tests {
             &ClientToBrain::UserText {
                 session: session.clone(),
                 text: "třetí".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
             },
         )
         .await;
@@ -1211,6 +1541,740 @@ mod tests {
                 other => panic!("expected unknown-session warning, got {other:?}"),
             }
         }
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedTurn {
+        request: PlanRequest,
+        elements: Vec<ElementInfo>,
+        tasks_summary: String,
+        frames: Vec<FrameImage>,
+    }
+
+    struct ScriptedBackend {
+        scripts: StdMutex<VecDeque<String>>,
+        calls: StdMutex<Vec<CapturedTurn>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(scripts: &[&str]) -> Self {
+            Self {
+                scripts: StdMutex::new(scripts.iter().map(|s| (*s).to_string()).collect()),
+                calls: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<CapturedTurn> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl PlanBackend for ScriptedBackend {
+        fn name(&self) -> String {
+            "test:scripted".to_string()
+        }
+
+        fn plan_turn(
+            &self,
+            request: PlanRequest,
+            elements: Vec<ElementInfo>,
+            tasks_summary: String,
+            frames: Vec<FrameImage>,
+        ) -> PlanStream {
+            self.calls.lock().unwrap().push(CapturedTurn {
+                request: request.clone(),
+                elements: elements.clone(),
+                tasks_summary: tasks_summary.clone(),
+                frames: frames.clone(),
+            });
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "done \"\"\n".to_string());
+            let item: Result<String, PlannerError> = Ok(script);
+            Box::pin(stream::once(async move { item }))
+        }
+    }
+
+    async fn start_scripted(
+        scripts: &[&str],
+        mode: Mode,
+        app_notes: Vec<AppNoteEntry>,
+        active_app: Option<String>,
+    ) -> (BrainHandle, TestWs, String, Arc<ScriptedBackend>) {
+        start_scripted_with_autonomy(scripts, mode, app_notes, active_app, None).await
+    }
+
+    async fn start_scripted_with_autonomy(
+        scripts: &[&str],
+        mode: Mode,
+        app_notes: Vec<AppNoteEntry>,
+        active_app: Option<String>,
+        autonomy: Option<AutonomySettings>,
+    ) -> (BrainHandle, TestWs, String, Arc<ScriptedBackend>) {
+        let backend = Arc::new(ScriptedBackend::new(scripts));
+        let dyn_backend: Arc<dyn PlanBackend> = backend.clone();
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:scripted".to_string(),
+            ..Default::default()
+        };
+        let handle = start(config, "test:scripted".to_string(), dyn_backend)
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode,
+                private_app: None,
+                language: Some("cs".to_string()),
+                autonomy,
+                app_notes,
+                active_app,
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+        (handle, ws, session, backend)
+    }
+
+    async fn wait_for_commands(ws: &mut TestWs) -> Vec<CommandLine> {
+        loop {
+            match recv_msg(ws).await {
+                BrainToClient::Commands { commands, .. } => return commands,
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    summary,
+                    ..
+                } => panic!("task finished before commands were dispatched: {summary}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_tasks_and_app_context_persist_across_user_turns() {
+        let notes = vec![AppNoteEntry {
+            app: "Notepad".to_string(),
+            note: "Ukládej přes Ctrl+S".to_string(),
+        }];
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &[
+                "task add \"ukol\"\nsay \"Ahoj\"\ndone \"ok\"\n",
+                "say \"Druhy\"\ndone \"hotovo\"\n",
+            ],
+            Mode::DryRun,
+            notes.clone(),
+            Some("notepad".to_string()),
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "prvni ukol".to_string(),
+                active_app: Some("notepad".to_string()),
+                app_notes: notes.clone(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "ok");
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "druhy ukol".to_string(),
+                active_app: Some("notepad".to_string()),
+                app_notes: notes.clone(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "hotovo");
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].request.history.is_empty());
+        assert_eq!(calls[0].request.active_app.as_deref(), Some("notepad"));
+        assert_eq!(calls[0].request.app_notes, notes);
+        assert_eq!(calls[1].request.instruction, "druhy ukol");
+        assert_eq!(
+            calls[1].request.history,
+            vec![("prvni ukol".to_string(), "ok".to_string())]
+        );
+        assert!(
+            calls[1].tasks_summary.contains("#1 ukol"),
+            "tasks_summary: {}",
+            calls[1].tasks_summary
+        );
+        assert!(
+            calls[1].tasks_summary.contains("- [ ] #1 ukol"),
+            "tasks_summary: {}",
+            calls[1].tasks_summary
+        );
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn multi_turn_observes_command_result_and_replans_with_fresh_ui() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &["click 10 20\n", "say \"Hotovo po kroku\"\ndone \"Hotovo\"\n"],
+            Mode::Drive,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "klikni".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let commands = wait_for_commands(&mut ws).await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].id, "c1");
+        assert_eq!(commands[0].line, "click 10 20");
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::CommandResult {
+                session: session.clone(),
+                task_id: "t1".to_string(),
+                cmd_id: "c1".to_string(),
+                ok: true,
+                outcome: "[fake] click 10 20".to_string(),
+            },
+        )
+        .await;
+        let fresh = frame(1, 800, "BBBB");
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![fresh.clone()],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Elements {
+                session: session.clone(),
+                elements: vec![ElementInfo::new(1, "Novy")],
+                secure_focus: false,
+            },
+        )
+        .await;
+
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo");
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2, "planner must be asked twice");
+        assert!(calls[0].request.previous_outcomes.is_empty());
+        assert!(calls[0].frames.is_empty());
+        assert_eq!(
+            calls[1].request.previous_outcomes,
+            vec!["c1 click 10 20 -> ok: [fake] click 10 20".to_string()]
+        );
+        assert_eq!(calls[1].request.instruction, "klikni");
+        assert_eq!(calls[1].frames, vec![fresh]);
+        assert_eq!(calls[1].elements.len(), 1);
+        assert_eq!(calls[1].elements[0].name, "Novy");
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn multi_turn_stops_after_max_turns_with_limit_summary() {
+        let scripts = vec!["click 10 20\n"; MAX_PLANNER_TURNS];
+        let (mut handle, mut ws, session, backend) =
+            start_scripted(&scripts, Mode::Drive, Vec::new(), None).await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "klikej porad".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+
+        for turn in 0..MAX_PLANNER_TURNS {
+            let commands = wait_for_commands(&mut ws).await;
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].id, "c1");
+            assert_eq!(commands[0].line, "click 10 20");
+            send_client(
+                &mut ws,
+                &ClientToBrain::CommandResult {
+                    session: session.clone(),
+                    task_id: "t1".to_string(),
+                    cmd_id: "c1".to_string(),
+                    ok: true,
+                    outcome: format!("[fake] krok {}", turn + 1),
+                },
+            )
+            .await;
+            send_client(
+                &mut ws,
+                &ClientToBrain::Frames {
+                    session: session.clone(),
+                    frames: vec![frame(1, 800, &format!("F{turn}"))],
+                },
+            )
+            .await;
+            send_client(
+                &mut ws,
+                &ClientToBrain::Elements {
+                    session: session.clone(),
+                    elements: vec![ElementInfo::new(1, format!("E{turn}"))],
+                    secure_focus: false,
+                },
+            )
+            .await;
+        }
+
+        let mut saw_limit_speech = false;
+        let summary = loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::Speech { text, kind, .. }
+                    if kind == SpeechKind::Done && text == TURN_LIMIT_SUMMARY =>
+                {
+                    saw_limit_speech = true;
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    summary,
+                    ..
+                } => break summary,
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Failed,
+                    summary,
+                    ..
+                } => panic!("task failed: {summary}"),
+                _ => {}
+            }
+        };
+        assert_eq!(summary, TURN_LIMIT_SUMMARY);
+        assert!(saw_limit_speech, "expected limit speech before done update");
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), MAX_PLANNER_TURNS);
+        assert!(calls[1].request.previous_outcomes.contains(
+            &"c1 click 10 20 -> ok: [fake] krok 1".to_string()
+        ));
+        assert_eq!(
+            calls[MAX_PLANNER_TURNS - 1]
+                .request
+                .previous_outcomes
+                .len(),
+            MAX_PLANNER_TURNS - 1
+        );
+        assert_eq!(calls[1].elements[0].name, "E0");
+        assert_eq!(calls[1].frames.len(), 1);
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_task_waiting_for_command_results() {
+        let (mut handle, mut ws, session, backend) =
+            start_scripted(&["click 10 20\n"], Mode::Drive, Vec::new(), None).await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "klikni".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let commands = wait_for_commands(&mut ws).await;
+        assert_eq!(commands[0].id, "c1");
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::Stop {
+                session: session.clone(),
+            },
+        )
+        .await;
+
+        loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Cancelled,
+                    summary,
+                    ..
+                } => {
+                    assert_eq!(summary, "Zastaveno.");
+                    break;
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    ..
+                } => panic!("cancelled task must not finish as Done"),
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(backend.calls().len(), 1, "no replan after cancellation");
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn command_result_when_no_task_is_active_is_ignored() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &["say \"Ahoj\"\ndone \"ok\"\n", "done \"dalsi\"\n"],
+            Mode::Drive,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "prvni".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "ok");
+
+        // Late result for an already finished task must not close or break the socket.
+        send_client(
+            &mut ws,
+            &ClientToBrain::CommandResult {
+                session: session.clone(),
+                task_id: "t1".to_string(),
+                cmd_id: "c1".to_string(),
+                ok: true,
+                outcome: "pozdě".to_string(),
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "druhy".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "dalsi");
+        assert_eq!(backend.calls().len(), 2);
+        assert!(backend.calls()[1].request.previous_outcomes.is_empty());
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn user_text_updates_app_context_per_task_on_same_session() {
+        let (mut handle, mut ws, session, backend) =
+            start_scripted(&["done \"ok\"\n", "done \"ok\"\n", "done \"ok\"\n"], Mode::Drive, Vec::new(), None)
+                .await;
+
+        // Turn 1: Notepad + its note appears in the prompt.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "prvni".to_string(),
+                active_app: Some("  notepad  ".to_string()),
+                app_notes: vec![AppNoteEntry {
+                    app: "notepad".to_string(),
+                    note: "Neposílat e-maily".to_string(),
+                }],
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "ok");
+
+        // Turn 2: switch to Chrome and replace notes; the notepad note is gone.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "druhy".to_string(),
+                active_app: Some("chrome".to_string()),
+                app_notes: vec![AppNoteEntry {
+                    app: "chrome".to_string(),
+                    note: "Používej záložky".to_string(),
+                }],
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "ok");
+
+        // Turn 3: blank active_app clears it and empty notes replace the list.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "treti".to_string(),
+                active_app: Some("   ".to_string()),
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "ok");
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].request.active_app.as_deref(), Some("notepad"));
+        assert_eq!(calls[0].request.app_notes.len(), 1);
+        let prompt1 = crate::prompt::build_user_prompt(
+            &calls[0].request,
+            &calls[0].elements,
+            &calls[0].tasks_summary,
+            calls[0].request.mode,
+        );
+        assert!(prompt1.contains("--- APLIKACE ---"), "{prompt1}");
+        assert!(prompt1.contains("Aktivní aplikace: notepad"), "{prompt1}");
+        assert!(
+            prompt1.contains("--- POZNÁMKY PRO APLIKACI ---"),
+            "{prompt1}"
+        );
+        assert!(prompt1.contains("Neposílat e-maily"), "{prompt1}");
+
+        assert_eq!(calls[1].request.active_app.as_deref(), Some("chrome"));
+        assert_eq!(
+            calls[1].request.app_notes,
+            vec![AppNoteEntry {
+                app: "chrome".to_string(),
+                note: "Používej záložky".to_string(),
+            }]
+        );
+        let prompt2 = crate::prompt::build_user_prompt(
+            &calls[1].request,
+            &calls[1].elements,
+            &calls[1].tasks_summary,
+            calls[1].request.mode,
+        );
+        assert!(prompt2.contains("Aktivní aplikace: chrome"), "{prompt2}");
+        assert!(prompt2.contains("Používej záložky"), "{prompt2}");
+        assert!(
+            !prompt2.contains("Neposílat e-maily"),
+            "old notepad note must not leak into chrome turn: {prompt2}"
+        );
+        assert!(!prompt2.contains("notepad"), "{prompt2}");
+
+        assert!(calls[2].request.active_app.is_none());
+        assert!(calls[2].request.app_notes.is_empty());
+        let prompt3 = crate::prompt::build_user_prompt(
+            &calls[2].request,
+            &calls[2].elements,
+            &calls[2].tasks_summary,
+            calls[2].request.mode,
+        );
+        assert!(!prompt3.contains("--- APLIKACE ---"), "{prompt3}");
+        assert!(
+            !prompt3.contains("--- POZNÁMKY PRO APLIKACI ---"),
+            "{prompt3}"
+        );
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn user_text_autonomy_change_takes_effect_on_same_session() {
+        let elements = vec![ElementInfo {
+            index: 2,
+            name: "Send".to_string(),
+            role: "Button".to_string(),
+            is_password: false,
+            rect: None,
+        }];
+        let script = "press #2";
+        let backend_script = "press #2\ndone \"\"\n";
+        let (mut handle, mut ws, session, _backend) = start_scripted_with_autonomy(
+            &[backend_script; 3],
+            Mode::Background,
+            Vec::new(),
+            None,
+            Some(AutonomySettings {
+                level: 2,
+                ..AutonomySettings::default()
+            }),
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Elements {
+                session: session.clone(),
+                elements,
+                secure_focus: false,
+            },
+        )
+        .await;
+
+        // Turn 1: cautious level 2 asks for confirmation before sending.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: script.to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: Some(AutonomySettings {
+                    level: 2,
+                    ..AutonomySettings::default()
+                }),
+            },
+        )
+        .await;
+        let confirm_id = loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::ConfirmationRequest { confirm_id, .. } => break confirm_id,
+                BrainToClient::Commands { .. } => panic!("level 2 must confirm risky send"),
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    ..
+                } => panic!("level 2 task finished before confirmation"),
+                _ => {}
+            }
+        };
+        send_client(
+            &mut ws,
+            &ClientToBrain::ConfirmationReply {
+                session: session.clone(),
+                confirm_id,
+                approved: false,
+            },
+        )
+        .await;
+        loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    ..
+                } => break,
+                BrainToClient::Commands { .. } => panic!("denied send must not dispatch"),
+                _ => {}
+            }
+        }
+
+        // Turn 2: level 4 sent in the same session dispatches without confirmation.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: script.to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: Some(AutonomySettings {
+                    level: 4,
+                    ..AutonomySettings::default()
+                }),
+            },
+        )
+        .await;
+        let mut dispatched_line: Option<String> = None;
+        loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::Commands { commands, .. } => {
+                    dispatched_line = commands.first().map(|command| command.line.clone());
+                }
+                BrainToClient::ConfirmationRequest { .. } => {
+                    panic!("level 4 override must not ask for confirmation")
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    ..
+                } => break,
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(dispatched_line.as_deref(), Some("press #2"));
+
+        // Turn 3: autonomy None keeps the session default (now level 4).
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: script.to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let mut dispatched_again = false;
+        loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::Commands { commands, .. } => {
+                    assert_eq!(commands[0].line, "press #2");
+                    dispatched_again = true;
+                }
+                BrainToClient::ConfirmationRequest { .. } => {
+                    panic!("autonomy None must keep the updated session default")
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    ..
+                } => break,
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                _ => {}
+            }
+        }
+        assert!(dispatched_again);
 
         drop(ws);
         handle.shutdown();

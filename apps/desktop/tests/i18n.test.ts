@@ -56,6 +56,8 @@ describe("config defaults and normalisation", () => {
     const config = createDefaultConfig();
     expect(config.version).toBe(1);
     expect(config.general.language).toBe("en");
+    expect(config.general.onboarding_completed).toBe(false);
+    expect(config.general.consent_given).toBe(false);
     expect(config.voice.engine).toBe("local-gpu");
     expect(config.brain.provider).toBe("auto");
     expect(config.autonomy.level).toBe(2);
@@ -72,6 +74,8 @@ describe("config defaults and normalisation", () => {
     expect(config.brain.opencode_password_file).toBe(
       "%USERPROFILE%\\.config\\opencode\\service.json",
     );
+    expect(config.brain.openai_compatible_base_url).toBe("");
+    expect(config.brain.ollama_url).toBe("");
     expect(config.autonomy.per_app_notes).toEqual([]);
     expect(config.mcp.enabled).toBe(true);
     expect(config.mcp.port).toBe(8766);
@@ -81,10 +85,25 @@ describe("config defaults and normalisation", () => {
     const config = normalizeConfig({ general: { language: "cs" }, appearance: { theme: "light" } });
     expect(config.general.language).toBe("cs");
     expect(config.general.close_to_tray).toBe(true);
+    expect(config.general.onboarding_completed).toBe(false);
+    expect(config.general.consent_given).toBe(false);
     expect(config.appearance.theme).toBe("light");
     expect(config.voice.engine).toBe("local-gpu");
+    expect(config.brain.openai_compatible_base_url).toBe("");
+    expect(config.brain.ollama_url).toBe("");
     expect(config.mcp.port).toBe(8766);
     expect(config.voice.microphone_device).toBe("");
+  });
+
+  it("preserves valid consent flags and brain URLs while rejecting wrong types", () => {
+    const config = normalizeConfig({
+      general: { consent_given: true, onboarding_completed: "yes" },
+      brain: { openai_compatible_base_url: "http://127.0.0.1:1234/v1", ollama_url: 42 },
+    });
+    expect(config.general.consent_given).toBe(true);
+    expect(config.general.onboarding_completed).toBe(false);
+    expect(config.brain.openai_compatible_base_url).toBe("http://127.0.0.1:1234/v1");
+    expect(config.brain.ollama_url).toBe("");
   });
 
   it("clamps ranges, normalises per-app notes and rejects unknown enum values", () => {

@@ -14,7 +14,9 @@ use std::pin::Pin;
 use futures_util::Stream;
 use pilot_gate::{evaluate_with_policy, GateContext, GateDecision, GatePolicy};
 use pilot_lines::{parse_line, Command};
-use pilot_protocol::{AutonomySettings, ElementInfo, Mode, RiskLevel, SpeechKind};
+use pilot_protocol::{
+    AppNoteEntry, AutonomySettings, ElementInfo, Mode, RiskLevel, SpeechKind,
+};
 use thiserror::Error;
 
 // ---------------------------------------------------------------- stream assembler
@@ -75,6 +77,13 @@ pub struct PlanRequest {
     pub history: Vec<(String, String)>,
     /// Session autonomy settings (level and explicit opt-ins).
     pub autonomy: AutonomySettings,
+    /// Observed results of commands executed in earlier turns of this task
+    /// (multi-turn observe/replan loop).
+    pub previous_outcomes: Vec<String>,
+    /// Application currently in the foreground, when known.
+    pub active_app: Option<String>,
+    /// Per-app notes supplied by the client with the session.
+    pub app_notes: Vec<AppNoteEntry>,
 }
 
 #[derive(Debug, Clone, Error)]

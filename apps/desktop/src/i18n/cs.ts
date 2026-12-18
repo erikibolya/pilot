@@ -59,6 +59,44 @@ export const cs: Dictionary = {
     loadErrorHint: "Zkontrolujte, že backend běží, a zkuste to znovu.",
     retryLoad: "Zkusit znovu",
   },
+  onboarding: {
+    eyebrow: "Souhlas při prvním spuštění",
+    title: "Vítejte v Pilotu",
+    lead: "Než Pilot začne poslouchat, tady je přesně to, co odesílá, kam to jde a jak zůstáváte pod kontrolou.",
+    languageLabel: "Jazyk",
+    languageEn: "EN",
+    languageCs: "Čeština",
+    points: {
+      data: {
+        title: "Co se odesílá, když mluvíte nebo spustíte úkol",
+        body: "Pilot odešle přepis hlasu a text požadavku — a při zapnuté Vision také snímek primárního monitoru — zvolenému poskytovateli: lokálnímu OpenCode na tomto počítači, nebo cloudovému poskytovateli, kterého nastavíte.",
+      },
+      cloud: {
+        title: "Cloud jen když ho zvolíte",
+        body: "Data se ke cloudovému poskytovateli mimo tento počítač dostanou jen tehdy, když nějakého zvolíte (například OpenAI, OpenRouter, DeepSeek nebo cloudový přepis řeči). Lokální OpenCode a lokální přepis řeči nechávají vše na tomto počítači.",
+      },
+      keys: {
+        title: "Klíče zůstávají ve Windows",
+        body: "API klíče jsou uloženy ve Správci přihlašovacích údajů Windows a nikdy se nezapisují do config.json.",
+      },
+      telemetry: {
+        title: "Žádná telemetrie",
+        body: "Pilot nesbírá žádnou telemetrii — analytiku, statistiky používání ani hlášení o pádech.",
+      },
+      stop: {
+        title: "Vy zůstáváte pod kontrolou",
+        body: "Pilot kdykoli zastavíte dvojím stiskem Esc (Esc Esc). Rizikové akce — odesílání, mazání, platby, zavírání aplikací a přihlašování — se vždy nejdřív potvrzují.",
+      },
+    },
+    readme: "Přečíst README",
+    readmeError: "Nepodařilo se otevřít README.",
+    accept: "Souhlasím — zapnout Pilot",
+    keepPaused: "Nechat pozastaveno",
+    keepPausedHint: "Pilot zůstane pozastavený, dokud nestisknete Obnovit poslech.",
+    footnote:
+      "Poskytovatele, přepis řeči, autonomii a další možnosti můžete kdykoli změnit v Nastavení.",
+    error: "Volbu se nepodařilo uložit.",
+  },
   status: {
     title: "Stav Pilotu",
     idle: "Připraven",
@@ -399,9 +437,22 @@ export const cs: Dictionary = {
       autoNote:
         "Použije se, když je OpenCode detekován. Pokud neběží, Pilot přejde na offline demo plánovač.",
     },
+    openaiCompatible: {
+      baseUrlLabel: "Základní URL OpenAI-compatible",
+      baseUrlPlaceholder: "http://127.0.0.1:1234/v1",
+      baseUrlHint:
+        "Základní URL OpenAI-compatible endpointu, například LM Studio nebo vLLM. Ponechte prázdné pro použití proměnné prostředí PILOT_OPENAI_BASE_URL.",
+    },
+    ollama: {
+      baseUrlLabel: "URL Ollamy",
+      baseUrlPlaceholder: "http://127.0.0.1:11434/v1",
+      baseUrlHint:
+        "URL serveru Ollama. Ponechte prázdné pro použití OLLAMA_BASE_URL nebo výchozí http://127.0.0.1:11434/v1.",
+    },
     compatNote:
-      "Adresa endpointu se čte z proměnné prostředí PILOT_OPENAI_BASE_URL; API klíč se načítá ze zabezpečeného úložiště.",
-    ollamaNote: "Ollama se očekává na http://127.0.0.1:11434/v1. Adresu lze změnit proměnnou OLLAMA_BASE_URL.",
+      "Adresa ze pole v Nastavení výše se použije, pokud je vyplněná; když je prázdná, Pilot se vrátí k proměnné prostředí PILOT_OPENAI_BASE_URL. API klíč se načítá ze zabezpečeného úložiště.",
+    ollamaNote:
+      "URL Ollamy z pole v Nastavení výše se použije, pokud je vyplněná; když je prázdná, Pilot se vrátí k proměnné OLLAMA_BASE_URL a poté na http://127.0.0.1:11434/v1.",
     fakeNote: "Nepotřebuje síť ani API klíč. Pilot odpoví pevným demo plánem.",
     autoNote: "Použije lokální OpenCode, když běží; jinak přejde na offline fake:demo planner (na reálné ploše jen dry-run).",
     keyNote: "Klíč je uložen ve Správci přihlašovacích údajů Windows a nikdy se nezapisuje do config.json.",
@@ -438,18 +489,25 @@ export const cs: Dictionary = {
     },
   },
   mcp: {
-    requiredNote: "MCP server komunikuje s běžícím mozkem Pilotu. Před použitím nástrojů ho spusťte příkazem pilot serve.",
+    requiredNote:
+      "Tray aplikace spouští ověřený lokální HTTP MCP server na http://127.0.0.1:<port>/mcp, když je server zapnutý a je uložen přístupový token (POST JSON-RPC 2.0 s hlavičkou Authorization: Bearer <token>). Stdio můstek dál funguje přes pilot serve + pilot mcp.",
     server: {
       title: "MCP server",
-      description: "Zpřístupněte úkoly Pilotu programovacím agentům, jako jsou Claude Code, Codex a Cursor.",
+      description:
+        "Zpřístupněte úkoly Pilotu programovacím agentům, jako jsou Claude Code, Codex a Cursor, přes lokální HTTP endpoint tray aplikace nebo stdio můstek.",
     },
     enabled: {
       title: "Zapnout MCP server",
-      description: "Povolit lokálním MCP klientům spouštět a sledovat úkoly Pilotu.",
+      description:
+        "Povolit lokálním MCP klientům spouštět a sledovat úkoly Pilotu. Když je server zapnutý a je uložen token, tray aplikace lokální HTTP MCP server spustí automaticky.",
+    },
+    endpoint: {
+      label: "Lokální endpoint",
+      note: "POST JSON-RPC 2.0 · hlavička Authorization: Bearer <token>",
     },
     port: {
       title: "Port serveru",
-      description: "Lokální port pro MCP můstek (1024–65535).",
+      description: "Lokální port pro HTTP MCP server tray aplikace (1024–65535).",
       invalid: "Zadejte port v rozmezí 1024 až 65535.",
     },
     allowDrive: {
@@ -459,7 +517,8 @@ export const cs: Dictionary = {
     },
     token: {
       title: "Přístupový token",
-      description: "Sdílené tajemství pro ověření lokálních MCP klientů. Uloženo ve Správci přihlašovacích údajů Windows.",
+      description:
+        "Bearer token vyžadovaný u každého požadavku na lokální HTTP MCP server (Authorization: Bearer <token>). Uloženo ve Správci přihlašovacích údajů Windows.",
       configured: "Token nastaven",
       notConfigured: "Zatím žádný token",
       generate: "Vygenerovat token",
@@ -474,19 +533,30 @@ export const cs: Dictionary = {
     },
     snippets: {
       title: "Připojení agenta",
-      description: "Vyberte agenta a vložte úryvek do jeho konfigurace.",
+      description: "Vyberte agenta a způsob připojení a vložte úryvek do jeho konfigurace.",
       tabsLabel: "Konfigurace agenta",
+      transportLabel: "Způsob připojení",
+      transportStdio: "Stdio",
+      transportHttp: "HTTP",
       claude: "Claude Code",
       codex: "Codex",
       cursor: "Cursor",
       claudeHint: "Spusťte tento příkaz v terminálu:",
+      claudeHttpHint: "Spusťte tento příkaz v terminálu — HTTP endpoint obsluhuje tray aplikace:",
       codexHint: "Přidejte do ~/.codex/config.toml:",
+      codexHttpHint: "Přidejte tento HTTP server do konfigurace MCP v Codexu (JSON):",
       cursorHint: "Přidejte do .cursor/mcp.json (nebo ~/.cursor/mcp.json):",
+      cursorHttpHint: "Přidejte tento HTTP server do .cursor/mcp.json (nebo ~/.cursor/mcp.json):",
       copy: "Kopírovat úryvek",
       copied: "Zkopírováno",
       copyError: "Nepodařilo se zkopírovat do schránky.",
       drive: "Přidejte \"--allow-drive\" do args, jen pokud jste výše zapnuli drive režim.",
-      requiresBrain: "Vyžaduje běžící mozek Pilotu (pilot serve).",
+      driveHttp: "HTTP server automaticky používá přepínač „Povolit drive režim“ výše.",
+      requiresBrain: "Stdio můstek vyžaduje běžící mozek Pilotu (pilot serve).",
+      requiresTray:
+        "Vyžaduje běžící tray aplikaci se zapnutým „Zapnout MCP server“ a uloženým přístupovým tokenem — tray aplikace lokální HTTP server spustí automaticky.",
+      tokenPlaceholderNote:
+        "Úryvek používá <token> jako zástupný symbol. Vygenerujte výše přístupový token a nahraďte <token> jím, nebo vygenerujte nový token, aby se sem doplnil.",
     },
     tools: {
       title: "Dostupné nástroje",

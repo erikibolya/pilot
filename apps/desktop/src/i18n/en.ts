@@ -60,6 +60,44 @@ export const en = {
     loadErrorHint: "Check that the backend is running, then try again.",
     retryLoad: "Try again",
   },
+  onboarding: {
+    eyebrow: "First-run consent",
+    title: "Welcome to Pilot",
+    lead: "Before Pilot starts listening, here is exactly what it sends, where it goes and how you stay in control.",
+    languageLabel: "Language",
+    languageEn: "EN",
+    languageCs: "Čeština",
+    points: {
+      data: {
+        title: "What is sent when you speak or run a task",
+        body: "Pilot sends the voice transcript and your request text — and, when Vision is on, a screenshot of the primary monitor — to the selected provider: local OpenCode on this computer, or the cloud provider you configure.",
+      },
+      cloud: {
+        title: "Cloud only if you choose it",
+        body: "Data reaches a cloud provider off this computer only if you select one (for example OpenAI, OpenRouter, DeepSeek or a cloud speech engine). Local OpenCode and local speech engines keep everything on this PC.",
+      },
+      keys: {
+        title: "Keys stay in Windows",
+        body: "API keys are stored in Windows Credential Manager and are never written to config.json.",
+      },
+      telemetry: {
+        title: "No telemetry",
+        body: "Pilot collects no telemetry — no analytics, usage statistics or crash reports.",
+      },
+      stop: {
+        title: "You stay in control",
+        body: "Press Esc twice (Esc Esc) to stop Pilot at any moment. Risky actions — sending, deleting, paying, closing apps and sign-in steps — are always confirmed first.",
+      },
+    },
+    readme: "Read the README",
+    readmeError: "Couldn't open the README.",
+    accept: "I agree — enable Pilot",
+    keepPaused: "Keep paused",
+    keepPausedHint: "Pilot stays paused until you press Resume listening.",
+    footnote:
+      "You can change the provider, speech engine, autonomy and other options at any time in Settings.",
+    error: "Couldn't save your choice.",
+  },
   status: {
     title: "Pilot status",
     idle: "Idle",
@@ -400,9 +438,22 @@ export const en = {
       autoNote:
         "Used when OpenCode is detected. If it isn't running, Pilot falls back to the offline demo planner.",
     },
+    openaiCompatible: {
+      baseUrlLabel: "OpenAI-compatible base URL",
+      baseUrlPlaceholder: "http://127.0.0.1:1234/v1",
+      baseUrlHint:
+        "Base URL of the OpenAI-compatible endpoint, for example LM Studio or vLLM. Leave empty to fall back to the PILOT_OPENAI_BASE_URL environment variable.",
+    },
+    ollama: {
+      baseUrlLabel: "Ollama URL",
+      baseUrlPlaceholder: "http://127.0.0.1:11434/v1",
+      baseUrlHint:
+        "URL of the Ollama server. Leave empty to fall back to OLLAMA_BASE_URL or the default http://127.0.0.1:11434/v1.",
+    },
     compatNote:
-      "The endpoint URL is read from the PILOT_OPENAI_BASE_URL environment variable; the API key is loaded from the secure store.",
-    ollamaNote: "Ollama is expected at http://127.0.0.1:11434/v1. Override it with OLLAMA_BASE_URL.",
+      "The base URL from the Settings field above is used when set; when it is empty, Pilot falls back to the PILOT_OPENAI_BASE_URL environment variable. The API key is loaded from the secure store.",
+    ollamaNote:
+      "The Ollama URL from the Settings field above is used when set; when it is empty, Pilot falls back to OLLAMA_BASE_URL and then http://127.0.0.1:11434/v1.",
     fakeNote: "No network or API key is needed. Pilot replies with a deterministic demo plan.",
     autoNote: "Uses local OpenCode when running; otherwise falls back to the offline fake:demo planner (dry-run only on a real desktop).",
     keyNote: "The key is stored in Windows Credential Manager and never written to config.json.",
@@ -439,18 +490,25 @@ export const en = {
     },
   },
   mcp: {
-    requiredNote: "The MCP server talks to a running Pilot brain. Start it with pilot serve before using any tool.",
+    requiredNote:
+      "The tray app runs an authenticated local HTTP MCP server at http://127.0.0.1:<port>/mcp when the server is enabled and an access token is saved (POST JSON-RPC 2.0 with Authorization: Bearer <token>). The stdio bridge still works with pilot serve + pilot mcp.",
     server: {
       title: "MCP server",
-      description: "Expose Pilot tasks to coding agents such as Claude Code, Codex and Cursor.",
+      description:
+        "Expose Pilot tasks to coding agents such as Claude Code, Codex and Cursor over the tray app's local HTTP endpoint or the stdio bridge.",
     },
     enabled: {
       title: "Enable MCP server",
-      description: "Allow local MCP clients to start and inspect Pilot tasks.",
+      description:
+        "Allow local MCP clients to start and inspect Pilot tasks. When enabled and a token is saved, the tray app starts the local HTTP MCP server automatically.",
+    },
+    endpoint: {
+      label: "Local endpoint",
+      note: "POST JSON-RPC 2.0 · header Authorization: Bearer <token>",
     },
     port: {
       title: "Server port",
-      description: "Local port for the MCP bridge (1024–65535).",
+      description: "Local port for the tray app's HTTP MCP server (1024–65535).",
       invalid: "Enter a port between 1024 and 65535.",
     },
     allowDrive: {
@@ -460,7 +518,8 @@ export const en = {
     },
     token: {
       title: "Access token",
-      description: "Shared secret that authenticates local MCP clients. Stored in Windows Credential Manager.",
+      description:
+        "Bearer token required by every request to the local HTTP MCP server (Authorization: Bearer <token>). Stored in Windows Credential Manager.",
       configured: "Token configured",
       notConfigured: "No token yet",
       generate: "Generate token",
@@ -475,19 +534,31 @@ export const en = {
     },
     snippets: {
       title: "Connect an agent",
-      description: "Pick your agent and paste the snippet into its configuration.",
+      description:
+        "Pick your agent and connection method, then paste the snippet into its configuration.",
       tabsLabel: "Agent configuration",
+      transportLabel: "Connection method",
+      transportStdio: "Stdio",
+      transportHttp: "HTTP",
       claude: "Claude Code",
       codex: "Codex",
       cursor: "Cursor",
       claudeHint: "Run this command in a terminal:",
+      claudeHttpHint: "Run this command in a terminal — the tray app serves the HTTP endpoint:",
       codexHint: "Add to ~/.codex/config.toml:",
+      codexHttpHint: "Add this HTTP server entry to your Codex MCP configuration (JSON):",
       cursorHint: "Add to .cursor/mcp.json (or ~/.cursor/mcp.json):",
+      cursorHttpHint: "Add this HTTP server entry to .cursor/mcp.json (or ~/.cursor/mcp.json):",
       copy: "Copy snippet",
       copied: "Copied",
       copyError: "Couldn't copy to the clipboard.",
       drive: "Add \"--allow-drive\" to the args only if you enabled drive mode above.",
-      requiresBrain: "Requires a running Pilot brain (pilot serve).",
+      driveHttp: "The HTTP server uses the \"Allow drive mode\" switch above automatically.",
+      requiresBrain: "The stdio bridge requires a running Pilot brain (pilot serve).",
+      requiresTray:
+        "Requires the tray app running with \"Enable MCP server\" on and an access token saved — the tray app starts the local HTTP server automatically.",
+      tokenPlaceholderNote:
+        "The snippet uses <token> as a placeholder. Generate an access token above and replace <token> with it, or generate a new token to see it substituted here.",
     },
     tools: {
       title: "Available tools",

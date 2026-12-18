@@ -334,6 +334,35 @@ mod tests {
     }
 
     #[test]
+    fn layout_follows_cursor_monitor_work_area_and_dpi() {
+        use crate::helpers::scale_px;
+        // Secondary monitor to the left at 200 %: work area (-1920, 0, 0, 1000).
+        let layout = confirm_layout((-1920, 0, 0, 1000), 2.0);
+        assert_eq!(layout.window_width, scale_px(CONFIRM_WINDOW_WIDTH, 2.0));
+        assert_eq!(layout.window_height, scale_px(CONFIRM_WINDOW_HEIGHT, 2.0));
+        assert_eq!(
+            layout.window_x,
+            -(layout.window_width + scale_px(20, 2.0))
+        );
+        assert_eq!(
+            layout.window_y,
+            1000 - layout.window_height - scale_px(16, 2.0)
+        );
+        assert_eq!(layout.allow.width(), scale_px(104, 2.0));
+        assert_eq!(layout.allow.height(), scale_px(34, 2.0));
+        assert_eq!(layout.progress_track.height(), scale_px(4, 2.0));
+        // The whole window stays inside that monitor's work area.
+        assert!(layout.window_x >= -1920);
+        assert!(layout.window_x + layout.window_width <= 0);
+        assert!(layout.window_y >= 0);
+        assert!(layout.window_y + layout.window_height <= 1000);
+        // Hit-testing uses the same scaled window-local coordinates.
+        let cx = (layout.allow.left + layout.allow.right) / 2;
+        let cy = (layout.allow.top + layout.allow.bottom) / 2;
+        assert_eq!(confirm_hit(&layout, cx, cy), Some(ConfirmHit::Allow));
+    }
+
+    #[test]
     fn hit_test_matches_buttons_and_ignores_everything_else() {
         let layout = confirm_layout((0, 0, 1920, 1040), 1.0);
 

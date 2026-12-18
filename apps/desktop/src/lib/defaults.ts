@@ -32,6 +32,8 @@ export function createDefaultConfig(): PilotConfig {
       start_with_windows: false,
       close_to_tray: true,
       check_updates_on_start: true,
+      onboarding_completed: false,
+      consent_given: false,
     },
     voice: {
       engine: "local-gpu",
@@ -58,6 +60,8 @@ export function createDefaultConfig(): PilotConfig {
       vision: true,
       confirm_timeout_secs: 30,
       fast_model: "",
+      openai_compatible_base_url: "",
+      ollama_url: "",
     },
     autonomy: {
       level: 2,
@@ -168,6 +172,11 @@ export function normalizeConfig(raw: unknown): PilotConfig {
         general.check_updates_on_start,
         defaults.general.check_updates_on_start,
       ),
+      onboarding_completed: bool(
+        general.onboarding_completed,
+        defaults.general.onboarding_completed,
+      ),
+      consent_given: bool(general.consent_given, defaults.general.consent_given),
     },
     voice: {
       engine: oneOf<SttEngineKind>(voice.engine, STT_ENGINES, defaults.voice.engine),
@@ -207,6 +216,11 @@ export function normalizeConfig(raw: unknown): PilotConfig {
         num(brain.confirm_timeout_secs, defaults.brain.confirm_timeout_secs, 5, 300),
       ),
       fast_model: str(brain.fast_model, defaults.brain.fast_model),
+      openai_compatible_base_url: str(
+        brain.openai_compatible_base_url,
+        defaults.brain.openai_compatible_base_url,
+      ),
+      ollama_url: str(brain.ollama_url, defaults.brain.ollama_url),
     },
     autonomy: {
       level,

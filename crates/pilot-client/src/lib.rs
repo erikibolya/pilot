@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use pilot_lines::Command;
 use pilot_protocol::{
-    AutonomySettings, ElementInfo, FrameImage, Mode, Platform, RiskLevel, SpeechKind, TaskStatus,
+    AppNoteEntry, AutonomySettings, ElementInfo, FrameImage, Mode, Platform, RiskLevel, SpeechKind,
+    TaskStatus,
 };
 
 pub const CLIENT_NAME: &str = concat!("pilot/", env!("CARGO_PKG_VERSION"));
@@ -28,6 +29,10 @@ pub struct ClientConfig {
     /// Autonomy level and opt-ins sent to the brain with `session_create`.
     /// `None` lets the brain apply the cautious defaults.
     pub autonomy: Option<AutonomySettings>,
+    /// Per-app notes sent to the brain with `session_create`.
+    pub app_notes: Vec<AppNoteEntry>,
+    /// Application currently in the foreground, when known.
+    pub active_app: Option<String>,
     /// How long one task may take before the client gives up.
     pub run_timeout: Duration,
     /// Capture the primary screen and send it to the brain before the task.
@@ -49,6 +54,8 @@ impl ClientConfig {
             private_app: None,
             language: Some("cs".to_string()),
             autonomy: None,
+            app_notes: Vec::new(),
+            active_app: None,
             run_timeout: Duration::from_secs(120),
             capture_screens: false,
             test_frames: None,
@@ -208,7 +215,7 @@ impl Executor for FakeExecutor {
 
 mod session;
 
-pub use session::run_text;
+pub use session::{run_text, ClientSession};
 
 #[cfg(test)]
 mod tests {

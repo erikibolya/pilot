@@ -77,6 +77,10 @@ pub struct GeneralConfig {
     pub close_to_tray: bool,
     /// Check for updates on startup; default `true`.
     pub check_updates_on_start: bool,
+    /// Completed the first-run onboarding; default `false`.
+    pub onboarding_completed: bool,
+    /// Explicitly consented to data handling; default `false`.
+    pub consent_given: bool,
 }
 
 impl Default for GeneralConfig {
@@ -86,6 +90,8 @@ impl Default for GeneralConfig {
             start_with_windows: false,
             close_to_tray: true,
             check_updates_on_start: true,
+            onboarding_completed: false,
+            consent_given: false,
         }
     }
 }
@@ -235,6 +241,10 @@ pub struct BrainConfig {
     pub confirm_timeout_secs: u64,
     /// Optional fast model spec; empty = not configured.
     pub fast_model: String,
+    /// OpenAI-compatible API base URL; empty = not configured.
+    pub openai_compatible_base_url: String,
+    /// Ollama server URL; empty = not configured.
+    pub ollama_url: String,
 }
 
 impl Default for BrainConfig {
@@ -247,6 +257,8 @@ impl Default for BrainConfig {
             vision: true,
             confirm_timeout_secs: 30,
             fast_model: String::new(),
+            openai_compatible_base_url: String::new(),
+            ollama_url: String::new(),
         }
     }
 }
@@ -343,6 +355,32 @@ fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Trim an optional HTTP(S) URL; empty, malformed or non-HTTP(S) values
+/// become the empty string (unset).
+fn normalize_optional_http_url(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(rest) = lower.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        rest
+    } else {
+        return String::new();
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty() || host.starts_with(':') || host.trim_matches('.').is_empty() {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
 fn normalize_hybrid_engine(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -396,6 +434,9 @@ impl PilotConfig {
         brain.language = normalize_language(&brain.language, "cs");
         brain.confirm_timeout_secs = brain.confirm_timeout_secs.clamp(5, 300);
         brain.fast_model = brain.fast_model.trim().to_string();
+        brain.openai_compatible_base_url =
+            normalize_optional_http_url(&brain.openai_compatible_base_url);
+        brain.ollama_url = normalize_optional_http_url(&brain.ollama_url);
 
         // Autonomy
         self.autonomy.level = self.autonomy.level.min(AutonomyLevel::Full.as_u8());
@@ -582,6 +623,8 @@ mod tests {
                 start_with_windows: true,
                 close_to_tray: false,
                 check_updates_on_start: false,
+                onboarding_completed: true,
+                consent_given: true,
             },
             voice: VoiceConfig {
                 engine: SttEngineKind::CloudHttp,
@@ -608,6 +651,8 @@ mod tests {
                 vision: false,
                 confirm_timeout_secs: 45,
                 fast_model: "fast-model".into(),
+                openai_compatible_base_url: "https://api.example.test/v1".into(),
+                ollama_url: "http://127.0.0.1:11434".into(),
             },
             autonomy: AutonomyConfig {
                 level: 3,
@@ -645,6 +690,8 @@ mod tests {
         assert!(!cfg.general.start_with_windows);
         assert!(cfg.general.close_to_tray);
         assert!(cfg.general.check_updates_on_start);
+        assert!(!cfg.general.onboarding_completed);
+        assert!(!cfg.general.consent_given);
 
         assert_eq!(cfg.voice.engine, SttEngineKind::LocalGpu);
         assert_eq!(cfg.voice.language, "cs");
@@ -672,6 +719,8 @@ mod tests {
         assert!(cfg.brain.vision);
         assert_eq!(cfg.brain.confirm_timeout_secs, 30);
         assert_eq!(cfg.brain.fast_model, "");
+        assert_eq!(cfg.brain.openai_compatible_base_url, "");
+        assert_eq!(cfg.brain.ollama_url, "");
 
         assert_eq!(cfg.autonomy.level, 2);
         assert!(!cfg.autonomy.allow_passwords);
@@ -1301,6 +1350,144 @@ mod tests {
         defaulted_twice.validate();
         assert_eq!(defaulted, defaulted_twice);
         assert_eq!(defaulted, PilotConfig::default());
+    }
+
+    #[test]
+    fn serde_missing_new_fields_uses_defaults() {
+        let dir = TempDir::new("missing-new-fields");
+        let file = dir.join("config.json");
+        // Old schema: neither the new general flags nor the brain URLs exist.
+        let old_json = r#"{
+            "version": 1,
+            "general": {
+                "language": "cs",
+                "start_with_windows": true,
+                "close_to_tray": false,
+                "check_updates_on_start": false
+            },
+            "brain": {
+                "provider": "auto",
+                "opencode_url": "http://127.0.0.1:28894",
+                "opencode_password_file": "",
+                "language": "cs",
+                "vision": true,
+                "confirm_timeout_secs": 30,
+                "fast_model": ""
+            }
+        }"#;
+
+        let direct: PilotConfig = serde_json::from_str(old_json).unwrap();
+        assert!(!direct.general.onboarding_completed);
+        assert!(!direct.general.consent_given);
+        assert_eq!(direct.brain.openai_compatible_base_url, "");
+        assert_eq!(direct.brain.ollama_url, "");
+
+        fs::write(&file, old_json).unwrap();
+        let loaded = PilotConfig::load_from(&file).unwrap();
+        assert_eq!(loaded.general.language, "cs");
+        assert!(loaded.general.start_with_windows);
+        assert!(!loaded.general.onboarding_completed);
+        assert!(!loaded.general.consent_given);
+        assert_eq!(loaded.brain.openai_compatible_base_url, "");
+        assert_eq!(loaded.brain.ollama_url, "");
+        assert_eq!(loaded.brain.opencode_url, "http://127.0.0.1:28894");
+    }
+
+    #[test]
+    fn save_load_roundtrip_includes_onboarding_consent_and_urls() {
+        let dir = TempDir::new("new-fields-roundtrip");
+        let file = dir.join("config.json");
+        let mut cfg = default_config();
+        cfg.general.onboarding_completed = true;
+        cfg.general.consent_given = true;
+        cfg.brain.openai_compatible_base_url = " https://api.example.test/v1 ".into();
+        cfg.brain.ollama_url = " http://localhost:11434 ".into();
+        cfg.save_to(&file).unwrap();
+
+        let raw = fs::read_to_string(&file).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["general"]["onboarding_completed"], true);
+        assert_eq!(value["general"]["consent_given"], true);
+        assert_eq!(value["brain"]["openai_compatible_base_url"], "https://api.example.test/v1");
+        assert_eq!(value["brain"]["ollama_url"], "http://localhost:11434");
+
+        let loaded = PilotConfig::load_from(&file).unwrap();
+        assert!(loaded.general.onboarding_completed);
+        assert!(loaded.general.consent_given);
+        assert_eq!(loaded.brain.openai_compatible_base_url, "https://api.example.test/v1");
+        assert_eq!(loaded.brain.ollama_url, "http://localhost:11434");
+    }
+
+    #[test]
+    fn validate_trims_and_clears_invalid_urls_and_keeps_consent_flags() {
+        let mut cfg = default_config();
+        cfg.general.onboarding_completed = true;
+        cfg.general.consent_given = false;
+        cfg.brain.openai_compatible_base_url = "  https://api.example.test/v1  ".into();
+        cfg.brain.ollama_url = "  http://127.0.0.1:11434  ".into();
+        cfg.validate();
+        assert_eq!(cfg.brain.openai_compatible_base_url, "https://api.example.test/v1");
+        assert_eq!(cfg.brain.ollama_url, "http://127.0.0.1:11434");
+        assert!(cfg.general.onboarding_completed);
+        assert!(!cfg.general.consent_given);
+        // Validation is idempotent and does not force consent.
+        let once = cfg.clone();
+        cfg.validate();
+        assert_eq!(cfg, once);
+
+        for bad in [
+            "ftp://example.test",
+            "file:///c:/keys",
+            "ws://127.0.0.1:11434",
+            "example.test:11434",
+            "http://",
+            "https:///path",
+            "http://bad host",
+            "not a url",
+        ] {
+            let mut c = default_config();
+            c.general.consent_given = true;
+            c.brain.openai_compatible_base_url = bad.into();
+            c.brain.ollama_url = bad.into();
+            c.validate();
+            assert_eq!(c.brain.openai_compatible_base_url, "", "accepted {bad:?}");
+            assert_eq!(c.brain.ollama_url, "", "accepted {bad:?}");
+            assert!(c.general.consent_given);
+        }
+
+        let mut empty = default_config();
+        empty.brain.openai_compatible_base_url = "   ".into();
+        empty.brain.ollama_url = "   ".into();
+        empty.validate();
+        assert_eq!(empty.brain.openai_compatible_base_url, "");
+        assert_eq!(empty.brain.ollama_url, "");
+    }
+
+    #[test]
+    fn load_from_old_config_without_new_fields_is_sanitized() {
+        let dir = TempDir::new("old-config");
+        let file = dir.join("config.json");
+        fs::write(
+            &file,
+            r#"{
+                "version": 0,
+                "general": {"language": "cs"},
+                "brain": {
+                    "opencode_url": " http://127.0.0.1:28894 ",
+                    "openai_compatible_base_url": "  ftp://bad  ",
+                    "ollama_url": "  http://localhost:11434  "
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg = PilotConfig::load_from(&file).unwrap();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.general.language, "cs");
+        assert!(!cfg.general.onboarding_completed);
+        assert!(!cfg.general.consent_given);
+        assert_eq!(cfg.brain.opencode_url, "http://127.0.0.1:28894");
+        assert_eq!(cfg.brain.openai_compatible_base_url, "");
+        assert_eq!(cfg.brain.ollama_url, "http://localhost:11434");
     }
 
     #[test]

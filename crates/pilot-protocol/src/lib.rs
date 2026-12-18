@@ -224,6 +224,13 @@ pub struct FrameImage {
     pub data_base64: String,
 }
 
+/// One user-written note attached to an application (per-app memory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppNoteEntry {
+    pub app: String,
+    pub note: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCreate {
     pub protocol: u32,
@@ -240,6 +247,12 @@ pub struct SessionCreate {
     /// Autonomy level and explicit opt-ins; `None` means cautious defaults.
     #[serde(default)]
     pub autonomy: Option<AutonomySettings>,
+    /// Per-app notes known to the client (persistent memory hints).
+    #[serde(default)]
+    pub app_notes: Vec<AppNoteEntry>,
+    /// Application currently in the foreground, when known.
+    #[serde(default)]
+    pub active_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,11 +312,30 @@ pub enum ClientToBrain {
     UserText {
         session: String,
         text: String,
+        /// Per-task foreground app override; `None` clears the session value.
+        #[serde(default)]
+        active_app: Option<String>,
+        /// Per-task per-app notes; replaces the session list.
+        #[serde(default)]
+        app_notes: Vec<AppNoteEntry>,
+        /// Per-task autonomy override; `None` keeps the session default.
+        #[serde(default)]
+        autonomy: Option<AutonomySettings>,
     },
     ConfirmationReply {
         session: String,
         confirm_id: String,
         approved: bool,
+    },
+    /// Result of one command line dispatched in `Commands`; lets the brain
+    /// observe the outcome and plan a follow-up turn.
+    CommandResult {
+        session: String,
+        task_id: String,
+        cmd_id: String,
+        ok: bool,
+        #[serde(default)]
+        outcome: String,
     },
     /// Fresh accessibility element table; replaces the previous one.
     Elements {
@@ -405,15 +437,89 @@ mod tests {
         let msg = ClientToBrain::UserText {
             session: "s1".into(),
             text: "ahoj".into(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "user_text");
 
         let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
         match parsed {
-            ClientToBrain::UserText { session, text } => {
+            ClientToBrain::UserText {
+                session,
+                text,
+                active_app,
+                app_notes,
+                autonomy,
+            } => {
                 assert_eq!(session, "s1");
                 assert_eq!(text, "ahoj");
+                assert!(active_app.is_none());
+                assert!(app_notes.is_empty());
+                assert!(autonomy.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_text_per_task_context_round_trips_and_defaults() {
+        let legacy = serde_json::json!({
+            "type": "user_text",
+            "session": "s1",
+            "text": "ahoj"
+        });
+        let parsed: ClientToBrain = serde_json::from_value(legacy).unwrap();
+        match parsed {
+            ClientToBrain::UserText {
+                session,
+                text,
+                active_app,
+                app_notes,
+                autonomy,
+            } => {
+                assert_eq!(session, "s1");
+                assert_eq!(text, "ahoj");
+                assert!(active_app.is_none());
+                assert!(app_notes.is_empty());
+                assert!(autonomy.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let notes = vec![AppNoteEntry {
+            app: "notepad".into(),
+            note: "Neposílat e-maily".into(),
+        }];
+        let expected_autonomy = AutonomySettings {
+            level: 4,
+            ..AutonomySettings::default()
+        };
+        let msg = ClientToBrain::UserText {
+            session: "s1".into(),
+            text: "uloz to".into(),
+            active_app: Some("notepad".into()),
+            app_notes: notes.clone(),
+            autonomy: Some(expected_autonomy.clone()),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "user_text");
+        assert_eq!(json["active_app"], "notepad");
+        assert_eq!(json["app_notes"][0]["app"], "notepad");
+        assert_eq!(json["app_notes"][0]["note"], "Neposílat e-maily");
+        assert_eq!(json["autonomy"]["level"], 4);
+        let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
+        match parsed {
+            ClientToBrain::UserText {
+                active_app,
+                app_notes,
+                autonomy,
+                ..
+            } => {
+                assert_eq!(active_app.as_deref(), Some("notepad"));
+                assert_eq!(app_notes, notes);
+                assert_eq!(autonomy, Some(expected_autonomy));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -468,6 +574,8 @@ mod tests {
                 assert!(create.private_app.is_none());
                 assert!(create.language.is_none());
                 assert!(create.autonomy.is_none());
+                assert!(create.app_notes.is_empty());
+                assert!(create.active_app.is_none());
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -595,6 +703,10 @@ mod tests {
             allow_payments: false,
             allow_send_without_confirm: true,
         };
+        let notes = vec![AppNoteEntry {
+            app: "Notepad".into(),
+            note: "Používej Ctrl+S".into(),
+        }];
         let msg = ClientToBrain::SessionCreate(SessionCreate {
             protocol: PROTOCOL_VERSION,
             client: "pilot/0.1.0".into(),
@@ -603,16 +715,88 @@ mod tests {
             private_app: None,
             language: Some("cs".into()),
             autonomy: Some(autonomy.clone()),
+            app_notes: notes.clone(),
+            active_app: Some("notepad".into()),
         });
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "session_create");
         assert_eq!(json["autonomy"]["level"], 3);
         assert_eq!(json["autonomy"]["allow_passwords"], true);
+        assert_eq!(json["app_notes"][0]["app"], "Notepad");
+        assert_eq!(json["app_notes"][0]["note"], "Používej Ctrl+S");
+        assert_eq!(json["active_app"], "notepad");
         let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
         match parsed {
             ClientToBrain::SessionCreate(create) => {
                 assert_eq!(create.autonomy, Some(autonomy));
                 assert_eq!(create.mode, Mode::Drive);
+                assert_eq!(create.app_notes, notes);
+                assert_eq!(create.active_app.as_deref(), Some("notepad"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_note_entry_round_trips() {
+        let entry = AppNoteEntry {
+            app: "calc".into(),
+            note: "Prefer keyboard shortcuts".into(),
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: AppNoteEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, entry);
+    }
+
+    #[test]
+    fn command_result_round_trips_and_defaults_outcome() {
+        let msg = ClientToBrain::CommandResult {
+            session: "s1".into(),
+            task_id: "t1".into(),
+            cmd_id: "c1".into(),
+            ok: true,
+            outcome: "[fake] click 10 20".into(),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "command_result");
+        assert_eq!(json["session"], "s1");
+        assert_eq!(json["task_id"], "t1");
+        assert_eq!(json["cmd_id"], "c1");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["outcome"], "[fake] click 10 20");
+        let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
+        match parsed {
+            ClientToBrain::CommandResult {
+                session,
+                task_id,
+                cmd_id,
+                ok,
+                outcome,
+            } => {
+                assert_eq!(session, "s1");
+                assert_eq!(task_id, "t1");
+                assert_eq!(cmd_id, "c1");
+                assert!(ok);
+                assert_eq!(outcome, "[fake] click 10 20");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Older clients may omit `outcome`; it defaults to an empty string.
+        let legacy = serde_json::json!({
+            "type": "command_result",
+            "session": "s1",
+            "task_id": "t1",
+            "cmd_id": "c1",
+            "ok": false
+        });
+        let parsed: ClientToBrain = serde_json::from_value(legacy).unwrap();
+        match parsed {
+            ClientToBrain::CommandResult {
+                ok, outcome, ..
+            } => {
+                assert!(!ok);
+                assert!(outcome.is_empty());
             }
             other => panic!("unexpected: {other:?}"),
         }

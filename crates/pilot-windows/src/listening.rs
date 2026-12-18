@@ -493,6 +493,29 @@ mod tests {
     }
 
     #[test]
+    fn listening_layout_follows_cursor_monitor_work_area_and_dpi() {
+        use crate::helpers::scale_px;
+        // Secondary monitor right of the primary: 2560x1440 at 125 % with a
+        // 48 px taskbar, work area (1920, 0, 4480, 1392).
+        let layout = listening_layout((1920, 0, 4480, 1392), 1.25);
+        let pill_center = layout.window_x + layout.pill_left + layout.pill_width / 2;
+        assert!((pill_center - (1920 + 1280)).abs() <= 2);
+        let pill_bottom = layout.window_y + layout.pill_top + layout.pill_height;
+        assert_eq!(pill_bottom, 1392 - scale_px(LISTENING_BOTTOM_MARGIN, 1.25));
+        assert!(layout.window_x >= 1920);
+        assert!(layout.window_x + layout.window_width <= 4480);
+        assert!(layout.window_y >= 0);
+        assert!(layout.window_y + layout.window_height <= 1392);
+
+        // Secondary monitor above the primary with a negative origin at 150 %.
+        let above = listening_layout((0, -1080, 1920, 0), 1.5);
+        let pill_bottom = above.window_y + above.pill_top + above.pill_height;
+        assert_eq!(pill_bottom, -scale_px(LISTENING_BOTTOM_MARGIN, 1.5));
+        assert!(above.window_y >= -1080);
+        assert!(above.window_x >= 0 && above.window_x + above.window_width <= 1920);
+    }
+
+    #[test]
     fn colour_constants_and_state_labels() {
         assert_eq!(LISTENING_ACCENT_AMBER, [0xFF, 0xB0, 0x20]);
         assert_eq!(LISTENING_ACCENT_INDIGO, [0x63, 0x66, 0xF1]);

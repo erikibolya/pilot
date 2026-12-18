@@ -80,6 +80,8 @@ async fn connect_and_create_with_autonomy(
             private_app: None,
             language: language.map(str::to_string),
             autonomy,
+            app_notes: Vec::new(),
+            active_app: None,
         }),
     )
     .await;
@@ -108,6 +110,9 @@ async fn fake_plan_sends_speech_commands_and_done() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: say \"Ahoj\"\nclick 10 20\ndone \"Hotovo\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -227,6 +232,9 @@ async fn confirmation_denied_does_not_dispatch_command() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: press #2\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -262,6 +270,9 @@ async fn confirmation_denied_does_not_dispatch_command() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: say \"Druhý\"\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -343,6 +354,9 @@ async fn confirmation_approved_dispatches_command() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: press #2\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -423,6 +437,9 @@ async fn stop_cancels_task_waiting_for_confirmation() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: press #2\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -482,6 +499,8 @@ async fn protocol_mismatch_is_rejected_and_socket_closed() {
             private_app: None,
             language: None,
             autonomy: None,
+            app_notes: Vec::new(),
+            active_app: None,
         }),
     )
     .await;
@@ -568,6 +587,8 @@ async fn opencode_provider_reports_hosted_service_and_auth_error_per_turn() {
             private_app: None,
             language: None,
             autonomy: None,
+            app_notes: Vec::new(),
+            active_app: None,
         }),
     )
     .await;
@@ -591,6 +612,9 @@ async fn opencode_provider_reports_hosted_service_and_auth_error_per_turn() {
         &ClientToBrain::UserText {
             session,
             text: "ahoj".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -631,6 +655,9 @@ async fn empty_user_text_and_unknown_session_are_ignored_gracefully() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "   ".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -650,6 +677,9 @@ async fn empty_user_text_and_unknown_session_are_ignored_gracefully() {
         &ClientToBrain::UserText {
             session: "s999".to_string(),
             text: "plan: say \"Ne\"\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -678,6 +708,9 @@ async fn instant_scroll_command_skips_planner() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "scroll down".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -727,6 +760,9 @@ async fn instant_command_still_asks_for_confirmation() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "press ctrl+w".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -798,6 +834,9 @@ async fn sequential_turns_get_incrementing_task_ids() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: say \"První\"\ndone \"Jedna\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -820,6 +859,9 @@ async fn sequential_turns_get_incrementing_task_ids() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: say \"Druhý\"\ndone \"Dva\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -859,6 +901,9 @@ async fn task_control_commands_update_store_without_dispatching() {
             session: session.clone(),
             text: "plan: task add \"koupit mléko\"\ntask done 1\nnote \"bez soli\"\nsay \"Uloženo\"\ndone \"Hotovo\""
                 .to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -917,6 +962,9 @@ async fn send_elements_and_text(ws: &mut Ws, session: &str, elements: Vec<Elemen
         &ClientToBrain::UserText {
             session: session.to_string(),
             text: text.to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1037,6 +1085,9 @@ async fn session_autonomy_changes_gate_behavior_for_same_script() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: click 10 20\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1099,6 +1150,9 @@ async fn session_autonomy_changes_gate_behavior_for_same_script() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: click 10 20\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1144,6 +1198,9 @@ async fn instant_commands_respect_session_autonomy() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "press ctrl+w".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1189,6 +1246,9 @@ async fn instant_commands_respect_session_autonomy() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "press ctrl+w".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1228,6 +1288,8 @@ async fn secure_focus_from_elements_requires_password_opt_in_for_typing() {
                 level: 2,
                 ..AutonomySettings::default()
             }),
+            app_notes: Vec::new(),
+            active_app: None,
         }),
     )
     .await;
@@ -1250,6 +1312,9 @@ async fn secure_focus_from_elements_requires_password_opt_in_for_typing() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: type \"tajne\"\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1325,6 +1390,8 @@ async fn demo_provider_is_dry_run_only_on_real_platforms() {
                 level: 4,
                 ..AutonomySettings::default()
             }),
+            app_notes: Vec::new(),
+            active_app: None,
         }),
     )
     .await;
@@ -1340,6 +1407,9 @@ async fn demo_provider_is_dry_run_only_on_real_platforms() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "plan: click 10 20\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1383,6 +1453,9 @@ async fn demo_provider_is_dry_run_only_on_real_platforms() {
         &ClientToBrain::UserText {
             session: session.clone(),
             text: "scroll down".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;
@@ -1418,6 +1491,9 @@ async fn demo_provider_is_dry_run_only_on_real_platforms() {
         &ClientToBrain::UserText {
             session,
             text: "plan: click 10 20\ndone \"\"".to_string(),
+            active_app: None,
+            app_notes: Vec::new(),
+            autonomy: None,
         },
     )
     .await;

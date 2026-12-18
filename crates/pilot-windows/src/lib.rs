@@ -26,6 +26,8 @@
 //! On non-Windows targets the same public API exists but every fallible entry
 //! point returns a clear error and `windows_available()` is `false`.
 
+mod display;
+mod foreground;
 mod helpers;
 
 mod chip;
@@ -38,10 +40,12 @@ mod listening;
 mod render;
 mod stop;
 
-pub use chip::{show_chip_blocking, Chip};
+pub use chip::{show_chip_blocking, Chip, ChipPosition};
 pub use confirm::{ConfirmBar, ConfirmDecision};
 pub use control_frame::{ControlFrame, ControlFrameState};
+pub use display::ensure_dpi_awareness;
 pub use executor::WindowsExecutor;
+pub use foreground::foreground_app_name;
 pub use listening::{ListeningAction, ListeningOverlay};
 pub use stop::StopWatcher;
 
@@ -51,17 +55,19 @@ pub fn windows_available() -> bool {
 }
 
 // The CLI stores the chip in a `Presenter` (which requires `Send`), passes the
-// executor into client sessions and shares the stop watcher across threads;
-// keep those bounds checked at compile time.
+// executor into client sessions and shares the overlays across threads; keep
+// those bounds checked at compile time. `Chip` and `ControlFrame` expose
+// thread-safe config setters, so they are `Sync` as well.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send::<Chip>();
+    assert_send_sync::<Chip>();
     assert_send::<WindowsExecutor>();
     assert_send_sync::<StopWatcher>();
     assert_send_sync::<ListeningOverlay>();
     assert_send_sync::<ControlFrame>();
     assert_send_sync::<ConfirmBar>();
+    assert_send_sync::<ChipPosition>();
 };
 
 #[cfg(test)]

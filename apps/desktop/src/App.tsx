@@ -4,6 +4,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { backend, errorMessage } from "./lib/backend";
 import { normalizeConfig } from "./lib/defaults";
 import { applyThemeToDocument, subscribeSystemTheme } from "./lib/theme";
+import { cn } from "./lib/cn";
 import {
   APP_VERSION,
   cloneConfig,
@@ -14,6 +15,7 @@ import {
 import { I18nProvider, translate, useI18n, type TranslationKey } from "./i18n";
 import { Sidebar, type SectionId } from "./components/sidebar";
 import { PilotMark } from "./components/pilot-mark";
+import { OnboardingOverlay } from "./components/onboarding";
 import { Button } from "./components/ui";
 import { GeneralPage } from "./pages/general";
 import { VoicePage } from "./pages/voice";
@@ -94,6 +96,7 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
   const [section, setSection] = useState<SectionId>("general");
   const [pendingCheckId, setPendingCheckId] = useState<number | null>(null);
   const checkCounter = useRef(0);
+  const startupCheckDone = useRef(false);
   const [listeningBusy, setListeningBusy] = useState(false);
   const [listeningError, setListeningError] = useState<string | null>(null);
   const [systemTick, setSystemTick] = useState(0);
@@ -115,6 +118,16 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
   useEffect(() => {
     document.title = translate(language, "app.settings");
   }, [language]);
+
+  /* Startup update check: once per app launch when enabled in config. */
+  useEffect(() => {
+    if (startupCheckDone.current) return;
+    startupCheckDone.current = true;
+    if (initialConfig.general.check_updates_on_start) {
+      checkCounter.current += 1;
+      setPendingCheckId(checkCounter.current);
+    }
+  }, [initialConfig]);
 
   /* Persistence: optimistic state + debounced save_config */
   const persist = useCallback(async (target: PilotConfig) => {
@@ -171,6 +184,56 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
     void persist(configRef.current);
   }, [persist]);
 
+  const applyStatus = useCallback((snapshot: StatusSnapshot) => {
+    statusRef.current = snapshot;
+    setStatus(snapshot);
+  }, []);
+
+  /**
+   * First-run consent: persist consent flags immediately (cancelling any
+   * pending debounced save), optionally arm the runtime with set_listening,
+   * and only then reveal the settings shell. Errors propagate to the overlay
+   * so they can be shown inline without dismissing the gate.
+   */
+  const completeOnboarding = useCallback(
+    async (enableListening: boolean) => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
+      pendingRef.current = null;
+
+      const next = cloneConfig(configRef.current);
+      next.general.consent_given = true;
+      next.general.onboarding_completed = true;
+
+      const seq = ++seqRef.current;
+      setSaveState("saving");
+      setSaveError(null);
+      setListeningError(null);
+
+      try {
+        const saved = normalizeConfig(await backend.saveConfig(next));
+        let snapshot: StatusSnapshot | null = null;
+        if (enableListening) {
+          snapshot = await backend.setListening(true);
+        }
+        if (seq !== seqRef.current) return;
+        configRef.current = saved;
+        setConfig(saved);
+        if (snapshot) applyStatus(snapshot);
+        setSaveState("saved");
+      } catch (error) {
+        if (seq === seqRef.current) {
+          setSaveError(errorMessage(error));
+          setSaveState("error");
+        }
+        throw error;
+      }
+    },
+    [applyStatus],
+  );
+
   // Flush a still-pending debounce when the shell unmounts.
   useEffect(
     () => () => {
@@ -187,11 +250,6 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
   );
 
   /* App info, runtime status and shell events */
-  const applyStatus = useCallback((snapshot: StatusSnapshot) => {
-    statusRef.current = snapshot;
-    setStatus(snapshot);
-  }, []);
-
   const handleCheckHandled = useCallback(() => setPendingCheckId(null), []);
 
   useEffect(() => {
@@ -270,29 +328,57 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
     }
   }, [applyStatus]);
 
+  const onboardingOpen = !config.general.consent_given;
+
   return (
     <I18nProvider language={language}>
-      <div className="flex h-full w-full overflow-hidden bg-canvas text-primary">
-        <Sidebar
-          section={section}
-          onNavigate={setSection}
-          status={status}
-          version={appInfo?.version ?? APP_VERSION}
-          listeningBusy={listeningBusy}
-          listeningError={listeningError}
-          onToggleListening={() => void toggleListening()}
-        />
-        <MainArea
-          section={section}
-          config={config}
-          update={update}
-          appInfo={appInfo}
-          pendingCheckId={pendingCheckId}
-          onCheckHandled={handleCheckHandled}
-          saveState={saveState}
-          saveError={saveError}
-          onRetrySave={retrySave}
-        />
+      <div className="relative flex h-full w-full overflow-hidden bg-canvas text-primary">
+        <div
+          className={cn(
+            "flex h-full min-h-0 w-full min-w-0",
+            onboardingOpen && "pointer-events-none select-none",
+          )}
+          inert={onboardingOpen ? true : undefined}
+          aria-hidden={onboardingOpen ? true : undefined}
+          data-testid="app-shell"
+        >
+          <Sidebar
+            section={section}
+            onNavigate={(next) => {
+              if (configRef.current.general.consent_given) setSection(next);
+            }}
+            status={status}
+            version={appInfo?.version ?? APP_VERSION}
+            listeningBusy={listeningBusy}
+            listeningError={listeningError}
+            onToggleListening={() => {
+              if (configRef.current.general.consent_given) void toggleListening();
+            }}
+          />
+          <MainArea
+            section={section}
+            config={config}
+            update={update}
+            appInfo={appInfo}
+            pendingCheckId={pendingCheckId}
+            onCheckHandled={handleCheckHandled}
+            saveState={saveState}
+            saveError={saveError}
+            onRetrySave={retrySave}
+          />
+        </div>
+        {onboardingOpen ? (
+          <OnboardingOverlay
+            language={language}
+            onLanguageChange={(nextLanguage) =>
+              update((draft) => {
+                draft.general.language = nextLanguage;
+              })
+            }
+            onAccept={() => completeOnboarding(true)}
+            onKeepPaused={() => completeOnboarding(false)}
+          />
+        ) : null}
       </div>
     </I18nProvider>
   );

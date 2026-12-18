@@ -6,7 +6,24 @@ import { createDefaultConfig } from "../src/lib/defaults";
 import { README_URL, type PilotConfig } from "../src/lib/types";
 import { clipboardWrites } from "./helpers";
 
-async function renderApp(): Promise<void> {
+interface RenderAppOptions {
+  onboarded?: boolean;
+  checkUpdatesOnStart?: boolean;
+}
+
+async function renderApp(options: RenderAppOptions = {}): Promise<void> {
+  const { onboarded = true, checkUpdatesOnStart } = options;
+  if (onboarded) {
+    // Existing settings tests start from an already-consented fixture so the
+    // first-run onboarding gate does not block them.
+    const fixture = createDefaultConfig();
+    fixture.general.consent_given = true;
+    fixture.general.onboarding_completed = true;
+    if (checkUpdatesOnStart !== undefined) {
+      fixture.general.check_updates_on_start = checkUpdatesOnStart;
+    }
+    await mockBackend.saveConfig(fixture);
+  }
   render(<App />);
   await screen.findByRole("heading", { level: 1, name: "General" });
 }
@@ -29,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.1").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.2").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -278,12 +295,39 @@ describe("Pilot Settings shell", () => {
     // Ollama and fake:demo need no API key.
     fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "ollama" } });
     expect(screen.getByTestId("brain-provider-spec")).toHaveTextContent("ollama:qwen3:8b");
+    expect(screen.getByLabelText("Ollama URL")).toHaveAttribute(
+      "placeholder",
+      "http://127.0.0.1:11434/v1",
+    );
+    expect(screen.getAllByText(/OLLAMA_BASE_URL/).length).toBeGreaterThan(0);
+    fireEvent.change(screen.getByLabelText("Ollama URL"), {
+      target: { value: "http://127.0.0.1:11435/v1" },
+    });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.brain.ollama_url).toBe("http://127.0.0.1:11435/v1");
+    });
+
     fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "fake:demo" } });
     expect(screen.getByTestId("brain-provider-spec")).toHaveTextContent("fake:demo");
     expect(screen.queryByLabelText("Model")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Ollama URL")).not.toBeInTheDocument();
 
     await waitFor(() => {
       expect(lastSaved(saveSpy)?.brain.provider).toBe("fake:demo");
+    });
+
+    // OpenAI-compatible exposes its base URL field (env fallback documented).
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "openai-compatible" } });
+    const baseUrl = screen.getByLabelText("OpenAI-compatible base URL");
+    expect(baseUrl).toHaveValue("");
+    expect(baseUrl).toHaveAttribute("placeholder", "http://127.0.0.1:1234/v1");
+    expect(screen.getAllByText(/PILOT_OPENAI_BASE_URL/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Settings field above/)).toBeInTheDocument();
+    fireEvent.change(baseUrl, { target: { value: "http://127.0.0.1:1234/v1" } });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.brain.openai_compatible_base_url).toBe(
+        "http://127.0.0.1:1234/v1",
+      );
     });
   });
 
@@ -291,6 +335,10 @@ describe("Pilot Settings shell", () => {
     const saveSpy = vi.spyOn(backend, "saveConfig");
     await renderApp();
     navigate("MCP & Tools");
+
+    expect(screen.getByTestId("mcp-endpoint")).toHaveTextContent("http://127.0.0.1:8766/mcp");
+    expect(screen.getAllByText(/tray app/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Authorization: Bearer <token>/).length).toBeGreaterThan(0);
 
     const snippet = screen.getByTestId("mcp-snippet");
     expect(snippet).toHaveTextContent("claude mcp add pilot -- pilot mcp");
@@ -364,6 +412,67 @@ describe("Pilot Settings shell", () => {
     await waitFor(() => {
       expect(lastSaved(saveSpy)?.mcp.allow_drive).toBe(true);
     });
+  });
+
+  it("builds HTTP MCP snippets with placeholder, configured port and revealed token", async () => {
+    const saveSpy = vi.spyOn(backend, "saveConfig");
+    await renderApp();
+    navigate("MCP & Tools");
+
+    fireEvent.click(screen.getByRole("button", { name: "HTTP" }));
+    expect(screen.getByRole("button", { name: "HTTP" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("mcp-endpoint")).toHaveTextContent("http://127.0.0.1:8766/mcp");
+    expect(screen.getByTestId("mcp-snippet")).toHaveTextContent(
+      'claude mcp add --transport http pilot http://127.0.0.1:8766/mcp --header "Authorization: Bearer <token>"',
+    );
+    expect(screen.getByText(/uses <token> as a placeholder/)).toBeInTheDocument();
+
+    // Port changes are substituted into the endpoint and snippet.
+    fireEvent.change(screen.getByLabelText("Server port"), { target: { value: "9100" } });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.mcp.port).toBe(9100);
+    });
+    expect(screen.getByTestId("mcp-endpoint")).toHaveTextContent("http://127.0.0.1:9100/mcp");
+    expect(screen.getByTestId("mcp-snippet")).toHaveTextContent("http://127.0.0.1:9100/mcp");
+
+    // Codex/Cursor HTTP JSON shape.
+    fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
+    expect(JSON.parse(screen.getByTestId("mcp-snippet").textContent ?? "{}")).toEqual({
+      url: "http://127.0.0.1:9100/mcp",
+      headers: { Authorization: "Bearer <token>" },
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Cursor" }));
+    expect(JSON.parse(screen.getByTestId("mcp-snippet").textContent ?? "{}")).toEqual({
+      url: "http://127.0.0.1:9100/mcp",
+      headers: { Authorization: "Bearer <token>" },
+    });
+
+    // Generating a token substitutes it into every HTTP snippet.
+    fireEvent.click(screen.getByRole("button", { name: "Generate token" }));
+    expect(await screen.findByText("Token configured")).toBeInTheDocument();
+    const tokenInput = (await screen.findByLabelText("Access token")) as HTMLInputElement;
+    const token = tokenInput.value;
+    expect(token).toMatch(/^pilot_[0-9a-f]{48}$/);
+    expect(JSON.parse(screen.getByTestId("mcp-snippet").textContent ?? "{}")).toEqual({
+      url: "http://127.0.0.1:9100/mcp",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(screen.queryByText(/uses <token> as a placeholder/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
+    expect(screen.getByTestId("mcp-snippet").textContent).toBe(
+      `claude mcp add --transport http pilot http://127.0.0.1:9100/mcp --header "Authorization: Bearer ${token}"`,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Copy snippet" }));
+    await waitFor(() => {
+      expect(clipboardWrites).toContain(
+        `claude mcp add --transport http pilot http://127.0.0.1:9100/mcp --header "Authorization: Bearer ${token}"`,
+      );
+    });
+
+    // Stdio snippets remain available and unchanged.
+    fireEvent.click(screen.getByRole("button", { name: "Stdio" }));
+    expect(screen.getByTestId("mcp-snippet")).toHaveTextContent("claude mcp add pilot -- pilot mcp");
   });
 
   it("updates theme, accent and overlay preview attributes immediately", async () => {
@@ -456,8 +565,9 @@ describe("Pilot Settings shell", () => {
   });
 
   it("checks for updates and runs the install flow", async () => {
-    await renderApp();
+    await renderApp({ checkUpdatesOnStart: false });
 
+    expect(screen.getByText(/Run a check to see whether/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
     expect(await screen.findByText("Update available: Pilot 0.3.0")).toBeInTheDocument();
     expect(screen.getByText("Release notes")).toBeInTheDocument();
@@ -490,8 +600,36 @@ describe("Pilot Settings shell", () => {
     });
   });
 
-  it("reacts to the tray Check for Updates event by opening General and checking", async () => {
+  it("checks for updates once on startup when enabled", async () => {
+    const checkSpy = vi.spyOn(backend, "checkUpdate");
     await renderApp();
+
+    expect(await screen.findByText("Update available: Pilot 0.3.0")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // Interacting with settings must not trigger another startup check.
+    fireEvent.click(screen.getByRole("radio", { name: /Čeština/ }));
+    await waitFor(() => {
+      expect(screen.getByTestId("save-state")).toHaveAttribute("data-state", "saved");
+    });
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the startup update check when disabled", async () => {
+    const checkSpy = vi.spyOn(backend, "checkUpdate");
+    await renderApp({ checkUpdatesOnStart: false });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    });
+    expect(checkSpy).not.toHaveBeenCalled();
+    expect(screen.getByText(/Run a check to see whether/)).toBeInTheDocument();
+  });
+
+  it("reacts to the tray Check for Updates event by opening General and checking", async () => {
+    await renderApp({ checkUpdatesOnStart: false });
     navigate("Voice");
     expect(screen.getByRole("heading", { level: 1, name: "Voice" })).toBeInTheDocument();
 

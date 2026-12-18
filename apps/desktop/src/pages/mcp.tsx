@@ -28,8 +28,11 @@ import {
 import type { PageProps } from "./general";
 
 type SnippetTab = "claude" | "codex" | "cursor";
+type SnippetTransport = "stdio" | "http";
 
 const SNIPPET_TABS: SnippetTab[] = ["claude", "codex", "cursor"];
+const SNIPPET_TRANSPORTS: SnippetTransport[] = ["stdio", "http"];
+const HTTP_TOKEN_PLACEHOLDER = "<token>";
 
 const MCP_TOOLS = [
   "pilot_run_task",
@@ -52,7 +55,23 @@ function generateToken(): string {
   return `pilot_${hex}`;
 }
 
-function buildSnippet(tab: SnippetTab, allowDrive: boolean): string {
+function buildSnippet(
+  tab: SnippetTab,
+  allowDrive: boolean,
+  transport: SnippetTransport,
+  endpoint: string,
+  token: string,
+): string {
+  if (transport === "http") {
+    if (tab === "claude") {
+      return `claude mcp add --transport http pilot ${endpoint} --header "Authorization: Bearer ${token}"`;
+    }
+    return JSON.stringify({
+      url: endpoint,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
   const args = allowDrive ? ["mcp", "--allow-drive"] : ["mcp"];
   switch (tab) {
     case "claude":
@@ -83,6 +102,7 @@ export function McpPage({ config, update }: PageProps) {
   const { t } = useI18n();
   const mcp = config.mcp;
   const [tab, setTab] = useState<SnippetTab>("claude");
+  const [transport, setTransport] = useState<SnippetTransport>("stdio");
   const tabBaseId = useId();
   const [tokenExists, setTokenExists] = useState<boolean | null>(null);
   const [token, setToken] = useState<string | null>(null);
@@ -154,13 +174,21 @@ export function McpPage({ config, update }: PageProps) {
   };
 
   const portInvalid = mcp.port < 1024 || mcp.port > 65535;
-  const snippet = buildSnippet(tab, mcp.allow_drive);
+  const endpoint = `http://127.0.0.1:${mcp.port}/mcp`;
+  const snippetToken = token ?? HTTP_TOKEN_PLACEHOLDER;
+  const snippet = buildSnippet(tab, mcp.allow_drive, transport, endpoint, snippetToken);
   const hintKey =
     tab === "claude"
-      ? "mcp.snippets.claudeHint"
+      ? transport === "http"
+        ? "mcp.snippets.claudeHttpHint"
+        : "mcp.snippets.claudeHint"
       : tab === "codex"
-        ? "mcp.snippets.codexHint"
-        : "mcp.snippets.cursorHint";
+        ? transport === "http"
+          ? "mcp.snippets.codexHttpHint"
+          : "mcp.snippets.codexHint"
+        : transport === "http"
+          ? "mcp.snippets.cursorHttpHint"
+          : "mcp.snippets.cursorHint";
 
   return (
     <div className="space-y-5">
@@ -211,6 +239,19 @@ export function McpPage({ config, update }: PageProps) {
                 </p>
               ) : null}
             </Field>
+          </div>
+
+          <div className="py-3.5">
+            <p className="text-[13px] text-secondary">
+              {t("mcp.endpoint.label")}:{" "}
+              <code
+                data-testid="mcp-endpoint"
+                className="rounded-md border border-line-strong bg-input px-1.5 py-0.5 font-mono text-[12.5px] text-primary"
+              >
+                {endpoint}
+              </code>
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-muted">{t("mcp.endpoint.note")}</p>
           </div>
 
           <div className="py-3.5">
@@ -319,6 +360,41 @@ export function McpPage({ config, update }: PageProps) {
         title={t("mcp.snippets.title")}
         description={t("mcp.snippets.description")}
       >
+        <div className="mb-3.5 flex flex-wrap items-center gap-3">
+          <span className="text-[13px] text-secondary">
+            {t("mcp.snippets.transportLabel")}
+          </span>
+          <div
+            role="group"
+            aria-label={t("mcp.snippets.transportLabel")}
+            className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-line bg-input p-1"
+          >
+            {SNIPPET_TRANSPORTS.map((option) => {
+              const active = transport === option;
+              const label =
+                option === "stdio"
+                  ? t("mcp.snippets.transportStdio")
+                  : t("mcp.snippets.transportHttp");
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setTransport(option)}
+                  className={cn(
+                    "inline-flex h-8 items-center rounded-lg px-3 text-[13px] font-medium transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
+                    active
+                      ? "bg-accent-soft text-accent shadow-[inset_0_0_0_1px_var(--pilot-accent-border)]"
+                      : "text-muted hover:bg-hover hover:text-primary",
+                  )}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <div
           role="tablist"
           aria-label={t("mcp.snippets.tabsLabel")}
@@ -374,8 +450,17 @@ export function McpPage({ config, update }: PageProps) {
           <pre className="pilot-code pilot-scroll overflow-auto rounded-xl p-4 font-mono text-[12.5px] leading-relaxed text-secondary">
             <code data-testid="mcp-snippet">{snippet}</code>
           </pre>
-          <p className="mt-2.5 text-xs leading-relaxed text-muted">{t("mcp.snippets.drive")}</p>
-          <p className="mt-1 text-xs leading-relaxed text-muted">{t("mcp.snippets.requiresBrain")}</p>
+          <p className="mt-2.5 text-xs leading-relaxed text-muted">
+            {transport === "stdio" ? t("mcp.snippets.drive") : t("mcp.snippets.driveHttp")}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-muted">
+            {transport === "stdio" ? t("mcp.snippets.requiresBrain") : t("mcp.snippets.requiresTray")}
+          </p>
+          {transport === "http" && token === null ? (
+            <p className="mt-1 text-xs leading-relaxed text-warning">
+              {t("mcp.snippets.tokenPlaceholderNote")}
+            </p>
+          ) : null}
         </div>
       </SettingsCard>
 

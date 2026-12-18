@@ -13,6 +13,22 @@ pub const FRAME_THICKNESS: i32 = 16;
 /// Animation timer interval (about 30 fps).
 #[allow(dead_code)]
 pub const FRAME_TICK_MS: u32 = 33;
+/// Lowest allowed control-frame opacity multiplier.
+pub(crate) const FRAME_OPACITY_MIN: f32 = 0.2;
+/// Highest allowed control-frame opacity multiplier.
+pub(crate) const FRAME_OPACITY_MAX: f32 = 1.0;
+/// Default control-frame opacity multiplier.
+pub(crate) const FRAME_OPACITY_DEFAULT: f32 = 0.85;
+
+/// Clamp a requested control-frame opacity to `0.2..=1.0`. Non-finite values
+/// fall back to the default.
+pub(crate) fn clamp_frame_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(FRAME_OPACITY_MIN, FRAME_OPACITY_MAX)
+    } else {
+        FRAME_OPACITY_DEFAULT
+    }
+}
 
 /// Visual state of the control frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +297,22 @@ mod tests {
         assert_eq!(edge_color(guide, f32::NAN), edge_color(guide, 0.0));
         assert_eq!(edge_color(guide, 2.0), edge_color(guide, 1.0));
         assert_eq!(edge_color(guide, -1.0), edge_color(guide, 0.0));
+    }
+
+    #[test]
+    fn frame_opacity_clamps_to_valid_range() {
+        assert!((clamp_frame_opacity(0.5) - 0.5).abs() < 1e-6);
+        assert!((clamp_frame_opacity(0.85) - 0.85).abs() < 1e-6);
+        assert_eq!(clamp_frame_opacity(0.0), FRAME_OPACITY_MIN);
+        assert_eq!(clamp_frame_opacity(-3.0), FRAME_OPACITY_MIN);
+        assert_eq!(clamp_frame_opacity(0.19), FRAME_OPACITY_MIN);
+        assert_eq!(clamp_frame_opacity(1.0), FRAME_OPACITY_MAX);
+        assert_eq!(clamp_frame_opacity(5.0), FRAME_OPACITY_MAX);
+        assert_eq!(clamp_frame_opacity(f32::NAN), FRAME_OPACITY_DEFAULT);
+        assert_eq!(clamp_frame_opacity(f32::INFINITY), FRAME_OPACITY_DEFAULT);
+        assert_eq!(clamp_frame_opacity(f32::NEG_INFINITY), FRAME_OPACITY_DEFAULT);
+        // The default itself is inside the allowed range.
+        assert!((FRAME_OPACITY_MIN..=FRAME_OPACITY_MAX).contains(&FRAME_OPACITY_DEFAULT));
     }
 
     #[test]

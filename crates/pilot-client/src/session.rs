@@ -63,6 +63,329 @@ async fn recv_msg(
     }
 }
 
+/// Capture frames according to the client config: test frames win so tests
+/// never touch the real desktop, otherwise `capture_screens` takes a fresh
+/// screenshot. Returns `None` when vision is off or capture failed.
+fn capture_frames(cfg: &ClientConfig, presenter: &mut dyn Presenter) -> Option<Vec<FrameImage>> {
+    if let Some(frames) = cfg.test_frames.clone() {
+        return Some(frames);
+    }
+    if !cfg.capture_screens {
+        return None;
+    }
+    match pilot_capture::capture_primary_jpeg(70) {
+        Ok(capture) => {
+            use base64::Engine as _;
+            presenter.log(
+                "info",
+                &format!("Snímek obrazovky: {}x{}", capture.width, capture.height),
+            );
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&capture.jpeg);
+            Some(vec![FrameImage {
+                monitor: capture.monitor,
+                monitors: capture.monitors,
+                width: capture.width,
+                height: capture.height,
+                mime: "image/jpeg".to_string(),
+                data_base64,
+            }])
+        }
+        Err(error) => {
+            presenter.log(
+                "warn",
+                &format!("Snímek obrazovky se nepodařilo zachytit: {error}"),
+            );
+            None
+        }
+    }
+}
+
+async fn send_elements(
+    socket: &mut Socket,
+    session: &str,
+    executor: &mut dyn Executor,
+) -> Result<(), ClientError> {
+    let elements = executor.snapshot_elements();
+    let secure_focus = executor.secure_focus();
+    send_msg(
+        socket,
+        &ClientToBrain::Elements {
+            session: session.to_string(),
+            elements,
+            secure_focus,
+        },
+    )
+    .await
+}
+
+/// Persistent client session: one WebSocket connection and one brain session
+/// reused across multiple `run_text` calls (turns).
+pub struct ClientSession {
+    socket: Socket,
+    session: String,
+}
+
+impl ClientSession {
+    /// Connect to the brain and create one session (handshake logs are emitted
+    /// once here, not per task).
+    pub async fn connect(
+        cfg: &ClientConfig,
+        _executor: &mut dyn Executor,
+        presenter: &mut dyn Presenter,
+        _confirmer: &dyn Confirmer,
+    ) -> Result<Self, ClientError> {
+        // 1. Connect to the brain WebSocket.
+        let (mut socket, _response) =
+            match tokio::time::timeout(cfg.run_timeout, connect_async(cfg.brain_url.as_str()))
+                .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    return Err(ClientError::Connect {
+                        url: cfg.brain_url.clone(),
+                        message: err.to_string(),
+                    })
+                }
+                Err(_) => return Err(ClientError::Timeout(cfg.run_timeout)),
+            };
+
+        // 2. Create the session.
+        let create = ClientToBrain::SessionCreate(SessionCreate {
+            protocol: PROTOCOL_VERSION,
+            client: cfg.client_name.clone(),
+            platform: cfg.platform,
+            mode: cfg.mode,
+            private_app: cfg.private_app.clone(),
+            language: cfg.language.clone(),
+            autonomy: cfg.autonomy.clone(),
+            app_notes: cfg.app_notes.clone(),
+            active_app: cfg.active_app.clone(),
+        });
+        send_msg(&mut socket, &create).await?;
+
+        // 3. Wait for SessionCreated (handling Log/State that arrive first).
+        let session = loop {
+            match recv_msg(&mut socket, cfg.run_timeout).await? {
+                None => {
+                    return Err(ClientError::Transport(
+                        "spojení s mozkem se uzavřelo před vytvořením relace".into(),
+                    ))
+                }
+                Some(BrainToClient::SessionCreated(created)) => {
+                    if created.protocol != PROTOCOL_VERSION {
+                        return Err(ClientError::Protocol(format!(
+                            "mozek používá protokol {}, klient očekává {}",
+                            created.protocol, PROTOCOL_VERSION
+                        )));
+                    }
+                    let provider = created.provider.unwrap_or_else(|| "neuvedeno".to_string());
+                    presenter.log(
+                        "info",
+                        &format!("Připojeno k mozku {} ({provider})", created.brain),
+                    );
+                    if !created.hosted_services.is_empty() {
+                        presenter.log(
+                            "info",
+                            &format!(
+                                "Služby, které uvidí data: {}",
+                                created.hosted_services.join(", ")
+                            ),
+                        );
+                    }
+                    break created.session;
+                }
+                Some(BrainToClient::Log { level, message, .. }) => {
+                    presenter.log(&level, &message);
+                }
+                Some(BrainToClient::State { state, .. }) => {
+                    presenter.state(&state);
+                }
+                Some(other) => {
+                    return Err(ClientError::Protocol(format!(
+                        "očekávána zpráva session_created, přišlo: {other:?}"
+                    )))
+                }
+            }
+        };
+
+        Ok(Self { socket, session })
+    }
+
+    /// Brain session id created during [`ClientSession::connect`].
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// Run one task on the persistent session: send fresh frames/elements and
+    /// the user text, execute commands, report their results and fresh UI
+    /// after each command batch, and wait for the terminal TaskUpdate.
+    pub async fn run_text(
+        &mut self,
+        text: &str,
+        cfg: &ClientConfig,
+        executor: &mut dyn Executor,
+        presenter: &mut dyn Presenter,
+        confirmer: &dyn Confirmer,
+    ) -> Result<TaskOutcome, ClientError> {
+        let session = self.session.clone();
+        let socket = &mut self.socket;
+
+        // Optionally attach screenshot(s) for vision before the task.
+        if let Some(frames) = capture_frames(cfg, presenter) {
+            send_msg(
+                socket,
+                &ClientToBrain::Frames {
+                    session: session.clone(),
+                    frames,
+                },
+            )
+            .await?;
+        }
+
+        // Always send the (possibly empty) element table and secure-focus flag,
+        // then the user text.
+        send_elements(socket, &session, executor).await?;
+        send_msg(
+            socket,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: text.to_string(),
+                active_app: cfg.active_app.clone(),
+                app_notes: cfg.app_notes.clone(),
+                autonomy: cfg.autonomy.clone(),
+            },
+        )
+        .await?;
+
+        // Process brain messages until a terminal TaskUpdate or error.
+        loop {
+            let msg = match recv_msg(socket, cfg.run_timeout).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => {
+                    return Err(ClientError::Transport(
+                        "spojení s mozkem se uzavřelo před dokončením úkolu".into(),
+                    ))
+                }
+                Err(ClientError::Timeout(_)) => {
+                    let stop = ClientToBrain::Stop {
+                        session: session.clone(),
+                    };
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        send_msg(socket, &stop),
+                    )
+                    .await;
+                    return Err(ClientError::Timeout(cfg.run_timeout));
+                }
+                Err(err) => return Err(err),
+            };
+
+            match msg {
+                BrainToClient::Speech { text, kind, .. } => presenter.speech(&text, kind),
+                BrainToClient::Commands {
+                    task_id, commands, ..
+                } => {
+                    let had_commands = !commands.is_empty();
+                    for line in commands {
+                        let (ok, outcome) = match parse_line(&line.line) {
+                            Ok(command) => match executor.execute(&command, &line.line) {
+                                Ok(outcome) => {
+                                    presenter.log("info", &outcome);
+                                    (true, outcome)
+                                }
+                                Err(err) => {
+                                    presenter.log("error", &format!("{}: {err}", line.line));
+                                    (false, err)
+                                }
+                            },
+                            Err(err) => {
+                                let message =
+                                    format!("neplatný příkaz {}: {err}", line.line);
+                                presenter.log("error", &message);
+                                (false, message)
+                            }
+                        };
+                        send_msg(
+                            socket,
+                            &ClientToBrain::CommandResult {
+                                session: session.clone(),
+                                task_id: task_id.clone(),
+                                cmd_id: line.id,
+                                ok,
+                                outcome,
+                            },
+                        )
+                        .await?;
+                    }
+                    // After the batch, let the brain observe fresh UI when
+                    // vision/frames are enabled: frames first, then elements.
+                    if had_commands && (cfg.capture_screens || cfg.test_frames.is_some()) {
+                        if let Some(frames) = capture_frames(cfg, presenter) {
+                            send_msg(
+                                socket,
+                                &ClientToBrain::Frames {
+                                    session: session.clone(),
+                                    frames,
+                                },
+                            )
+                            .await?;
+                        }
+                        send_elements(socket, &session, executor).await?;
+                    }
+                }
+                BrainToClient::ConfirmationRequest {
+                    confirm_id,
+                    summary,
+                    risk,
+                    ..
+                } => {
+                    let approved = confirmer.confirm_async(&summary, risk).await;
+                    send_msg(
+                        socket,
+                        &ClientToBrain::ConfirmationReply {
+                            session: session.clone(),
+                            confirm_id,
+                            approved,
+                        },
+                    )
+                    .await?;
+                    let message = if approved {
+                        format!("Potvrzeno: {summary}")
+                    } else {
+                        format!("Zamítnuto: {summary}")
+                    };
+                    presenter.log("info", &message);
+                }
+                BrainToClient::TaskUpdate {
+                    task_id,
+                    status,
+                    summary,
+                    ..
+                } => match status {
+                    TaskStatus::Done | TaskStatus::Cancelled => {
+                        return Ok(TaskOutcome {
+                            task_id,
+                            status,
+                            summary,
+                        });
+                    }
+                    TaskStatus::Failed => return Err(ClientError::TaskFailed(summary)),
+                    TaskStatus::Running => presenter.state("running"),
+                    TaskStatus::WaitingConfirmation => {
+                        presenter.state("waiting_confirmation")
+                    }
+                },
+                BrainToClient::State { state, .. } => presenter.state(&state),
+                BrainToClient::Log { level, message, .. } => presenter.log(&level, &message),
+                BrainToClient::Error { code, message, .. } => {
+                    return Err(ClientError::Brain { code, message })
+                }
+                BrainToClient::SessionCreated(_) => {}
+            }
+        }
+    }
+}
+
 /// Connect to the brain, create a session, run one text task and return when
 /// the brain reports the task as done, cancelled or failed.
 pub async fn run_text(
@@ -72,229 +395,10 @@ pub async fn run_text(
     presenter: &mut dyn Presenter,
     confirmer: &dyn Confirmer,
 ) -> Result<TaskOutcome, ClientError> {
-    // 1. Connect to the brain WebSocket.
-    let (mut socket, _response) =
-        match tokio::time::timeout(cfg.run_timeout, connect_async(cfg.brain_url.as_str())).await {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                return Err(ClientError::Connect {
-                    url: cfg.brain_url.clone(),
-                    message: err.to_string(),
-                })
-            }
-            Err(_) => return Err(ClientError::Timeout(cfg.run_timeout)),
-        };
-
-    // 2. Create the session.
-    let create = ClientToBrain::SessionCreate(SessionCreate {
-        protocol: PROTOCOL_VERSION,
-        client: cfg.client_name.clone(),
-        platform: cfg.platform,
-        mode: cfg.mode,
-        private_app: cfg.private_app.clone(),
-        language: cfg.language.clone(),
-        autonomy: cfg.autonomy.clone(),
-    });
-    send_msg(&mut socket, &create).await?;
-
-    // 3. Wait for SessionCreated (handling Log/State that arrive first).
-    let session = loop {
-        match recv_msg(&mut socket, cfg.run_timeout).await? {
-            None => {
-                return Err(ClientError::Transport(
-                    "spojení s mozkem se uzavřelo před vytvořením relace".into(),
-                ))
-            }
-            Some(BrainToClient::SessionCreated(created)) => {
-                if created.protocol != PROTOCOL_VERSION {
-                    return Err(ClientError::Protocol(format!(
-                        "mozek používá protokol {}, klient očekává {}",
-                        created.protocol, PROTOCOL_VERSION
-                    )));
-                }
-                let provider = created.provider.unwrap_or_else(|| "neuvedeno".to_string());
-                presenter.log(
-                    "info",
-                    &format!("Připojeno k mozku {} ({provider})", created.brain),
-                );
-                if !created.hosted_services.is_empty() {
-                    presenter.log(
-                        "info",
-                        &format!(
-                            "Služby, které uvidí data: {}",
-                            created.hosted_services.join(", ")
-                        ),
-                    );
-                }
-                break created.session;
-            }
-            Some(BrainToClient::Log { level, message, .. }) => {
-                presenter.log(&level, &message);
-            }
-            Some(BrainToClient::State { state, .. }) => {
-                presenter.state(&state);
-            }
-            Some(other) => {
-                return Err(ClientError::Protocol(format!(
-                    "očekávána zpráva session_created, přišlo: {other:?}"
-                )))
-            }
-        }
-    };
-
-    // 3b. Optionally attach screenshot(s) for vision. Test frames take
-    // precedence so tests never touch the real desktop.
-    let frames = if let Some(frames) = cfg.test_frames.clone() {
-        Some(frames)
-    } else if cfg.capture_screens {
-        match pilot_capture::capture_primary_jpeg(70) {
-            Ok(capture) => {
-                use base64::Engine as _;
-                presenter.log(
-                    "info",
-                    &format!("Snímek obrazovky: {}x{}", capture.width, capture.height),
-                );
-                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&capture.jpeg);
-                Some(vec![FrameImage {
-                    monitor: capture.monitor,
-                    monitors: capture.monitors,
-                    width: capture.width,
-                    height: capture.height,
-                    mime: "image/jpeg".to_string(),
-                    data_base64,
-                }])
-            }
-            Err(error) => {
-                presenter.log(
-                    "warn",
-                    &format!("Snímek obrazovky se nepodařilo zachytit: {error}"),
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(frames) = frames {
-        send_msg(
-            &mut socket,
-            &ClientToBrain::Frames {
-                session: session.clone(),
-                frames,
-            },
-        )
-        .await?;
-    }
-
-    // 4. Always send the (possibly empty) element table and secure-focus flag,
-    // then the user text.
-    let elements = executor.snapshot_elements();
-    let secure_focus = executor.secure_focus();
-    send_msg(
-        &mut socket,
-        &ClientToBrain::Elements {
-            session: session.clone(),
-            elements,
-            secure_focus,
-        },
-    )
-    .await?;
-    send_msg(
-        &mut socket,
-        &ClientToBrain::UserText {
-            session: session.clone(),
-            text: text.to_string(),
-        },
-    )
-    .await?;
-
-    // 5. Process brain messages until a terminal TaskUpdate or error.
-    loop {
-        let msg = match recv_msg(&mut socket, cfg.run_timeout).await {
-            Ok(Some(msg)) => msg,
-            Ok(None) => {
-                return Err(ClientError::Transport(
-                    "spojení s mozkem se uzavřelo před dokončením úkolu".into(),
-                ))
-            }
-            Err(ClientError::Timeout(_)) => {
-                let stop = ClientToBrain::Stop {
-                    session: session.clone(),
-                };
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(250), send_msg(&mut socket, &stop))
-                        .await;
-                return Err(ClientError::Timeout(cfg.run_timeout));
-            }
-            Err(err) => return Err(err),
-        };
-
-        match msg {
-            BrainToClient::Speech { text, kind, .. } => presenter.speech(&text, kind),
-            BrainToClient::Commands { commands, .. } => {
-                for line in commands {
-                    match parse_line(&line.line) {
-                        Ok(command) => match executor.execute(&command, &line.line) {
-                            Ok(outcome) => presenter.log("info", &outcome),
-                            Err(err) => {
-                                presenter.log("error", &format!("{}: {err}", line.line));
-                            }
-                        },
-                        Err(err) => {
-                            presenter
-                                .log("error", &format!("neplatný příkaz {}: {err}", line.line));
-                        }
-                    }
-                }
-            }
-            BrainToClient::ConfirmationRequest {
-                confirm_id,
-                summary,
-                risk,
-                ..
-            } => {
-                let approved = confirmer.confirm_async(&summary, risk).await;
-                send_msg(
-                    &mut socket,
-                    &ClientToBrain::ConfirmationReply {
-                        session: session.clone(),
-                        confirm_id,
-                        approved,
-                    },
-                )
-                .await?;
-                let message = if approved {
-                    format!("Potvrzeno: {summary}")
-                } else {
-                    format!("Zamítnuto: {summary}")
-                };
-                presenter.log("info", &message);
-            }
-            BrainToClient::TaskUpdate {
-                task_id,
-                status,
-                summary,
-                ..
-            } => match status {
-                TaskStatus::Done | TaskStatus::Cancelled => {
-                    return Ok(TaskOutcome {
-                        task_id,
-                        status,
-                        summary,
-                    });
-                }
-                TaskStatus::Failed => return Err(ClientError::TaskFailed(summary)),
-                TaskStatus::Running => presenter.state("running"),
-                TaskStatus::WaitingConfirmation => presenter.state("waiting_confirmation"),
-            },
-            BrainToClient::State { state, .. } => presenter.state(&state),
-            BrainToClient::Log { level, message, .. } => presenter.log(&level, &message),
-            BrainToClient::Error { code, message, .. } => {
-                return Err(ClientError::Brain { code, message })
-            }
-            BrainToClient::SessionCreated(_) => {}
-        }
-    }
+    let mut session = ClientSession::connect(cfg, executor, presenter, confirmer).await?;
+    session
+        .run_text(text, cfg, executor, presenter, confirmer)
+        .await
 }
 
 #[cfg(test)]
@@ -304,7 +408,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use pilot_protocol::{
-        CommandLine, ElementInfo, Mode, Platform, RiskLevel, SessionCreated, SpeechKind,
+        AppNoteEntry, CommandLine, ElementInfo, Mode, Platform, RiskLevel, SessionCreated,
+        SpeechKind,
     };
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -410,6 +515,15 @@ mod tests {
                 .iter()
                 .any(|(l, m)| l == level && m.contains(needle))
         }
+
+        fn log_count(&self, level: &str, needle: &str) -> usize {
+            self.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(l, m)| l == level && m.contains(needle))
+                .count()
+        }
     }
 
     impl Presenter for Recorder {
@@ -456,6 +570,8 @@ mod tests {
                     assert!(create.private_app.is_none());
                     assert_eq!(create.language.as_deref(), Some("cs"));
                     assert!(create.autonomy.is_none());
+                    assert!(create.app_notes.is_empty());
+                    assert!(create.active_app.is_none());
                 }
                 other => panic!("expected SessionCreate, got {other:?}"),
             }
@@ -496,9 +612,18 @@ mod tests {
             }
 
             match recv_client(&mut ws).await {
-                ClientToBrain::UserText { session, text } => {
+                ClientToBrain::UserText {
+                    session,
+                    text,
+                    active_app,
+                    app_notes,
+                    autonomy,
+                } => {
                     assert_eq!(session, "s1");
                     assert_eq!(text, "klikni na Uložit");
+                    assert!(active_app.is_none());
+                    assert!(app_notes.is_empty());
+                    assert!(autonomy.is_none());
                 }
                 other => panic!("expected UserText, got {other:?}"),
             }
@@ -531,6 +656,29 @@ mod tests {
                 },
             )
             .await;
+
+            // The client reports each executed command back to the brain.
+            for (expected_id, expected_outcome) in [
+                ("c1", "[fake] click 10 20"),
+                ("c2", "[fake] scroll 1 2 0 3"),
+            ] {
+                match recv_client(&mut ws).await {
+                    ClientToBrain::CommandResult {
+                        session,
+                        task_id,
+                        cmd_id,
+                        ok,
+                        outcome,
+                    } => {
+                        assert_eq!(session, "s1");
+                        assert_eq!(task_id, "t1");
+                        assert_eq!(cmd_id, expected_id);
+                        assert!(ok);
+                        assert_eq!(outcome, expected_outcome);
+                    }
+                    other => panic!("expected CommandResult, got {other:?}"),
+                }
+            }
 
             send_brain(
                 &mut ws,
@@ -635,6 +783,22 @@ mod tests {
                 },
             )
             .await;
+            match recv_client(&mut ws).await {
+                ClientToBrain::CommandResult {
+                    session,
+                    task_id,
+                    cmd_id,
+                    ok,
+                    outcome,
+                } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(task_id, "t1");
+                    assert_eq!(cmd_id, "c1");
+                    assert!(ok);
+                    assert_eq!(outcome, "[dry-run] click 10 20");
+                }
+                other => panic!("expected CommandResult, got {other:?}"),
+            }
             send_brain(
                 &mut ws,
                 BrainToClient::TaskUpdate {
@@ -899,6 +1063,38 @@ mod tests {
                 },
             )
             .await;
+            match recv_client(&mut ws).await {
+                ClientToBrain::CommandResult {
+                    cmd_id,
+                    ok,
+                    outcome,
+                    ..
+                } => {
+                    assert_eq!(cmd_id, "c1");
+                    assert!(!ok);
+                    assert!(
+                        outcome.contains("neplatný příkaz") && outcome.contains("fly 1 2"),
+                        "{outcome}"
+                    );
+                }
+                other => panic!("expected CommandResult for parse error, got {other:?}"),
+            }
+            match recv_client(&mut ws).await {
+                ClientToBrain::CommandResult {
+                    cmd_id,
+                    ok,
+                    outcome,
+                    ..
+                } => {
+                    assert_eq!(cmd_id, "c2");
+                    assert!(!ok);
+                    assert!(
+                        outcome.contains("Guide"),
+                        "executor error must be reported: {outcome}"
+                    );
+                }
+                other => panic!("expected CommandResult for executor error, got {other:?}"),
+            }
             send_brain(
                 &mut ws,
                 BrainToClient::TaskUpdate {
@@ -1420,6 +1616,478 @@ mod tests {
             other => panic!("expected TaskFailed, got {other:?}"),
         }
 
+        mock.finish().await;
+    }
+
+    fn test_frame(data: &str) -> FrameImage {
+        FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 64,
+            height: 32,
+            mime: "image/jpeg".into(),
+            data_base64: data.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_session_runs_two_tasks_on_one_connection_and_session() {
+        let frame = test_frame("AAAA");
+        let mock_frame = frame.clone();
+        let mock = MockBrain::start(move |mut ws| async move {
+            match recv_client(&mut ws).await {
+                ClientToBrain::SessionCreate(_) => {}
+                other => panic!("expected SessionCreate, got {other:?}"),
+            }
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+
+            for (index, (expected_text, summary)) in
+                [("prvni", "Jedna"), ("druhy", "Dva")].into_iter().enumerate()
+            {
+                match recv_client(&mut ws).await {
+                    ClientToBrain::Frames { session, frames } => {
+                        assert_eq!(session, "s1");
+                        assert_eq!(frames, vec![mock_frame.clone()]);
+                    }
+                    other => panic!("expected Frames on task {index}, got {other:?}"),
+                }
+                match recv_client(&mut ws).await {
+                    ClientToBrain::Elements { session, .. } => assert_eq!(session, "s1"),
+                    other => panic!("expected Elements on task {index}, got {other:?}"),
+                }
+                match recv_client(&mut ws).await {
+                    ClientToBrain::UserText {
+                        session,
+                        text,
+                        active_app,
+                        app_notes,
+                        autonomy,
+                    } => {
+                        assert_eq!(session, "s1");
+                        assert_eq!(text, expected_text);
+                        assert!(active_app.is_none());
+                        assert!(app_notes.is_empty());
+                        assert!(autonomy.is_none());
+                    }
+                    other => panic!("expected UserText on task {index}, got {other:?}"),
+                }
+                send_brain(
+                    &mut ws,
+                    BrainToClient::TaskUpdate {
+                        session: "s1".into(),
+                        task_id: format!("t{}", index + 1),
+                        status: TaskStatus::Done,
+                        summary: summary.into(),
+                    },
+                )
+                .await;
+            }
+            // If the client opened a new connection or sent another
+            // session_create, the mock script would not complete cleanly.
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        cfg.test_frames = Some(vec![frame]);
+        let mut executor =
+            FakeExecutor::new(Mode::Drive).with_elements(vec![ElementInfo::new(1, "Save")]);
+        let mut presenter = Recorder::default();
+
+        let mut session = ClientSession::connect(&cfg, &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect("connect failed");
+        assert_eq!(session.session_id(), "s1");
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.run_text("prvni", &cfg, &mut executor, &mut presenter, &DenyConfirmer),
+        )
+        .await
+        .expect("first run_text timed out")
+        .expect("first run_text failed");
+        assert_eq!(
+            first,
+            TaskOutcome {
+                task_id: "t1".into(),
+                status: TaskStatus::Done,
+                summary: "Jedna".into(),
+            }
+        );
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.run_text("druhy", &cfg, &mut executor, &mut presenter, &DenyConfirmer),
+        )
+        .await
+        .expect("second run_text timed out")
+        .expect("second run_text failed");
+        assert_eq!(
+            second,
+            TaskOutcome {
+                task_id: "t2".into(),
+                status: TaskStatus::Done,
+                summary: "Dva".into(),
+            }
+        );
+
+        assert_eq!(
+            presenter.log_count("info", "Připojeno k mozku"),
+            1,
+            "handshake logs must be emitted once per session"
+        );
+        assert_eq!(presenter.log_count("info", "Služby, které uvidí data"), 0);
+
+        drop(session);
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn commands_report_results_then_fresh_frames_and_elements() {
+        let frame = test_frame("AAAA");
+        let mock_frame = frame.clone();
+        let mock = MockBrain::start(move |mut ws| async move {
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::SessionCreate(_)
+            ));
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+
+            match recv_client(&mut ws).await {
+                ClientToBrain::Frames { frames, .. } => {
+                    assert_eq!(frames, vec![mock_frame.clone()])
+                }
+                other => panic!("expected initial Frames, got {other:?}"),
+            }
+            match recv_client(&mut ws).await {
+                ClientToBrain::Elements {
+                    session,
+                    elements,
+                    secure_focus,
+                } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(elements.len(), 1);
+                    assert_eq!(elements[0].name, "Save");
+                    assert!(!secure_focus);
+                }
+                other => panic!("expected initial Elements, got {other:?}"),
+            }
+            match recv_client(&mut ws).await {
+                ClientToBrain::UserText { text, .. } => assert_eq!(text, "udelej to"),
+                other => panic!("expected UserText, got {other:?}"),
+            }
+
+            send_brain(
+                &mut ws,
+                BrainToClient::Commands {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    commands: vec![
+                        CommandLine {
+                            id: "c1".into(),
+                            line: "click 10 20".into(),
+                        },
+                        CommandLine {
+                            id: "c2".into(),
+                            line: "fly 1 2".into(),
+                        },
+                    ],
+                },
+            )
+            .await;
+
+            // 1) CommandResults first, in batch order.
+            match recv_client(&mut ws).await {
+                ClientToBrain::CommandResult {
+                    session,
+                    task_id,
+                    cmd_id,
+                    ok,
+                    outcome,
+                } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(task_id, "t1");
+                    assert_eq!(cmd_id, "c1");
+                    assert!(ok);
+                    assert_eq!(outcome, "[fake] click 10 20");
+                }
+                other => panic!("expected CommandResult c1, got {other:?}"),
+            }
+            match recv_client(&mut ws).await {
+                ClientToBrain::CommandResult {
+                    session,
+                    task_id,
+                    cmd_id,
+                    ok,
+                    outcome,
+                } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(task_id, "t1");
+                    assert_eq!(cmd_id, "c2");
+                    assert!(!ok);
+                    assert!(
+                        outcome.contains("neplatný příkaz") && outcome.contains("fly 1 2"),
+                        "{outcome}"
+                    );
+                }
+                other => panic!("expected CommandResult c2, got {other:?}"),
+            }
+
+            // 2) Fresh frames and elements after the batch.
+            match recv_client(&mut ws).await {
+                ClientToBrain::Frames { session, frames } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(frames, vec![mock_frame.clone()]);
+                }
+                other => panic!("expected fresh Frames after batch, got {other:?}"),
+            }
+            match recv_client(&mut ws).await {
+                ClientToBrain::Elements {
+                    session,
+                    elements,
+                    secure_focus,
+                } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(elements.len(), 1);
+                    assert_eq!(elements[0].name, "Save");
+                    assert!(!secure_focus);
+                }
+                other => panic!("expected fresh Elements after batch, got {other:?}"),
+            }
+
+            send_brain(
+                &mut ws,
+                BrainToClient::TaskUpdate {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Done,
+                    summary: "Hotovo".into(),
+                },
+            )
+            .await;
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        cfg.test_frames = Some(vec![frame]);
+        let mut executor =
+            FakeExecutor::new(Mode::Drive).with_elements(vec![ElementInfo::new(1, "Save")]);
+        let mut presenter = Recorder::default();
+
+        let outcome = run_with_limit(
+            &cfg,
+            "udelej to",
+            &mut executor,
+            &mut presenter,
+            &DenyConfirmer,
+        )
+        .await
+        .expect("run_text failed");
+        assert_eq!(outcome.status, TaskStatus::Done);
+        assert_eq!(executor.executed, vec!["click 10 20".to_string()]);
+        assert!(presenter.has_log("error", "neplatný příkaz fly 1 2"));
+
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn client_config_app_notes_and_active_app_reach_session_create() {
+        let notes = vec![AppNoteEntry {
+            app: "Notepad".into(),
+            note: "Ulož přes Ctrl+S".into(),
+        }];
+        let notes_in_mock = notes.clone();
+        let mock = MockBrain::start(move |mut ws| async move {
+            match recv_client(&mut ws).await {
+                ClientToBrain::SessionCreate(create) => {
+                    assert_eq!(create.app_notes, notes_in_mock);
+                    assert_eq!(create.active_app.as_deref(), Some("notepad"));
+                }
+                other => panic!("expected SessionCreate, got {other:?}"),
+            }
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::Elements { .. }
+            ));
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::UserText { .. }
+            ));
+            send_brain(
+                &mut ws,
+                BrainToClient::TaskUpdate {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Done,
+                    summary: "Hotovo".into(),
+                },
+            )
+            .await;
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        assert!(cfg.app_notes.is_empty());
+        assert!(cfg.active_app.is_none());
+        cfg.app_notes = notes;
+        cfg.active_app = Some("notepad".into());
+        let mut executor = FakeExecutor::new(Mode::Drive);
+        let mut presenter = Recorder::default();
+
+        let outcome = run_with_limit(
+            &cfg,
+            "uloz to",
+            &mut executor,
+            &mut presenter,
+            &DenyConfirmer,
+        )
+        .await
+        .expect("run_text failed");
+        assert_eq!(outcome.status, TaskStatus::Done);
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_client_session_closes_the_socket() {
+        let mock = MockBrain::start(|mut ws| async move {
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::SessionCreate(_)
+            ));
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), ws.next()).await {
+                    Ok(None) => break,
+                    Ok(Some(Ok(Message::Close(_)))) => break,
+                    Ok(Some(Err(_))) => break,
+                    Ok(Some(Ok(_))) => continue,
+                    Err(_) => panic!("socket stayed open after dropping ClientSession"),
+                }
+            }
+        })
+        .await;
+
+        let cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        let mut executor = FakeExecutor::new(Mode::Drive);
+        let mut presenter = Recorder::default();
+        let session = ClientSession::connect(&cfg, &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect("connect failed");
+        drop(session);
+
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn user_text_carries_current_app_notes_and_autonomy_per_task() {
+        let notepad_notes = vec![AppNoteEntry {
+            app: "notepad".into(),
+            note: "Neposílat e-maily".into(),
+        }];
+        let chrome_notes = vec![AppNoteEntry {
+            app: "chrome".into(),
+            note: "Používej záložky".into(),
+        }];
+        let level2 = pilot_protocol::AutonomySettings {
+            level: 2,
+            ..pilot_protocol::AutonomySettings::default()
+        };
+        let level4 = pilot_protocol::AutonomySettings {
+            level: 4,
+            ..pilot_protocol::AutonomySettings::default()
+        };
+        let notepad_notes_mock = notepad_notes.clone();
+        let chrome_notes_mock = chrome_notes.clone();
+        let level2_mock = level2.clone();
+        let level4_mock = level4.clone();
+
+        let mock = MockBrain::start(move |mut ws| async move {
+            match recv_client(&mut ws).await {
+                ClientToBrain::SessionCreate(create) => {
+                    assert_eq!(create.active_app.as_deref(), Some("notepad"));
+                    assert_eq!(create.app_notes, notepad_notes_mock);
+                    assert_eq!(create.autonomy, Some(level2_mock.clone()));
+                }
+                other => panic!("expected SessionCreate, got {other:?}"),
+            }
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+
+            for (index, expected_text) in ["prvni", "druhy"].into_iter().enumerate() {
+                assert!(matches!(
+                    recv_client(&mut ws).await,
+                    ClientToBrain::Elements { .. }
+                ));
+                match recv_client(&mut ws).await {
+                    ClientToBrain::UserText {
+                        session,
+                        text,
+                        active_app,
+                        app_notes,
+                        autonomy,
+                    } => {
+                        assert_eq!(session, "s1");
+                        assert_eq!(text, expected_text);
+                        if index == 0 {
+                            assert_eq!(active_app.as_deref(), Some("notepad"));
+                            assert_eq!(app_notes, notepad_notes_mock);
+                            assert_eq!(autonomy, Some(level2_mock.clone()));
+                        } else {
+                            assert_eq!(active_app.as_deref(), Some("chrome"));
+                            assert_eq!(app_notes, chrome_notes_mock);
+                            assert_eq!(autonomy, Some(level4_mock.clone()));
+                        }
+                    }
+                    other => panic!("expected UserText on task {index}, got {other:?}"),
+                }
+                send_brain(
+                    &mut ws,
+                    BrainToClient::TaskUpdate {
+                        session: "s1".into(),
+                        task_id: format!("t{}", index + 1),
+                        status: TaskStatus::Done,
+                        summary: "Hotovo".into(),
+                    },
+                )
+                .await;
+            }
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        cfg.active_app = Some("notepad".into());
+        cfg.app_notes = notepad_notes;
+        cfg.autonomy = Some(level2);
+        let mut executor = FakeExecutor::new(Mode::Drive);
+        let mut presenter = Recorder::default();
+
+        let mut session = ClientSession::connect(&cfg, &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect("connect failed");
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.run_text("prvni", &cfg, &mut executor, &mut presenter, &DenyConfirmer),
+        )
+        .await
+        .expect("first run_text timed out")
+        .expect("first run_text failed");
+        assert_eq!(first.status, TaskStatus::Done);
+
+        // The user switches app, edits notes and changes autonomy while the
+        // client keeps the same persistent WebSocket session.
+        cfg.active_app = Some("chrome".into());
+        cfg.app_notes = chrome_notes;
+        cfg.autonomy = Some(level4);
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.run_text("druhy", &cfg, &mut executor, &mut presenter, &DenyConfirmer),
+        )
+        .await
+        .expect("second run_text timed out")
+        .expect("second run_text failed");
+        assert_eq!(second.status, TaskStatus::Done);
+
+        drop(session);
         mock.finish().await;
     }
 }

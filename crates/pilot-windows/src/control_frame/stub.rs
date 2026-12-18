@@ -17,4 +17,7 @@ impl ControlFrame {
     pub fn show(&self, _state: ControlFrameState) {}
 
     pub fn hide(&self) {}
+
+    /// Set the opacity multiplier; no-op on non-Windows.
+    pub fn set_opacity(&self, _opacity: f32) {}
 }

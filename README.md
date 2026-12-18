@@ -6,7 +6,7 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.1** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.2** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
@@ -19,8 +19,10 @@ Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like
 - **Autonomy 0–4** — from *Prepare only* (nothing executes, everything is just proposed) through *Confirm everything* and *Cautious* (default) to *Independent* and *Full autonomy* (opt-in). Password-field typing and payments are separate opt-in switches; Pilot never reads or sends your passwords to any model.
 - **Any brain** — OpenCode locally (`opencode:deepseek/deepseek-flash`), OpenAI-compatible endpoints with SSE streaming (OpenRouter, DeepSeek, OpenAI, Ollama, LM Studio, vLLM), or the offline `fake:demo`.
 - **Instant commands** — common requests (`scroll down`, `next tab`, `zoom in`, `open notepad`, `type …`) run without a model call through the same safety gate.
-- **MCP server** — expose Pilot to Claude Code, Codex and Cursor over stdio: `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`.
-- **Installer + in-app updates** — GitHub Release installer (`Pilot-Setup-<version>.exe`) verified against the release's `SHA256SUMS` (not code-signed yet), one-click update check and silent install from Settings or `pilot update`.
+- **MCP server** — expose Pilot to Claude Code, Codex and Cursor over stdio (`pilot mcp`) or the tray app's authenticated local HTTP endpoint `http://127.0.0.1:<port>/mcp` (Bearer token from Settings → MCP & Tools): `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`.
+- **Installer + signed updates** — GitHub Release installer (`Pilot-Setup-<version>.exe`) with an **Ed25519-signed update manifest** (`Pilot-Update.json` + `.sig`, public key compiled into the updater); one-click update check and silent install from Settings or `pilot update`. (The exe itself is not Authenticode-signed yet.)
+- **Consent before the first frame** — a first-run onboarding screen explains what leaves the computer and blocks screen capture, voice and tasks until you agree (or choose *Keep paused*). No telemetry.
+- **Persistent session + multi-turn** — the tray app keeps one brain session across utterances (conversation history, task list, per-app notes, autonomy), and a task can take up to 4 observe → replan turns with fresh screenshots/elements and command results.
 
 ## Install
 
@@ -29,7 +31,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.1.exe
+dist\Pilot-Setup-0.2.2.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.
@@ -79,7 +81,7 @@ pilot update --check
 | `local-cpu` | Same persistent worker on CPU | live partials + final | Fallback when CUDA is unavailable. |
 | `native-onnx` | Planned native Rust ONNX/whisper.cpp engine | live partials planned | Exposed in Settings; currently returns a clear “not implemented yet” message. |
 | `cloud-http` | OpenAI-compatible `/audio/transcriptions` (Groq, OpenAI, DeepInfra, local whisper.cpp server) | final | Fast and cheap (Groq `whisper-large-v3-turbo` ~$0.04/h). |
-| `cloud-stream` | Deepgram WebSocket streaming (`nova-3`) | streaming session | Needs a Deepgram key in Settings. |
+| `cloud-stream` | Deepgram WebSocket streaming (`nova-3`) during the utterance | live partials + final | Needs a Deepgram key in Settings. |
 | `hybrid` | Local worker partials while speaking + cloud HTTP final | partials local, final cloud | Falls back to local final if cloud is missing/fails. |
 
 DeepSeek ASR (`/v1/tools/asr`) is **not** used: it does not support Czech and has no streaming mode.
@@ -115,8 +117,8 @@ DeepSeek ASR (`/v1/tools/asr`) is **not** used: it does not support Czech and ha
 | `auto` *(default)* | Uses local OpenCode when reachable, otherwise falls back to `fake:demo`. |
 | `fake:demo` | Offline deterministic demo brain; `plan: …` returns scripted command lines. |
 | `opencode:<provider>/<model>` | Local OpenCode service (`127.0.0.1:28894`, Basic auth from `~/.config/opencode/service.json`); text and vision sessions. |
-| `openai-compatible:<model>` | Any OpenAI-compatible streaming endpoint (`PILOT_OPENAI_BASE_URL`, optional `PILOT_OPENAI_API_KEY`). |
-| `ollama:<model>` | Local Ollama (`http://127.0.0.1:11434/v1`). |
+| `openai-compatible:<model>` | Any OpenAI-compatible streaming endpoint. Base URL from Settings → Brain & Integrations (falls back to `PILOT_OPENAI_BASE_URL`), optional `PILOT_OPENAI_API_KEY`. |
+| `ollama:<model>` | Local Ollama. Base URL from Settings (default `http://127.0.0.1:11434/v1`, falls back to `OLLAMA_BASE_URL`). |
 | `openrouter:<model>` / `deepseek:<model>` / `openai:<model>` | Cloud providers using keys from the secret store or environment. |
 
 ## Architecture
@@ -128,15 +130,15 @@ crates/
   pilot-settings/             PilotConfig, validation, atomic persistence, autonomy policy, secrets
   pilot-voice/                persistent faster-whisper worker, SttEngine, cloud HTTP/Deepgram, VAD, hotkey
   pilot-brain/                axum WebSocket brain: sessions, turn pipeline, prompt, providers, vision
-  pilot-client/               thin WS client (run_text, confirmations, screenshots, elements)
+  pilot-client/               thin WS client (persistent ClientSession, confirmations, screenshots, elements, command results)
   pilot-gate/                 safety gate (autonomy levels, risk buckets, passwords, keys)
   pilot-core/                 stream assembler, TurnProcessor, TaskStore, instant commands, deciders
   pilot-lines/                one-command-per-line grammar
   pilot-protocol/             JSON wire protocol (AutonomySettings, frames, elements…)
   pilot-windows/              CHIP, Listening overlay, Control frame, Confirm bar, ink, UIA, SendInput, StopWatcher
   pilot-capture/              primary-monitor GDI → JPEG capture
-  pilot-mcp/                  stdio MCP server
-  pilot-update/               GitHub Releases check, SHA-256 verification, silent installer
+  pilot-mcp/                  stdio + authenticated HTTP MCP server
+  pilot-update/               GitHub Releases check, Ed25519 manifest verification, SHA-256 verification, silent installer
   pilot-app/                  legacy Win32 window (kept for tests; superseded by apps/desktop)
   pilot-cli/                  `pilot` CLI (serve, run, ask, listen, mcp, app, update, chip, doctor)
 installer/                    Inno Setup script + app icon
@@ -144,13 +146,13 @@ scripts/                      build-release, build-installer, install/uninstall,
 pilot/                        legacy Python prototype (reference implementation)
 ```
 
-The tray runtime runs the embedded brain and client in-process: microphone → streaming STT → `run_text` → `WindowsExecutor` with overlays and GUI confirmation; settings changes rebuild the engines automatically.
+The tray runtime runs the embedded brain and client in-process behind a first-run consent gate: microphone → streaming STT → persistent `ClientSession::run_text` → `WindowsExecutor` with overlays and GUI confirmation. A task can take up to 4 observe → replan turns with command results and fresh frames/elements; each utterance sends the current foreground app, per-app notes and autonomy. Settings changes rebuild the engines, brain and HTTP MCP server automatically.
 
 ## Development & tests
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --workspace                      # core Rust workspace (336+ tests)
+cargo test --workspace                      # core Rust workspace (420+ tests)
 cd apps/desktop/src-tauri && cargo test     # Tauri shell tests
 cd apps/desktop && npm test && npm run build
 ```
@@ -161,10 +163,11 @@ CI: [`.github/workflows/rust.yml`](.github/workflows/rust.yml) runs workspace te
 
 ## Known limitations / roadmap
 
-- Vision captures only the primary monitor (no multi-monitor mapping, no change-gated continuous frames, no private-window crop yet).
-- `native-onnx` STT engine is an interface slot (not yet implemented); local streaming currently uses the persistent Python faster-whisper worker.
+- Vision captures only the primary monitor (no private-window crop, no password-field blackout or change-gated continuous frames yet).
+- `native-onnx` STT engine is an interface slot (not yet implemented); local streaming uses the persistent Python faster-whisper worker from the repo `.venv` (Python + model are not bundled in the installer yet).
+- Cloud engines (Deepgram/Groq/OpenAI-compatible) are implemented and mock-tested; live cloud verification needs your own API key, and the installer itself is not Authenticode-signed.
 - UI Automation reads only the foreground window; `--private-app` binding and mouse-move takeover are not implemented yet.
-- No tray badge/quick actions beyond Open Settings / Pause Listening / Check Updates / Quit; browser CDP bridge and Gemini Live realtime mode remain on the roadmap.
+- Browser CDP bridge and Gemini Live realtime mode remain on the roadmap.
 - See [`docs/UI_PLAN.md`](docs/UI_PLAN.md) and [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md) for the full backlog.
 
 ## Credits

@@ -36,12 +36,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use super::{chip_card_top, chip_window_x, ChipPosition};
+use crate::display::monitor_at_cursor_or_primary;
 use crate::helpers::{
     chip_duration_ms, chip_duration_secs, sanitize_scale, scale_px, to_wide_nul,
 };
 use crate::render::{
-    ease_out_cubic, measure_wrapped, present_layered, primary_work_area, primary_screen_size,
-    render_wrapped_exact, screen_scale, Canvas, TextAlign, TextMask, WEIGHT_SEMIBOLD,
+    ease_out_cubic, measure_wrapped, present_layered, render_wrapped_exact, Canvas, MsgSender,
+    TextAlign, TextMask, WEIGHT_SEMIBOLD,
 };
 
 const CLASS_NAME: &str = "PilotChipOverlayWnd";
@@ -72,10 +74,8 @@ const ACCENT_GAP: i32 = 14;
 const MIN_CARD_HEIGHT: i32 = 40;
 /// Narrowest card width.
 const MIN_CARD_WIDTH: i32 = 240;
-/// Maximum card width as a fraction of the primary screen width.
+/// Maximum card width as a fraction of the monitor work-area width.
 const MAX_CARD_FRACTION: f32 = 0.62;
-/// Gap between the card and the bottom of the work area (above the taskbar).
-const BOTTOM_MARGIN: i32 = 110;
 /// Shadow / glow margin around the card inside the layered window.
 const GLOW_MARGIN: i32 = 22;
 /// Fade-in and fade-out durations in milliseconds.
@@ -94,6 +94,7 @@ const ACCENT_COLOR: [u8; 3] = [255, 176, 32];
 enum ChipMsg {
     Show(String),
     Hide,
+    SetPosition(ChipPosition),
     Quit,
 }
 
@@ -134,12 +135,13 @@ struct UiState {
     alpha: f32,
     fading: Fade,
     fade_started: Instant,
+    position: ChipPosition,
 }
 
 /// A handle to the speech chip overlay thread.
 pub struct Chip {
     hwnd: isize,
-    tx: Sender<ChipMsg>,
+    tx: MsgSender<ChipMsg>,
     join: Option<JoinHandle<()>>,
     thread_id: ThreadId,
 }
@@ -167,7 +169,7 @@ impl Chip {
         let thread_id = join.thread().id();
         Ok(Chip {
             hwnd,
-            tx,
+            tx: MsgSender::new(tx),
             join: Some(join),
             thread_id,
         })
@@ -177,14 +179,22 @@ impl Chip {
     ///
     /// Empty or whitespace-only text hides the chip.
     pub fn show_text(&self, text: &str) {
-        if self.tx.send(ChipMsg::Show(text.to_string())).is_ok() {
+        if self.tx.send(ChipMsg::Show(text.to_string())) {
             self.wake();
         }
     }
 
     /// Hide the chip right away (fades out over ~120 ms).
     pub fn hide(&self) {
-        if self.tx.send(ChipMsg::Hide).is_ok() {
+        if self.tx.send(ChipMsg::Hide) {
+            self.wake();
+        }
+    }
+
+    /// Set the vertical placement of the chip ([`ChipPosition::Bottom`] by
+    /// default). Thread-safe; the UI thread repositions a visible chip.
+    pub fn set_position(&self, position: ChipPosition) {
+        if self.tx.send(ChipMsg::SetPosition(position)) {
             self.wake();
         }
     }
@@ -241,6 +251,7 @@ pub fn show_chip_blocking(text: &str, seconds: f32) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn chip_thread(rx: Receiver<ChipMsg>, ready_tx: Sender<Result<isize, String>>) {
+    crate::ensure_dpi_awareness();
     // SAFETY: called on the dedicated chip UI thread.
     let hwnd = match unsafe { create_window() } {
         Ok(hwnd) => hwnd,
@@ -261,6 +272,7 @@ fn chip_thread(rx: Receiver<ChipMsg>, ready_tx: Sender<Result<isize, String>>) {
         alpha: 0.0,
         fading: Fade::None,
         fade_started: Instant::now(),
+        position: ChipPosition::Bottom,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -420,6 +432,12 @@ unsafe fn process_messages(state: &mut UiState) {
                     state.show_text_now(&text);
                 }
             }
+            ChipMsg::SetPosition(position) => {
+                if state.position != position {
+                    state.position = position;
+                    relayout(&mut *state);
+                }
+            }
         }
     }
 }
@@ -428,21 +446,23 @@ unsafe fn process_messages(state: &mut UiState) {
 // Layout & animation
 // ---------------------------------------------------------------------------
 
-/// Measure `text` and compute the visual layout for the current screen, work
-/// area and DPI scale. Returns the layout plus the cached text coverage mask.
-// SAFETY: queries system metrics / work area and rasterises a GDI text mask.
-unsafe fn build_visual(text: &str) -> (ChipVisual, Option<TextMask>) {
+/// Measure `text` and compute the visual layout for the monitor under the
+/// cursor (work area + DPI scale), falling back to the primary monitor.
+/// Returns the layout plus the cached text coverage mask.
+// SAFETY: queries monitor metrics and rasterises a GDI text mask.
+unsafe fn build_visual(text: &str, position: ChipPosition) -> (ChipVisual, Option<TextMask>) {
     let trimmed = text.trim();
-    let scale = sanitize_scale(screen_scale());
+    let (work, scale) = monitor_at_cursor_or_primary();
+    let scale = sanitize_scale(scale);
     let font_px = scale_px(TEXT_PX, scale);
-    let screen = primary_screen_size();
-    let work = primary_work_area();
+    let (work_l, _, work_r, _) = work;
+    let work_w = (work_r - work_l).max(1);
     let glow = scale_px(GLOW_MARGIN, scale);
     let inset_left = scale_px(ACCENT_LEFT + ACCENT_WIDTH + ACCENT_GAP, scale);
     let pad_right = scale_px(PAD_RIGHT, scale);
     let pad_v = scale_px(PAD_V, scale);
     let min_w = scale_px(MIN_CARD_WIDTH, scale);
-    let max_w = (((screen.0.max(1) as f32) * MAX_CARD_FRACTION).round() as i32).max(min_w);
+    let max_w = (((work_w.max(1) as f32) * MAX_CARD_FRACTION).round() as i32).max(min_w);
     let text_area_w = (max_w - inset_left - pad_right).max(40);
 
     let (measured_w, measured_h) =
@@ -453,16 +473,8 @@ unsafe fn build_visual(text: &str) -> (ChipVisual, Option<TextMask>) {
     let window_w = card_w + 2 * glow;
     let window_h = card_h + 2 * glow;
 
-    let (work_l, work_t, work_r, work_b) = work;
-    let work_w = (work_r - work_l).max(1);
-    let mut window_x = work_l + ((work_w - window_w) / 2).max(0);
-    if window_x + window_w > work_r {
-        window_x = (work_r - window_w).max(work_l);
-    }
-    if window_x < work_l {
-        window_x = work_l;
-    }
-    let card_y_abs = (work_b - scale_px(BOTTOM_MARGIN, scale) - card_h).max(work_t);
+    let window_x = chip_window_x(work, window_w);
+    let card_y_abs = chip_card_top(work, card_h, scale, position);
     let window_y = card_y_abs - glow;
 
     let mask = render_wrapped_exact(
@@ -499,7 +511,7 @@ unsafe fn build_visual(text: &str) -> (ChipVisual, Option<TextMask>) {
 impl UiState {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn show_text_now(&mut self, text: &str) {
-        let (visual, mask) = build_visual(text);
+        let (visual, mask) = build_visual(text, self.position);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
                 canvas.width() != visual.window_width || canvas.height() != visual.window_height
@@ -718,7 +730,7 @@ unsafe fn relayout(state: &mut UiState) {
     if !state.visible || state.text.is_empty() {
         return;
     }
-    let (visual, mask) = build_visual(&state.text);
+    let (visual, mask) = build_visual(&state.text, state.position);
     let recreate = match state.canvas.as_ref() {
         Some(canvas) => {
             canvas.width() != visual.window_width || canvas.height() != visual.window_height

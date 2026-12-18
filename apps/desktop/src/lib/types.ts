@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.1";
+export const APP_VERSION = "0.2.2";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -57,6 +57,8 @@ export interface GeneralConfig {
   start_with_windows: boolean;
   close_to_tray: boolean;
   check_updates_on_start: boolean;
+  onboarding_completed: boolean;
+  consent_given: boolean;
 }
 
 export interface VoiceConfig {
@@ -85,6 +87,8 @@ export interface BrainConfig {
   vision: boolean;
   confirm_timeout_secs: number;
   fast_model: string;
+  openai_compatible_base_url: string;
+  ollama_url: string;
 }
 
 /** One per-app note (`pilot_settings::AppNote`). */

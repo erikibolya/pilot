@@ -47,10 +47,11 @@ use super::{
     risk_label, ConfirmDecision, ConfirmHit, ConfirmLayout, ConfirmRect, CONFIRM_CARD_WIDTH,
     CONFIRM_TICK_MS,
 };
+use crate::display::monitor_at_cursor_or_primary;
 use crate::helpers::{scale_px, to_wide_nul};
 use crate::render::{
-    ease_out_cubic, mix, present_layered, primary_work_area, render_line, render_wrapped,
-    screen_scale, Canvas, MsgSender, TextAlign, TextMask, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
+    ease_out_cubic, mix, present_layered, render_line, render_wrapped, Canvas, MsgSender,
+    TextAlign, TextMask, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
 };
 
 const CLASS_NAME: &str = "PilotConfirmBarWnd";
@@ -222,6 +223,7 @@ impl Drop for ConfirmBar {
 // ---------------------------------------------------------------------------
 
 fn confirm_thread(rx: Receiver<ConfirmMsg>, ready_tx: Sender<Result<isize, String>>) {
+    crate::ensure_dpi_awareness();
     // SAFETY: called on the dedicated UI thread; the window is created and
     // only ever touched from this thread.
     let hwnd = match unsafe { create_window() } {
@@ -476,8 +478,8 @@ unsafe fn process_messages(state: &mut ConfirmUi) {
 impl ConfirmUi {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn ensure_layout(&mut self) {
-        let scale = screen_scale();
-        let layout = confirm_layout(primary_work_area(), scale);
+        let (work, scale) = monitor_at_cursor_or_primary();
+        let layout = confirm_layout(work, scale);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
                 canvas.width() != layout.window_width || canvas.height() != layout.window_height

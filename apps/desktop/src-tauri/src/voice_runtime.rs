@@ -11,17 +11,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pilot_brain::{start_brain, BrainConfig, BrainHandle};
-use pilot_client::{run_text, ClientConfig, Confirmer, Presenter, TaskOutcome};
-use pilot_protocol::{AutonomySettings, Mode, Platform, RiskLevel, SpeechKind, TaskStatus};
+use pilot_client::{ClientConfig, ClientSession, Confirmer, Presenter, TaskOutcome};
+use pilot_mcp::HttpMcpConfig;
+use pilot_protocol::{
+    AppNoteEntry, AutonomySettings, Mode, Platform, RiskLevel, SpeechKind, TaskStatus,
+};
 use pilot_settings::{PilotConfig, SttEngineKind};
 use pilot_voice::{
     encode_wav_pcm16_mono, find_local_python, has_speech, trim_silence, CloudStreamConfig,
-    DeepgramSession, EngineConfig, EngineKind, Hotkey, HotkeyEvent, LocalSttConfig, MicRecorder,
-    SttConfig, SttEngine, SAMPLE_RATE,
+    DeepgramLive, DeepgramSession, EngineConfig, EngineKind, Hotkey, HotkeyEvent, LiveEvent,
+    LocalSttConfig, MicRecorder, SttConfig, SttEngine, SAMPLE_RATE,
 };
 use pilot_windows::{
-    Chip, ConfirmBar, ConfirmDecision, ControlFrame, ControlFrameState, ListeningAction,
-    ListeningOverlay, StopWatcher, WindowsExecutor,
+    Chip, ChipPosition, ConfirmBar, ConfirmDecision, ControlFrame, ControlFrameState,
+    ListeningAction, ListeningOverlay, StopWatcher, WindowsExecutor,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -37,7 +40,7 @@ pub fn start(app: AppHandle) {
         .name("pilot-voice-runtime".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .enable_all()
                 .build()
             {
@@ -302,6 +305,38 @@ async fn start_embedded_brain(
         opencode_url,
         opencode_password_file: password_file,
     };
+    // Optional base URLs from Settings override the environment, with the
+    // same backup/restore behaviour as API keys.
+    for (value, env_name) in [
+        (
+            config.brain.openai_compatible_base_url.trim(),
+            "PILOT_OPENAI_BASE_URL",
+        ),
+        (config.brain.ollama_url.trim(), "OLLAMA_BASE_URL"),
+    ] {
+        {
+            let mut backup = original_env_backup()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            backup
+                .entry(env_name)
+                .or_insert_with(|| std::env::var_os(env_name));
+        }
+        if !value.is_empty() {
+            std::env::set_var(env_name, value.trim_end_matches('/'));
+        } else {
+            let original = original_env_backup()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(env_name)
+                .cloned()
+                .flatten();
+            match original {
+                Some(value) => std::env::set_var(env_name, value),
+                None => std::env::remove_var(env_name),
+            }
+        }
+    }
     start_brain(brain_config).await.map_err(|error| error.to_string())
 }
 
@@ -407,7 +442,14 @@ enum TaskFinished {
     Stopped,
 }
 
+struct McpRuntime {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+    key: String,
+}
+
 async fn voice_loop(app: AppHandle) {
+    pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
     let mut overlay_actions = listening_overlay
         .as_ref()
@@ -424,13 +466,19 @@ async fn voice_loop(app: AppHandle) {
     let mut brain: Option<BrainHandle> = None;
     let mut brain_key = String::new();
     let mut brain_retry_after = Instant::now();
+    let mut client_session: Option<ClientSession> = None;
+    let mut mcp_runtime: Option<McpRuntime> = None;
     let mut observed_generation: u64;
+    let mut keys_generation: u64 = u64::MAX;
+    let mut next_engine_key = String::new();
+    let mut next_brain_key = String::new();
 
-    // Arm the voice loop on startup both for hands-free and push-to-talk
-    // (push-to-talk waits for its hotkey inside the active branch).
+    // Arm the voice loop on startup only after consent was given (both
+    // hands-free and push-to-talk; PTT waits for its hotkey in the active branch).
     {
         let state = app.state::<AppState>();
-        if !state.is_listening() {
+        let initial = state.config();
+        if initial.general.consent_given && !state.is_listening() {
             let snapshot = state.apply_listening(true);
             crate::tray::update_tray_toggle(&app, true);
             state::emit_status(&app, &snapshot);
@@ -447,6 +495,183 @@ async fn voice_loop(app: AppHandle) {
             let state = app.state::<AppState>();
             state.is_listening() && !state.is_exiting()
         };
+
+        // Overlay appearance settings (cheap setters; applied on every loop).
+        if let Some(chip_handle) = &chip {
+            chip_handle.set_position(
+                if config.appearance.chip_position.eq_ignore_ascii_case("top") {
+                    ChipPosition::Top
+                } else {
+                    ChipPosition::Bottom
+                },
+            );
+        }
+        if let Some(frame) = &control_frame {
+            frame.set_opacity(config.appearance.control_frame_opacity);
+        }
+
+        // --- Consent gate: nothing leaves the machine before consent ---------
+        if !config.general.consent_given {
+            if let Some(receiver) = overlay_actions.as_mut() {
+                while receiver.try_recv().is_ok() {}
+            }
+            paused_overlay = false;
+            if let Some(overlay) = &listening_overlay {
+                overlay.hide();
+            }
+            if let Some(frame) = &control_frame {
+                frame.hide();
+            }
+            if let Some(bar) = &confirm_bar {
+                bar.cancel();
+            }
+            let snapshot = {
+                let state = app.state::<AppState>();
+                let was_listening = state.is_listening();
+                if was_listening {
+                    let snapshot = state.apply_listening(false);
+                    crate::tray::update_tray_toggle(&app, false);
+                    state::emit_toggle_listening(&app, false);
+                    snapshot
+                } else if state.status().detail != "Consent required — open Pilot Settings" {
+                    if state.status().status == "idle" {
+                        state.transition("idle", "Consent required — open Pilot Settings")
+                    } else {
+                        state.apply_listening(false)
+                    }
+                } else {
+                    state.status()
+                }
+            };
+            state::emit_status(&app, &snapshot);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+
+        if keys_generation != generation {
+            let (ek, bk) = runtime_keys(&app, &config);
+            next_engine_key = ek;
+            next_brain_key = bk;
+            keys_generation = generation;
+        }
+
+        // --- Embedded brain (starts even while listening is paused) ----------
+        if brain_key != next_brain_key {
+            if let Some(mut old) = brain.take() {
+                old.shutdown();
+            }
+            client_session = None;
+            if let Some(mut runtime) = mcp_runtime.take() {
+                if let Some(shutdown) = runtime.shutdown.take() {
+                    let _ = shutdown.send(());
+                }
+                runtime.handle.abort();
+            }
+            brain_retry_after = Instant::now();
+        }
+        if brain.is_none() && Instant::now() >= brain_retry_after {
+            match start_embedded_brain(&app, &config).await {
+                Ok(handle) => {
+                    let resolved_provider = handle.provider.clone();
+                    brain = Some(handle);
+                    brain_key = next_brain_key.clone();
+                    brain_retry_after = Instant::now();
+                    let snapshot = {
+                        let state = app.state::<AppState>();
+                        state.set_provider(&resolved_provider)
+                    };
+                    state::emit_status(&app, &snapshot);
+                }
+                Err(error) => {
+                    brain_key = next_brain_key.clone();
+                    brain_retry_after = Instant::now() + Duration::from_secs(2);
+                    let snapshot = {
+                        let state = app.state::<AppState>();
+                        if active {
+                            state.transition(STATUS_LISTENING, format!("Brain error: {error}"))
+                        } else {
+                            state.transition("idle", format!("Brain error: {error}"))
+                        }
+                    };
+                    state::emit_status(&app, &snapshot);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            }
+        }
+        let Some(brain_handle) = brain.as_ref() else {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        };
+        let brain_url = brain_handle.url();
+
+        // --- Authenticated HTTP MCP server (when enabled + token saved) -------
+        {
+            let token = {
+                let store = app.state::<AppState>().secret_store_arc();
+                store
+                    .get("mcp_token")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            let desired_key = if config.mcp.enabled && !token.is_empty() {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    config.mcp.port, config.mcp.allow_drive, config.brain.language, brain_url, token
+                )
+            } else {
+                String::new()
+            };
+            let current_key = mcp_runtime
+                .as_ref()
+                .map(|runtime| runtime.key.clone())
+                .unwrap_or_default();
+            if desired_key != current_key {
+                if let Some(mut runtime) = mcp_runtime.take() {
+                    if let Some(shutdown) = runtime.shutdown.take() {
+                        let _ = shutdown.send(());
+                    }
+                    runtime.handle.abort();
+                }
+                if !desired_key.is_empty() {
+                    if let Ok(bind) = format!("127.0.0.1:{}", config.mcp.port).parse() {
+                        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+                        let http_config = HttpMcpConfig {
+                            bind,
+                            token,
+                            mcp: pilot_mcp::McpConfig {
+                                brain_url: brain_url.clone(),
+                                mode: Mode::DryRun,
+                                fake: false,
+                                allow_drive: config.mcp.allow_drive,
+                                language: config.brain.language.clone(),
+                                run_timeout: Duration::from_secs(120),
+                            },
+                        };
+                        let task_handle = tokio::spawn(async move {
+                            let shutdown = async move {
+                                let _ = shutdown_rx.await;
+                            };
+                            if let Err(error) = pilot_mcp::serve_http(http_config, shutdown).await {
+                                eprintln!("[pilot-desktop] MCP HTTP server stopped: {error}");
+                            }
+                        });
+                        mcp_runtime = Some(McpRuntime {
+                            shutdown: Some(shutdown_tx),
+                            handle: task_handle,
+                            key: desired_key,
+                        });
+                        state::append_audit(&format!("[mcp] HTTP server on http://{bind}/mcp"));
+                    } else {
+                        state::append_audit("[mcp] invalid MCP port in settings");
+                    }
+                }
+            }
+        }
+
         if !active {
             // Controls on the paused overlay stay alive even when we are not
             // listening: play resumes, stop dismisses the paused pill.
@@ -481,7 +706,6 @@ async fn voice_loop(app: AppHandle) {
             continue;
         }
         paused_overlay = false;
-        let (next_engine_key, next_brain_key) = runtime_keys(&app, &config);
 
         // --- STT engine (rebuilt only when voice settings/secrets change) ----
         if engine.is_none()
@@ -530,40 +754,6 @@ async fn voice_loop(app: AppHandle) {
         let Some(engine_ref) = engine.as_ref() else {
             continue;
         };
-
-        // --- Embedded brain (rebuilt only when brain settings/secrets change)
-        if brain.is_none()
-            && brain_key == next_brain_key
-            && Instant::now() < brain_retry_after
-        {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            continue;
-        }
-        if brain_key != next_brain_key || brain.is_none() {
-            if let Some(mut old) = brain.take() {
-                old.shutdown();
-            }
-            match start_embedded_brain(&app, &config).await {
-                Ok(handle) => {
-                    let resolved_provider = handle.provider.clone();
-                    brain = Some(handle);
-                    brain_key = next_brain_key.clone();
-                    brain_retry_after = Instant::now();
-                    let snapshot = {
-                        let state = app.state::<AppState>();
-                        state.set_provider(&resolved_provider)
-                    };
-                    state::emit_status(&app, &snapshot);
-                }
-                Err(error) => {
-                    brain_key = next_brain_key.clone();
-                    brain_retry_after = Instant::now() + Duration::from_secs(2);
-                    set_listening_detail(&app, format!("Brain error: {error}"));
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    continue;
-                }
-            }
-        }
 
         // --- Optional push-to-talk (toggle) when hands-free is off -----------
         let mut ptt: Option<(Hotkey, tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>)> = None;
@@ -637,6 +827,21 @@ async fn voice_loop(app: AppHandle) {
         > = None;
         let mut manual_stop = false;
         let mut paused_via_overlay = false;
+        // True live Deepgram session for cloud-stream: audio is streamed
+        // while the user speaks and partial transcripts come back live.
+        let mut live_stream: Option<DeepgramLive> = None;
+        let mut live_sent_samples: usize = 0;
+        if engine_ref.kind() == EngineKind::CloudStream {
+            let stream_cfg = cloud_stream_config(&app, &config);
+            match DeepgramLive::connect(&stream_cfg).await {
+                Ok(live) => live_stream = Some(live),
+                Err(error) => {
+                    state::append_audit(&format!(
+                        "[stt] live Deepgram stream unavailable, using batch fallback: {error}"
+                    ));
+                }
+            }
+        }
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -709,6 +914,42 @@ async fn voice_loop(app: AppHandle) {
             }
 
             let snapshot = recorder.snapshot();
+            if let Some(live) = live_stream.as_mut() {
+                if snapshot.len() > live_sent_samples {
+                    let _ = live.send_samples(&snapshot[live_sent_samples..]);
+                    live_sent_samples = snapshot.len();
+                }
+                while let Some(event) = live.try_recv() {
+                    match event {
+                        LiveEvent::Partial { text, .. } => {
+                            let text = text.trim().to_string();
+                            if !text.is_empty() {
+                                if config.appearance.listening_animation {
+                                    if let Some(overlay) = &listening_overlay {
+                                        overlay.set_partial(&text);
+                                    }
+                                }
+                                let _ = app.emit(
+                                    state::EVENT_TRANSCRIPT,
+                                    serde_json::json!({ "text": text, "final": false }),
+                                );
+                            }
+                        }
+                        LiveEvent::Final { text } => {
+                            let text = text.trim().to_string();
+                            if !text.is_empty() {
+                                let _ = app.emit(
+                                    state::EVENT_TRANSCRIPT,
+                                    serde_json::json!({ "text": text, "final": false }),
+                                );
+                            }
+                        }
+                        LiveEvent::Error { message } => {
+                            state::append_audit(&format!("[stt] Deepgram stream: {message}"));
+                        }
+                    }
+                }
+            }
             let tail_len = (SAMPLE_RATE as usize * 700 / 1000).min(snapshot.len());
             let tail = if tail_len == 0 {
                 &[][..]
@@ -785,7 +1026,12 @@ async fn voice_loop(app: AppHandle) {
         transition(&app, STATUS_TRANSCRIBING, "Transcribing…");
         let trimmed = trim_silence(&samples, (threshold * 0.25).clamp(0.001, 0.05), 150);
         let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
-        let result: Result<String, String> = if engine_ref.kind() == EngineKind::CloudStream {
+        let result: Result<String, String> = if let Some(live) = live_stream.take() {
+            live.finish()
+                .await
+                .map(|transcript| transcript.text)
+                .map_err(|error| error.to_string())
+        } else if engine_ref.kind() == EngineKind::CloudStream {
             transcribe_cloud_stream(&app, &config, &trimmed).await
         } else {
             engine_ref
@@ -851,6 +1097,16 @@ async fn voice_loop(app: AppHandle) {
             allow_payments: config.autonomy.allow_payments,
             allow_send_without_confirm: config.autonomy.allow_send_without_confirm,
         });
+        client_cfg.app_notes = config
+            .autonomy
+            .per_app_notes
+            .iter()
+            .map(|note| AppNoteEntry {
+                app: note.app.clone(),
+                note: note.note.clone(),
+            })
+            .collect();
+        client_cfg.active_app = pilot_windows::foreground_app_name();
         client_cfg.capture_screens = config.brain.vision;
         client_cfg.run_timeout = Duration::from_secs(120);
 
@@ -870,6 +1126,21 @@ async fn voice_loop(app: AppHandle) {
             control_frame: control_frame.clone(),
             timeout: Duration::from_secs(config.brain.confirm_timeout_secs.clamp(5, 300)),
         };
+        if client_session.is_none() {
+            match ClientSession::connect(&client_cfg, &mut executor, &mut presenter, &confirmer).await
+            {
+                Ok(session) => client_session = Some(session),
+                Err(error) => {
+                    let snapshot = {
+                        let state = app.state::<AppState>();
+                        state.set_detail(format!("Brain connection error: {error}"))
+                    };
+                    state::emit_status(&app, &snapshot);
+                    presenter.speech(&format!("Error: {error}"), SpeechKind::Info);
+                    continue 'outer;
+                }
+            }
+        }
         if config.appearance.control_frame && active_mode != Mode::DryRun {
             if let Some(frame) = &control_frame {
                 frame.show(ControlFrameState::Acting);
@@ -880,9 +1151,12 @@ async fn voice_loop(app: AppHandle) {
         }
 
         let finished = {
-            let mut task = Box::pin(run_text(
-                &client_cfg,
+            let Some(session) = client_session.as_mut() else {
+                continue 'outer;
+            };
+            let mut task = Box::pin(session.run_text(
                 &text,
+                &client_cfg,
                 &mut executor,
                 &mut presenter,
                 &confirmer,
@@ -922,6 +1196,9 @@ async fn voice_loop(app: AppHandle) {
 
         match finished {
             TaskFinished::Stopped => {
+                // Drop the session so the brain cancels the unfinished task on
+                // disconnect; the next task starts a fresh session.
+                client_session = None;
                 if let Some(bar) = &confirm_bar {
                     bar.cancel();
                 }
@@ -930,15 +1207,12 @@ async fn voice_loop(app: AppHandle) {
             }
             TaskFinished::Outcome(Ok(outcome)) => {
                 if outcome.status == TaskStatus::Cancelled {
+                    client_session = None;
                     presenter.speech("Stopped", SpeechKind::Info);
-                } else if outcome.status == TaskStatus::Done
-                    && outcome.summary.trim().is_empty()
-                    && outcome.summary.is_empty()
-                {
-                    // Replies are delivered via `speech`; nothing extra to add.
                 }
             }
             TaskFinished::Outcome(Err(error)) => {
+                client_session = None;
                 let snapshot = {
                     let state = app.state::<AppState>();
                     state.set_detail(format!("Error: {error}"))

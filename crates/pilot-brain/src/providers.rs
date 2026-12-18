@@ -1389,6 +1389,9 @@ mod tests {
             language: "cs".to_string(),
             history: Vec::new(),
             autonomy: pilot_protocol::AutonomySettings::default(),
+            previous_outcomes: Vec::new(),
+            active_app: None,
+            app_notes: Vec::new(),
         }
     }
 

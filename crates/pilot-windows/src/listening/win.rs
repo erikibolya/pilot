@@ -50,10 +50,11 @@ use super::{
     ListeningMode, ListeningRect, ListeningState, LISTENING_ACCENT_AMBER, LISTENING_ACCENT_INDIGO,
     LISTENING_BORDER, LISTENING_MUTED_TEXT, LISTENING_TEXT, LISTENING_TICK_MS,
 };
+use crate::display::monitor_at_cursor_or_primary;
 use crate::helpers::{scale_px, to_wide_nul};
 use crate::render::{
-    ease_out_cubic, mix, present_layered, primary_work_area, render_line, render_wrapped,
-    screen_scale, Canvas, MsgSender, TextAlign, TextMask, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
+    ease_out_cubic, mix, present_layered, render_line, render_wrapped, Canvas, MsgSender,
+    TextAlign, TextMask, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
 };
 
 const CLASS_NAME: &str = "PilotListeningOverlayWnd";
@@ -225,6 +226,7 @@ fn listening_thread(
     ready_tx: Sender<Result<isize, String>>,
     action_tx: UnboundedSender<ListeningAction>,
 ) {
+    crate::ensure_dpi_awareness();
     // SAFETY: called on the dedicated UI thread; the window is created and
     // only ever touched from this thread.
     let hwnd = match unsafe { create_window() } {
@@ -469,8 +471,8 @@ unsafe fn process_messages(state: &mut ListeningUi) {
 impl ListeningUi {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn ensure_layout(&mut self) {
-        let scale = screen_scale();
-        let layout = listening_layout(primary_work_area(), scale);
+        let (work, scale) = monitor_at_cursor_or_primary();
+        let layout = listening_layout(work, scale);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
                 canvas.width() != layout.window_width || canvas.height() != layout.window_height

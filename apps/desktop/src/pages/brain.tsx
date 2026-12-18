@@ -240,17 +240,57 @@ export function BrainPage({ config, update }: PageProps) {
         ) : null}
 
         {kind === "openai-compatible" ? (
-          <div className="mt-5">
+          <div className="mt-5 space-y-4">
+            <Field
+              label={t("brain.openaiCompatible.baseUrlLabel")}
+              hint={t("brain.openaiCompatible.baseUrlHint")}
+              htmlFor="brain-openai-compatible-url"
+            >
+              <Input
+                id="brain-openai-compatible-url"
+                type="url"
+                value={brain.openai_compatible_base_url}
+                placeholder={t("brain.openaiCompatible.baseUrlPlaceholder")}
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono text-[13px]"
+                onChange={(event) =>
+                  update((draft) => {
+                    draft.brain.openai_compatible_base_url = event.target.value;
+                  })
+                }
+              />
+            </Field>
             <SecretField
               secretKey="brain_openai_compatible_api_key"
               label={t("secrets.keys.brainOpenAiCompatible")}
             />
-            <p className="mt-2 text-xs leading-relaxed text-muted">{t("brain.compatNote")}</p>
+            <p className="text-xs leading-relaxed text-muted">{t("brain.compatNote")}</p>
           </div>
         ) : null}
 
         {kind === "ollama" ? (
-          <div className="mt-5">
+          <div className="mt-5 space-y-4">
+            <Field
+              label={t("brain.ollama.baseUrlLabel")}
+              hint={t("brain.ollama.baseUrlHint")}
+              htmlFor="brain-ollama-url"
+            >
+              <Input
+                id="brain-ollama-url"
+                type="url"
+                value={brain.ollama_url}
+                placeholder={t("brain.ollama.baseUrlPlaceholder")}
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono text-[13px]"
+                onChange={(event) =>
+                  update((draft) => {
+                    draft.brain.ollama_url = event.target.value;
+                  })
+                }
+              />
+            </Field>
             <Notice tone="info" icon={Info}>
               {t("brain.ollamaNote")}
             </Notice>

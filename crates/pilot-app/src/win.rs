@@ -50,13 +50,14 @@ const FONT_FACE: &str = "Segoe UI";
 const WM_APP_EVENT: u32 = WM_APP + 7;
 
 const CLIENT_W: i32 = 560;
-const CLIENT_H: i32 = 340;
+const CLIENT_H: i32 = 380;
 
 const ID_CHECK: usize = 101;
 const ID_INSTALL: usize = 102;
 const ID_README: usize = 103;
 const ID_CLOSE: usize = 104;
 const ID_STATUS: usize = 105;
+const ID_VOICE: usize = 106;
 
 /// Text colour `#181C24` (COLORREF is `0x00BBGGRR`).
 const TEXT_COLOR: u32 = 0x0024_1C18;
@@ -67,6 +68,7 @@ enum WorkerEvent {
     CheckDone(Result<UpdateStatus, UpdateError>),
     Stage(Stage),
     InstallDone(Result<(), UpdateError>),
+    VoiceStatus(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,7 @@ const _: fn() = || {
 struct AppState {
     hwnd: HWND,
     status_hwnd: HWND,
+    voice_hwnd: HWND,
     check_hwnd: HWND,
     install_hwnd: HWND,
     fonts: Vec<HFONT>,
@@ -115,6 +118,7 @@ impl Drop for AppState {
 
 struct UiParts {
     status_hwnd: HWND,
+    voice_hwnd: HWND,
     check_hwnd: HWND,
     install_hwnd: HWND,
     fonts: Vec<HFONT>,
@@ -131,6 +135,7 @@ pub fn run() -> Result<(), String> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
 
         ShowWindow(hwnd, SW_SHOW);
+        start_voice_assistant(&mut state);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -232,6 +237,7 @@ unsafe fn create_window() -> Result<(HWND, Box<AppState>), String> {
     let state = Box::new(AppState {
         hwnd,
         status_hwnd: ui.status_hwnd,
+        voice_hwnd: ui.voice_hwnd,
         check_hwnd: ui.check_hwnd,
         install_hwnd: ui.install_hwnd,
         fonts: ui.fonts,
@@ -280,10 +286,22 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
         STATUS_INITIAL,
         static_style,
         20,
-        106,
+        100,
         520,
-        88,
+        44,
         ID_STATUS,
+    )?;
+    let voice = create_control(
+        parent,
+        hinstance,
+        "STATIC",
+        "Spouštím hlasového asistenta…",
+        static_style,
+        20,
+        148,
+        520,
+        116,
+        ID_VOICE,
     )?;
 
     let check_btn = create_control(
@@ -293,9 +311,9 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
         "Zkontrolovat aktualizace",
         button_style,
         20,
-        226,
+        274,
         250,
-        34,
+        32,
         ID_CHECK,
     )?;
     let install_btn = create_control(
@@ -305,9 +323,9 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
         "Stáhnout a nainstalovat",
         button_style,
         282,
-        226,
+        274,
         258,
-        34,
+        32,
         ID_INSTALL,
     )?;
     let readme_btn = create_control(
@@ -317,9 +335,9 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
         "Otevřít README",
         button_style,
         20,
-        274,
+        318,
         160,
-        32,
+        30,
         ID_README,
     )?;
     let close_btn = create_control(
@@ -329,9 +347,9 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
         "Zavřít",
         button_style,
         430,
-        274,
+        318,
         110,
-        32,
+        30,
         ID_CLOSE,
     )?;
 
@@ -342,6 +360,7 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
     apply_font(heading, heading_font);
     apply_font(subtitle, body_font);
     apply_font(status, body_font);
+    apply_font(voice, body_font);
     apply_font(check_btn, button_font);
     apply_font(install_btn, button_font);
     apply_font(readme_btn, button_font);
@@ -356,6 +375,7 @@ unsafe fn build_ui(parent: HWND, hinstance: HINSTANCE) -> Result<UiParts, String
         .collect();
     Ok(UiParts {
         status_hwnd: status,
+        voice_hwnd: voice,
         check_hwnd: check_btn,
         install_hwnd: install_btn,
         fonts,
@@ -561,12 +581,45 @@ unsafe fn apply_event(state: &mut AppState, event: WorkerEvent) {
                 install_enabled && state.release.is_some(),
             );
         }
+        WorkerEvent::VoiceStatus(text) => {
+            set_voice_status(state, &text);
+        }
     }
 }
 
 unsafe fn set_status(state: &AppState, text: &str) {
     let wide = to_wide_nul(text);
     SetWindowTextW(state.status_hwnd, wide.as_ptr());
+}
+
+unsafe fn set_voice_status(state: &AppState, text: &str) {
+    let wide = to_wide_nul(text);
+    SetWindowTextW(state.voice_hwnd, wide.as_ptr());
+}
+
+/// Starts the hands-free voice loop: microphone -> local/cloud STT -> embedded
+/// brain -> Windows executor, with status updates sent back to the window.
+fn start_voice_assistant(state: &mut AppState) {
+    let shared = Arc::clone(&state.shared);
+    let hwnd_raw = state.hwnd as isize;
+    let spawned = thread::Builder::new()
+        .name("pilot-voice-loop".to_string())
+        .spawn(move || {
+            let emit_shared = Arc::clone(&shared);
+            let emit = move |text: String| {
+                post_event(hwnd_raw, &emit_shared, WorkerEvent::VoiceStatus(text));
+            };
+            crate::voice::run_loop(emit);
+        });
+    if let Err(err) = spawned {
+        // SAFETY: called on the UI thread; voice label handle is live.
+        unsafe {
+            set_voice_status(
+                state,
+                &format!("Hlasový asistent se nepodařilo spustit: {err}"),
+            );
+        }
+    }
 }
 
 unsafe fn set_enabled(hwnd: HWND, enabled: bool) {

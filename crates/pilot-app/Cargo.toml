@@ -7,7 +7,12 @@ authors.workspace = true
 description = "Pilot desktop shell: small native window with Check for updates and app info."
 
 [dependencies]
+pilot-brain = { path = "../pilot-brain" }
+pilot-client = { path = "../pilot-client" }
+pilot-protocol = { path = "../pilot-protocol" }
 pilot-update = { path = "../pilot-update" }
+pilot-voice = { path = "../pilot-voice" }
+pilot-windows = { path = "../pilot-windows" }
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]

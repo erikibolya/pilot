@@ -17,8 +17,11 @@ Repozitář: [erikibolya/pilot](https://github.com/erikibolya/pilot)
   se safety gate.
 - **Původní Python verze** zůstává v [`pilot/`](pilot/) (diktování, Gemini Live, TTS);
   její dokumentace je v [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
-- **Hlas** v Rust verzi: `pilot listen` (push-to-talk klávesa + mikrofon + cloud STT přes
-  OpenAI-compatible endpoint); lokální whisper model není přibalený.
+- **Hlas** v Rust verzi: `pilot listen` (push-to-talk klávesa) a okno **Pilot** (`pilot app`),
+  které po otevření samo poslouchá (hands-free VAD: řeč + ~0,9 s ticha → přepis → úkol →
+  odpověď v okně i na CHIPu). Přepis jde přes OpenAI-compatible STT endpoint
+  (`PILOT_STT_BASE_URL`), nebo automaticky lokálně přes `faster-whisper` z `.venv`
+  (model `small` na CPU, lze změnit `PILOT_STT_MODEL` / `PILOT_STT_DEVICE`).
 - **Vision**: screenshot primárního monitoru se posílá modelu (OpenCode vision session /
   OpenAI-compatible `image_url`); multi-monitor a change-gating jsou v backlogu fáze 2B.
 
@@ -180,20 +183,28 @@ Poznámky:
 - Omezení: jen primární monitor, bez change-gatingu, bez Private mode (screenshot celé
   obrazovky); `--no-vision` vision vypne.
 
-### Hlas (`pilot listen`)
+### Hlas (`pilot app` a `pilot listen`)
 
-- Push-to-talk / toggle: stiskni `--key` (výchozí `f9`), mluv, další stisk nahrávání ukončí,
-  přepis se pošle do stejného brainu jako `ask` (odpovědi jdou do chipu, žádné TTS).
-- Konfigurace STT přes proměnné prostředí:
-  - `PILOT_STT_BASE_URL` (povinné, např. `https://api.openai.com/v1`),
-  - `PILOT_STT_API_KEY` (volitelné, Bearer),
-  - `PILOT_STT_MODEL` (výchozí `whisper-1`),
-  - `PILOT_STT_LANGUAGE` (výchozí `cs`; `auto` = bez jazyka),
-  - `PILOT_STT_TIMEOUT_SECS` (výchozí 60).
-- Funguje s libovolným OpenAI-compatible `/audio/transcriptions` (OpenAI, Groq, DeepSeek…)
-  i s lokálním `whisper.cpp` serverem (`whisper-server --inference-path /v1/audio/transcriptions`,
-  `PILOT_STT_BASE_URL=http://127.0.0.1:8178/v1`). Lokální model ale není přibalený v instalátoru.
-- `--fake` + `listen` po přepisu nic na ploše neprovede (hodí se na test řetězu bez rizika).
+- **Okno `pilot app` (Start menu → Pilot) poslouchá samo:** po otevření se spustí hands-free
+  smyčka — mikrofon se snímá průběžně, když začneš mluvit a pak ~0,9 s mlčíš, věta se přepíše,
+  pošle se do vestavěného mozku (výchozí `auto`: OpenCode, se screenshotem) a úkol se provede
+  v režimu **drive** (rizikové akce bez terminálu jsou zamítnuté, normální klik/psaní/scroll
+  funguje; `Esc Esc` běžící úkol zastaví). Odpověď se ukáže v okně (`TY: … / Pilot: …`) i na
+  velkém CHIPu. Režim lze změnit proměnnou `PILOT_MODE` (`dry-run`, `background`, `guide`, `drive`).
+- **Lokální přepis bez klíče:** když není `PILOT_STT_BASE_URL`, `pilot-voice` najde lokální
+  Python s `faster-whisper` (`D:\dev\pilot\.venv\Scripts\python.exe`, `PILOT_STT_PYTHON`, nebo
+  `.venv` v rodičích exe), spustí vestavěný helper `stt_helper.py` (model `small` na CPU,
+  ~3–4 s na větu včetně načtení modelu; `PILOT_STT_MODEL=medium|large-v3`,
+  `PILOT_STT_DEVICE=cuda` pokud jsou v `.venv` cuBLAS/cuDNN). Model se stáhne při prvním
+  použití (small ~460 MB, už je v cache).
+- **`pilot listen`** (terminál, push-to-talk / toggle): stiskni `--key` (výchozí `f9`), mluv,
+  další stisk nahrávání ukončí a přepis spustí úkol; používá stejný STT výběr jako okno.
+- **Cloud / vlastní endpoint:** proměnné `PILOT_STT_BASE_URL` (např.
+  `https://api.openai.com/v1`), `PILOT_STT_API_KEY`, `PILOT_STT_MODEL` (výchozí `whisper-1` pro
+  HTTP), `PILOT_STT_LANGUAGE` (výchozí `cs`; `auto` = bez jazyka), `PILOT_STT_TIMEOUT_SECS`
+  (výchozí 60). Funguje s OpenAI, Groq, DeepSeek… i s lokálním `whisper.cpp` serverem
+  (`PILOT_STT_BASE_URL=http://127.0.0.1:8178/v1`).
+- `--fake` + `listen` po přepisu nic na ploše neprovede (test řetězu bez rizika).
 
 ### MCP server (`pilot mcp`)
 
@@ -229,7 +240,7 @@ Poznámky:
 | `ask` | `<TEXT>` (pozicionální, povinné), `--provider <SPEC>` (výchozí `PILOT_PROVIDER` → `auto`), `--mode …`, `--fake`, `--no-vision`, `--no-chip`, `--approve`, `--allow-drive`, `--seconds <S>`, `--language <KÓD>` | Spustí mozek uvnitř procesu na volném portu a hned provede jeden textový úkol – bez druhého terminálu. |
 | `listen` | `--provider`, `--mode`, `--fake`, `--no-vision`, `--no-chip`, `--approve`, `--allow-drive`, `--key <F9…>` (výchozí `f9`), `--seconds`, `--language` | Hlasový vstup: stisk klávesy začne nahrávat, další stisk přepíše přes STT a spustí úkol. STT z env `PILOT_STT_*`. |
 | `mcp` | `--brain <URL>`, `--mode`, `--fake`, `--allow-drive`, `--seconds`, `--language` | Stdio MCP server (JSON-RPC 2.0) pro Claude Code/Codex; vyžaduje běžící `pilot serve`. |
-| `app` | – | Otevře nativní okno **Pilot** s verzí, tlačítkem **Zkontrolovat aktualizace**, **Stáhnout a nainstalovat** a odkazem na README. |
+| `app` | – | Otevře nativní okno **Pilot**: automaticky poslouchá (hands-free hlas → přepis → úkol → odpověď v okně/CHIPu) a obsahuje verzi, **Zkontrolovat aktualizace**, **Stáhnout a nainstalovat** a odkaz na README. |
 | `update` | `--check` (jen kontrola), `--yes` (bez ptaní) | Zkontroluje GitHub Releases; novější verzi stáhne, ověří SHA-256 a nainstaluje tichým installerem. |
 | `chip` | `<TEXT>` (pozicionální), `--seconds <S>` (výchozí `4.0`, omezeno na `0.5–60`) | Ukáže velký textový CHIP na obrazovce a po chvíli ho schová (jen Windows). |
 | `doctor` | `--provider <SPEC>` (výchozí `PILOT_PROVIDER` → `auto`) | Ověří prostředí: verzi a OS, Windows backend, existenci `~/.config/opencode/service.json`, preflight provideru, jestli mozek běží na `127.0.0.1:8765`, dostupnost chip overlay. Při chybě provideru skončí kódem 1. |

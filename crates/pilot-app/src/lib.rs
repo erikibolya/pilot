@@ -102,6 +102,8 @@ pub fn status_for_install(result: &Result<(), UpdateError>) -> (String, bool) {
 }
 
 #[cfg(windows)]
+mod voice;
+#[cfg(windows)]
 mod win;
 
 /// Opens the Pilot window and runs the Win32 message loop until closed.

@@ -23,8 +23,7 @@ use pilot_client::{
 };
 use pilot_protocol::{Mode, Platform, RiskLevel, SpeechKind, TaskStatus};
 use pilot_voice::{
-    encode_wav_pcm16_mono, has_speech, transcribe_wav, Hotkey, HotkeyEvent, MicRecorder, SttConfig,
-    SAMPLE_RATE,
+    encode_wav_pcm16_mono, has_speech, Hotkey, HotkeyEvent, MicRecorder, Stt, SAMPLE_RATE,
 };
 use pilot_windows::{Chip, WindowsExecutor};
 
@@ -626,7 +625,7 @@ async fn cmd_run(args: ClientArgs) -> Result<()> {
 }
 
 async fn cmd_listen(args: ClientArgs, provider: String, key: String) -> Result<()> {
-    let stt_cfg = SttConfig::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let stt = Stt::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
     let brain_cfg = BrainConfig {
         port: 0,
         provider,
@@ -641,7 +640,7 @@ async fn cmd_listen(args: ClientArgs, provider: String, key: String) -> Result<(
         handle.url(),
         handle.provider
     );
-    eprintln!("[info] STT: {} (model {})", stt_cfg.base_url, stt_cfg.model);
+    eprintln!("[info] STT: {}", stt.describe());
     let (hotkey, mut rx) = Hotkey::start(&key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut presenter = CliPresenter::new(args.no_chip);
     let confirmer = make_confirmer(args.approve);
@@ -684,7 +683,7 @@ async fn cmd_listen(args: ClientArgs, provider: String, key: String) -> Result<(
                         continue;
                     }
                     let wav = encode_wav_pcm16_mono(&samples, SAMPLE_RATE);
-                    let transcript = match transcribe_wav(&stt_cfg, &wav).await {
+                    let transcript = match stt.transcribe(&wav).await {
                         Ok(transcript) => transcript,
                         Err(error) => {
                             eprintln!("[chyba] Přepis selhal: {error}");

@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.2").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.3").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -240,10 +240,37 @@ describe("Pilot Settings shell", () => {
     });
     expect(JSON.stringify(lastSaved(saveSpy))).not.toContain("sk-test-123");
 
-    // Test action calls test_stt and shows the result.
+    // Live test opens the microphone in the runtime and streams updates back.
     fireEvent.click(screen.getByRole("button", { name: "Test speech recognition" }));
-    expect(await screen.findByText("Test completed")).toBeInTheDocument();
-    expect(screen.getByText(/cloud-http/)).toBeInTheDocument();
+    expect(await screen.findByText("Listening — speak now…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop test" })).toBeInTheDocument();
+
+    act(() => {
+      mockBackend.emitSttTest({
+        state: "listening",
+        active: true,
+        partial: "testovací přepis",
+        elapsed_ms: 1200,
+      });
+    });
+    expect(screen.getByTestId("stt-test-partial")).toHaveTextContent("testovací přepis");
+
+    act(() => {
+      mockBackend.emitSttTest({
+        state: "done",
+        active: false,
+        final_text: "Testovací přepis.",
+        partial: "Testovací přepis.",
+        record_ms: 2100,
+        latency_ms: 420,
+        elapsed_ms: 2600,
+      });
+    });
+    expect(await screen.findByTestId("stt-test-final")).toHaveTextContent("Testovací přepis.");
+    expect(screen.getByTestId("stt-test-stats")).toHaveTextContent(
+      "Recording 2.1 s · Final transcript 0.42 s",
+    );
+    expect(screen.getByRole("button", { name: "Test speech recognition" })).toBeInTheDocument();
 
     // Hybrid shows the final engine selector plus streaming partial fields.
     fireEvent.click(screen.getByRole("radio", { name: /Hybrid/ }));

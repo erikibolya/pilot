@@ -1,26 +1,33 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   Activity,
   AudioLines,
   Box,
-  CheckCircle2,
   Cloud,
   Cpu,
   GitMerge,
+  Loader2,
   Mic,
   Radio,
   SlidersHorizontal,
-  TriangleAlert,
+  Square,
   Volume2,
   Zap,
   type LucideIcon,
 } from "lucide-react";
 import { backend, errorMessage } from "../lib/backend";
+import { createIdleSttTest } from "../lib/defaults";
 import { useI18n } from "../i18n";
-import { STT_ENGINES, type PilotConfig, type SttEngineKind } from "../lib/types";
+import {
+  STT_ENGINES,
+  type PilotConfig,
+  type SttEngineKind,
+  type SttTestSnapshot,
+} from "../lib/types";
 import { cn } from "../lib/cn";
 import { HotkeyInput } from "../components/hotkey-input";
 import { SecretField } from "../components/secret-field";
+import { SttTestPanel } from "../components/stt-test-panel";
 import {
   Badge,
   Button,
@@ -53,22 +60,23 @@ const HYBRID_FINAL_OPTIONS: { value: SttEngineKind; labelKey: "voice.hybrid.fina
   { value: "local-cpu", labelKey: "voice.hybrid.finalEngine.localCpu" },
 ];
 
-interface TestResult {
-  ok: boolean;
-  message: string;
-}
-
 function vadMood(value: number): "low" | "medium" | "high" {
   if (value <= 0.01) return "low";
   if (value <= 0.035) return "medium";
   return "high";
 }
 
-export function VoicePage({ config, update }: PageProps) {
+export interface VoicePageProps extends PageProps {
+  flushSave?: () => Promise<void>;
+}
+
+export function VoicePage({ config, update, flushSave }: VoicePageProps) {
   const { t } = useI18n();
   const [microphones, setMicrophones] = useState<string[] | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<TestResult | null>(null);
+  const [sttTest, setSttTest] = useState<SttTestSnapshot>(() => createIdleSttTest());
+  const [testActionPending, setTestActionPending] = useState(false);
+  const sttTestRef = useRef(sttTest);
+  const lastEngineRef = useRef(config.voice.engine);
   const hotkeyDescId = useId();
 
   useEffect(() => {
@@ -86,6 +94,38 @@ export function VoicePage({ config, update }: PageProps) {
     };
   }, []);
 
+  useEffect(() => {
+    sttTestRef.current = sttTest;
+  }, [sttTest]);
+
+  // Subscribe to live test updates (preparing/listening/transcribing/done/error).
+  // Leaving the Voice page stops an active test so the microphone never stays
+  // open in the background.
+  useEffect(() => {
+    let cancelled = false;
+    backend
+      .getSttTest()
+      .then((snapshot) => {
+        if (!cancelled && snapshot.active) {
+          sttTestRef.current = snapshot;
+          setSttTest(snapshot);
+        }
+      })
+      .catch(() => undefined);
+    const unlisten = backend.onSttTest((snapshot) => {
+      if (cancelled) return;
+      sttTestRef.current = snapshot;
+      setSttTest(snapshot);
+    });
+    return () => {
+      cancelled = true;
+      void unlisten.then((fn) => fn()).catch(() => undefined);
+      if (sttTestRef.current.active) {
+        void backend.stopSttTest().catch(() => undefined);
+      }
+    };
+  }, []);
+
   const voice = config.voice;
   const engine = voice.engine;
   const isLocal = LOCAL_ENGINES.includes(engine);
@@ -94,18 +134,75 @@ export function VoicePage({ config, update }: PageProps) {
   const isCloudStream = engine === "cloud-stream";
   const isHybrid = engine === "hybrid";
 
-  const runTest = useCallback(async () => {
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const message = await backend.testStt(engine);
-      setTestResult({ ok: true, message });
-    } catch (err) {
-      setTestResult({ ok: false, message: errorMessage(err) });
-    } finally {
-      setTesting(false);
+  // Switching the engine invalidates a finished result from the previous engine.
+  useEffect(() => {
+    if (lastEngineRef.current === engine) return;
+    lastEngineRef.current = engine;
+    if (!sttTestRef.current.active) {
+      const idle = createIdleSttTest();
+      sttTestRef.current = idle;
+      setSttTest(idle);
     }
   }, [engine]);
+
+  const runTest = useCallback(async () => {
+    const current = sttTestRef.current;
+    if (current.active) {
+      if (current.state === "transcribing") return;
+      setTestActionPending(true);
+      try {
+        const snapshot = await backend.stopSttTest();
+        if (!snapshot.active) {
+          sttTestRef.current = snapshot;
+          setSttTest(snapshot);
+        }
+      } catch (err) {
+        const failed: SttTestSnapshot = {
+          ...current,
+          active: false,
+          state: "error",
+          detail: errorMessage(err),
+          reason: "",
+        };
+        sttTestRef.current = failed;
+        setSttTest(failed);
+      } finally {
+        setTestActionPending(false);
+      }
+      return;
+    }
+
+    const preparing: SttTestSnapshot = {
+      ...createIdleSttTest(),
+      active: true,
+      state: "preparing",
+      engine,
+    };
+    sttTestRef.current = preparing;
+    setSttTest(preparing);
+    setTestActionPending(true);
+    try {
+      // Make sure engine/model changes are persisted before the runtime reads
+      // the config for the test.
+      await flushSave?.();
+      const snapshot = await backend.startSttTest();
+      sttTestRef.current = snapshot;
+      setSttTest(snapshot);
+    } catch (err) {
+      const failed: SttTestSnapshot = {
+        ...createIdleSttTest(),
+        state: "error",
+        detail: errorMessage(err),
+      };
+      sttTestRef.current = failed;
+      setSttTest(failed);
+    } finally {
+      setTestActionPending(false);
+    }
+  }, [engine, flushSave]);
+
+  const testActive = sttTest.active;
+  const testTranscribing = sttTest.state === "transcribing";
 
   // pilot-settings validates the dictation language as "cs" or "en" (fallback "cs").
   const languageOptions: SelectOption[] = [
@@ -267,9 +364,24 @@ export function VoicePage({ config, update }: PageProps) {
         title={t("voice.settings.title")}
         description={t("voice.settings.description")}
         action={
-          <Button variant="secondary" size="sm" onClick={() => void runTest()} disabled={testing}>
-            <Activity aria-hidden="true" className={cn(testing && "pilot-anim-dot")} />
-            {testing ? t("voice.test.testing") : t("voice.test.button")}
+          <Button
+            variant={testActive ? "danger-soft" : "secondary"}
+            size="sm"
+            onClick={() => void runTest()}
+            disabled={testActionPending || testTranscribing}
+          >
+            {testTranscribing ? (
+              <Loader2 aria-hidden="true" className="pilot-anim-spin" />
+            ) : testActive ? (
+              <Square aria-hidden="true" />
+            ) : (
+              <Activity aria-hidden="true" />
+            )}
+            {testTranscribing
+              ? t("voice.test.transcribing")
+              : testActive
+                ? t("voice.test.stop")
+                : t("voice.test.button")}
           </Button>
         }
       >
@@ -408,18 +520,8 @@ export function VoicePage({ config, update }: PageProps) {
           ) : null}
         </div>
 
-        <div className="mt-5 space-y-2" aria-live="polite">
-          {testResult ? (
-            <Notice
-              tone={testResult.ok ? "success" : "danger"}
-              icon={testResult.ok ? CheckCircle2 : TriangleAlert}
-              title={testResult.ok ? t("voice.test.successTitle") : t("voice.test.errorTitle")}
-            >
-              <p className="break-words font-mono text-xs">{testResult.message}</p>
-            </Notice>
-          ) : (
-            <p className="text-xs leading-relaxed text-muted">{t("voice.test.hint")}</p>
-          )}
+        <div className="mt-5">
+          <SttTestPanel snapshot={sttTest} />
         </div>
       </SettingsCard>
 

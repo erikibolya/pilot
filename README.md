@@ -6,14 +6,14 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.2** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.3** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
 - **Tray-first app** — no desktop or Start menu clutter. Left-click the tray icon to open Settings; the menu has *Pause/Resume Listening*, *Check for Updates* and *Quit*.
 - **Modern Settings window** (Tauri v2 + React 19 + Tailwind CSS 4) — dark/light themes, accent colors, English and Czech, auto-save, inline help and diagnostics. Same desktop stack as [Atrium](https://github.com/erikibolya/atrium).
 - **Hands-free voice** — the microphone is always ready; speak, pause briefly, and Pilot transcribes, understands and acts. Push-to-talk toggle is available in Settings.
-- **Fast streaming speech-to-text** — persistent local faster-whisper worker on GPU (CUDA) or CPU with live partial transcripts; cloud HTTP (Groq/OpenAI-compatible), Deepgram streaming, hybrid (local partials + cloud final) and a native ONNX slot. Choose the engine in **Settings → Voice**.
+- **Fast streaming speech-to-text** — persistent local faster-whisper worker on GPU (CUDA) or CPU with live partial transcripts; cloud HTTP (Groq/OpenAI-compatible), Deepgram streaming, hybrid (local partials + cloud final) and a native ONNX slot. Choose the engine in **Settings → Voice** — the **Test speech recognition** button there records one utterance straight into the selected engine, shows live partials plus the final transcript with recording and finalize latency, and never sends anything to the brain or performs actions.
 - **Vision** — a screenshot of the primary monitor is attached to the task automatically (OpenCode vision sessions or OpenAI-compatible `image_url`). Toggle in **Settings → Brain & Integrations**.
 - **Overlays** — animated listening pill + live caption, redesigned glass CHIP for answers, colored control-frame glow around all monitors while Pilot is acting, and a clickable confirmation card with `Ctrl+Alt+Enter` / `Ctrl+Alt+Esc` (timeout = deny).
 - **Autonomy 0–4** — from *Prepare only* (nothing executes, everything is just proposed) through *Confirm everything* and *Cautious* (default) to *Independent* and *Full autonomy* (opt-in). Password-field typing and payments are separate opt-in switches; Pilot never reads or sends your passwords to any model.
@@ -31,7 +31,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.2.exe
+dist\Pilot-Setup-0.2.3.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.

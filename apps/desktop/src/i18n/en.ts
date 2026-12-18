@@ -154,7 +154,7 @@ export const en = {
   updates: {
     title: "Updates",
     description:
-      "Pilot checks GitHub Releases and verifies every installer's SHA-256 checksum before installing.",
+      "Pilot checks GitHub Releases, verifies the Ed25519-signed update manifest and checks the installer's SHA-256 before installing.",
     currentVersion: "Current version",
     check: "Check for updates",
     checking: "Checking for updates…",
@@ -237,7 +237,7 @@ export const en = {
       },
       "cloud-stream": {
         name: "Cloud streaming",
-        description: "Deepgram WebSocket session — connects when an utterance ends (no live partials in the runtime yet).",
+        description: "Deepgram WebSocket streaming — live partials while you speak and a final transcript when you stop.",
       },
       hybrid: {
         name: "Hybrid",
@@ -305,10 +305,25 @@ export const en = {
     },
     test: {
       button: "Test speech recognition",
-      testing: "Testing…",
-      successTitle: "Test completed",
+      stop: "Stop test",
+      preparing: "Preparing engine…",
+      listening: "Listening — speak now…",
+      transcribing: "Transcribing…",
+      doneTitle: "Recognized",
       errorTitle: "Test failed",
-      hint: "Validates the engine configuration (dependencies, URL and saved key); it does not load the model or open the microphone.",
+      cancelledTitle: "Test stopped",
+      placeholder: "Start speaking — the live transcript appears here.",
+      finalizing: "Finalizing transcript…",
+      preparingHint: "Starting the speech engine and microphone…",
+      hint: "Opens the microphone for one utterance and transcribes it directly with the selected engine. Nothing is sent to the brain and no actions are run; normal listening is paused during the test and restored afterwards.",
+      stats: "Recording {record} s · Final transcript {latency} s",
+      livePartials: "Live partials on",
+      finalOnly: "Final transcript only",
+      noSpeech: "No speech detected — check your microphone or lower the VAD threshold.",
+      cancelBeforeSpeech: "Test stopped before any speech was detected.",
+      cancelListeningChanged: "Test cancelled because listening was toggled.",
+      cancelConsent: "Consent is required before testing speech recognition.",
+      cancelled: "Test cancelled.",
     },
     activation: {
       title: "Activation & input",

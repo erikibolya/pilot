@@ -11,6 +11,7 @@
 //! - `pilot://update` — update progress notifications (future)
 //! - `pilot://toggle-listening` — `{ "enabled": bool }` emitted when listening is toggled
 //! - `pilot://check-updates` — asks the Settings window to run an update check
+//! - `pilot://stt-test` — [`SttTestSnapshot`] live updates for Settings → Voice test
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +28,7 @@ pub const EVENT_REPLY: &str = "pilot://reply";
 pub const EVENT_UPDATE: &str = "pilot://update";
 pub const EVENT_TOGGLE_LISTENING: &str = "pilot://toggle-listening";
 pub const EVENT_CHECK_UPDATES: &str = "pilot://check-updates";
+pub const EVENT_STT_TEST: &str = "pilot://stt-test";
 
 pub const STATUS_IDLE: &str = "idle";
 pub const STATUS_LISTENING: &str = "listening";
@@ -79,6 +81,45 @@ impl StatusSnapshot {
     }
 }
 
+/// Snapshot of the Settings → Voice live speech-recognition test.
+///
+/// States: `idle`, `preparing`, `listening`, `transcribing`, `done`, `error`,
+/// `cancelled`. `reason` carries a small machine-readable code for localized
+/// UI messages (`no_speech`, `before_speech`, `listening_changed`, `consent`,
+/// `cancelled`); `detail` carries raw error text from the engine or microphone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttTestSnapshot {
+    pub active: bool,
+    pub state: String,
+    pub engine: String,
+    pub partial: String,
+    pub final_text: String,
+    pub detail: String,
+    pub reason: String,
+    pub elapsed_ms: u64,
+    pub record_ms: u64,
+    pub latency_ms: Option<u64>,
+    pub partials: bool,
+}
+
+impl Default for SttTestSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            state: "idle".to_string(),
+            engine: String::new(),
+            partial: String::new(),
+            final_text: String::new(),
+            detail: String::new(),
+            reason: String::new(),
+            elapsed_ms: 0,
+            record_ms: 0,
+            latency_ms: None,
+            partials: false,
+        }
+    }
+}
+
 /// Application-managed state shared by tray handlers and Tauri commands.
 pub struct AppState {
     config: Mutex<PilotConfig>,
@@ -87,6 +128,9 @@ pub struct AppState {
     exiting: AtomicBool,
     generation: AtomicU64,
     secrets: Arc<dyn SecretStore>,
+    stt_test: Mutex<SttTestSnapshot>,
+    stt_test_requested: AtomicBool,
+    stt_test_stop: AtomicBool,
 }
 
 impl AppState {
@@ -114,6 +158,9 @@ impl AppState {
             exiting: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             secrets: pilot_settings::secret_store(),
+            stt_test: Mutex::new(SttTestSnapshot::default()),
+            stt_test_requested: AtomicBool::new(false),
+            stt_test_stop: AtomicBool::new(false),
         };
         (state, !existed)
     }
@@ -235,6 +282,87 @@ impl AppState {
         status.clone()
     }
 
+    fn stt_test_guard(&self) -> std::sync::MutexGuard<'_, SttTestSnapshot> {
+        self.stt_test
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Current live speech-recognition test snapshot.
+    pub fn stt_test_snapshot(&self) -> SttTestSnapshot {
+        self.stt_test_guard().clone()
+    }
+
+    /// Starts a one-utterance STT test. Returns the current snapshot unchanged
+    /// when a test is already running.
+    pub fn request_stt_test(&self, engine: &str) -> SttTestSnapshot {
+        let mut guard = self.stt_test_guard();
+        if guard.active {
+            return guard.clone();
+        }
+        *guard = SttTestSnapshot {
+            active: true,
+            state: "preparing".to_string(),
+            engine: engine.to_string(),
+            ..SttTestSnapshot::default()
+        };
+        let snapshot = guard.clone();
+        drop(guard);
+        self.stt_test_stop.store(false, Ordering::SeqCst);
+        self.stt_test_requested.store(true, Ordering::SeqCst);
+        snapshot
+    }
+
+    /// Requests the runtime to stop an active STT test. The runtime still
+    /// finalizes an in-progress utterance (or reports cancellation) and emits
+    /// the terminal snapshot.
+    pub fn stop_stt_test(&self) -> SttTestSnapshot {
+        let snapshot = self.stt_test_guard().clone();
+        if snapshot.active {
+            self.stt_test_stop.store(true, Ordering::SeqCst);
+        } else {
+            self.stt_test_requested.store(false, Ordering::SeqCst);
+            self.stt_test_stop.store(false, Ordering::SeqCst);
+        }
+        snapshot
+    }
+
+    /// Runtime-side progress update for the STT test snapshot.
+    pub fn update_stt_test(
+        &self,
+        update: impl FnOnce(&mut SttTestSnapshot),
+    ) -> SttTestSnapshot {
+        let mut guard = self.stt_test_guard();
+        update(&mut guard);
+        guard.clone()
+    }
+
+    /// Finishes an STT test: applies the terminal state, clears the request
+    /// and stop flags, and returns the final snapshot.
+    pub fn finish_stt_test(
+        &self,
+        update: impl FnOnce(&mut SttTestSnapshot),
+    ) -> SttTestSnapshot {
+        let mut guard = self.stt_test_guard();
+        update(&mut guard);
+        guard.active = false;
+        let snapshot = guard.clone();
+        drop(guard);
+        self.stt_test_requested.store(false, Ordering::SeqCst);
+        self.stt_test_stop.store(false, Ordering::SeqCst);
+        snapshot
+    }
+
+    /// True while the runtime should own the microphone for a test.
+    pub fn stt_test_requested(&self) -> bool {
+        self.stt_test_requested.load(Ordering::SeqCst)
+    }
+
+    /// True once the user asked to stop the active test.
+    pub fn stt_test_stop_requested(&self) -> bool {
+        self.stt_test_stop.load(Ordering::SeqCst)
+    }
+
     /// Updates only the detail line (keeps status and listening intent).
     pub fn set_detail(&self, detail: impl Into<String>) -> StatusSnapshot {
         let mut status = self.status_guard();
@@ -347,6 +475,11 @@ pub fn emit_check_updates(app: &AppHandle) {
     let _ = app.emit(EVENT_CHECK_UPDATES, ());
 }
 
+/// Emits `pilot://stt-test` with the current [SttTestSnapshot].
+pub fn emit_stt_test(app: &AppHandle, snapshot: &SttTestSnapshot) {
+    let _ = app.emit(EVENT_STT_TEST, snapshot);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +548,73 @@ mod tests {
         assert!(!state.is_exiting());
         state.request_exit();
         assert!(state.is_exiting());
+    }
+
+    #[test]
+    fn stt_test_request_stop_and_finish_flow() {
+        let (state, _) = AppState::load();
+        let idle = state.stt_test_snapshot();
+        assert_eq!(idle.state, "idle");
+        assert!(!idle.active);
+        assert!(!state.stt_test_requested());
+        assert!(!state.stt_test_stop_requested());
+
+        let snap = state.request_stt_test("local-gpu");
+        assert!(snap.active);
+        assert_eq!(snap.state, "preparing");
+        assert_eq!(snap.engine, "local-gpu");
+        assert!(state.stt_test_requested());
+        assert!(!state.stt_test_stop_requested());
+
+        // A second request while active keeps the running test intact.
+        let second = state.request_stt_test("cloud-http");
+        assert_eq!(second.engine, "local-gpu");
+        assert_eq!(second.state, "preparing");
+
+        let listening = state.update_stt_test(|s| {
+            s.state = "listening".to_string();
+            s.partial = "ahoj".to_string();
+            s.elapsed_ms = 700;
+        });
+        assert!(listening.active);
+        assert_eq!(listening.partial, "ahoj");
+
+        let stopped = state.stop_stt_test();
+        assert!(stopped.active);
+        assert_eq!(stopped.state, "listening");
+        assert!(state.stt_test_stop_requested());
+
+        let finished = state.finish_stt_test(|s| {
+            s.state = "done".to_string();
+            s.final_text = "Ahoj.".to_string();
+            s.latency_ms = Some(123);
+            s.elapsed_ms = 1700;
+        });
+        assert!(!finished.active);
+        assert_eq!(finished.state, "done");
+        assert_eq!(finished.final_text, "Ahoj.");
+        assert_eq!(finished.latency_ms, Some(123));
+        assert!(!state.stt_test_requested());
+        assert!(!state.stt_test_stop_requested());
+        assert!(!state.stt_test_snapshot().active);
+
+        // Stopping while idle is a harmless no-op.
+        let idle_again = state.stop_stt_test();
+        assert!(!idle_again.active);
+        assert!(!state.stt_test_stop_requested());
+    }
+
+    #[test]
+    fn stt_test_snapshot_serializes_expected_fields() {
+        let default = SttTestSnapshot::default();
+        let value = serde_json::to_value(&default).expect("snapshot serializes");
+        assert_eq!(value["active"], false);
+        assert_eq!(value["state"], "idle");
+        assert_eq!(value["partial"], "");
+        assert_eq!(value["final_text"], "");
+        assert!(value["latency_ms"].is_null());
+        let restored: SttTestSnapshot =
+            serde_json::from_value(value).expect("snapshot roundtrips");
+        assert_eq!(restored, default);
     }
 }

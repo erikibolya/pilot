@@ -17,8 +17,26 @@ import {
   type LocalModel,
   type PilotConfig,
   type SttEngineKind,
+  type SttTestSnapshot,
   type ThemePreference,
 } from "./types";
+
+/** Idle snapshot matching `pilot_desktop_lib::state::SttTestSnapshot::default()`. */
+export function createIdleSttTest(): SttTestSnapshot {
+  return {
+    active: false,
+    state: "idle",
+    engine: "",
+    partial: "",
+    final_text: "",
+    detail: "",
+    reason: "",
+    elapsed_ms: 0,
+    record_ms: 0,
+    latency_ms: null,
+    partials: false,
+  };
+}
 
 /**
  * Mirror of `pilot_settings::default_config()` (crates/pilot-settings).

@@ -33,6 +33,7 @@ use crate::state::{self, AppState, STATUS_LISTENING, STATUS_THINKING, STATUS_TRA
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_TURN: Duration = Duration::from_secs(32);
+const MAX_STT_TEST: Duration = Duration::from_secs(20);
 
 /// Starts the voice runtime on its own background thread.
 pub fn start(app: AppHandle) {
@@ -448,6 +449,493 @@ struct McpRuntime {
     key: String,
 }
 
+fn stt_test_update(
+    app: &AppHandle,
+    update: impl FnOnce(&mut state::SttTestSnapshot),
+) -> state::SttTestSnapshot {
+    let snapshot = app.state::<AppState>().update_stt_test(update);
+    state::emit_stt_test(app, &snapshot);
+    snapshot
+}
+
+fn stt_test_finish(
+    app: &AppHandle,
+    update: impl FnOnce(&mut state::SttTestSnapshot),
+) -> state::SttTestSnapshot {
+    let snapshot = app.state::<AppState>().finish_stt_test(update);
+    state::emit_stt_test(app, &snapshot);
+    snapshot
+}
+
+fn stt_test_cancel_code(app: &AppHandle, was_listening: bool) -> &'static str {
+    let state = app.state::<AppState>();
+    if state.stt_test_stop_requested() {
+        "cancelled"
+    } else if !state.is_exiting() && state.is_listening() != was_listening {
+        "listening_changed"
+    } else {
+        "cancelled"
+    }
+}
+
+fn finish_stt_test_cancelled(app: &AppHandle, was_listening: bool, record_ms: u64) {
+    let code = stt_test_cancel_code(app, was_listening);
+    stt_test_finish(app, |s| {
+        s.state = "cancelled".to_string();
+        s.reason = code.to_string();
+        s.detail.clear();
+        s.record_ms = record_ms;
+        s.elapsed_ms = record_ms;
+    });
+}
+
+/// Waits until the user stops/cancels the STT test, toggles listening or exits.
+async fn wait_stt_test_cancel(app: &AppHandle, was_listening: bool) {
+    loop {
+        {
+            let state = app.state::<AppState>();
+            if state.stt_test_stop_requested()
+                || state.is_exiting()
+                || state.is_listening() != was_listening
+            {
+                return;
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Keeps the authenticated local HTTP MCP server in sync with settings.
+fn ensure_mcp_runtime(
+    app: &AppHandle,
+    config: &PilotConfig,
+    brain_url: &str,
+    mcp_runtime: &mut Option<McpRuntime>,
+) {
+    let token = {
+        let store = app.state::<AppState>().secret_store_arc();
+        store
+            .get("mcp_token")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let desired_key = if config.mcp.enabled && !token.is_empty() {
+        format!(
+            "{}|{}|{}|{}|{}",
+            config.mcp.port, config.mcp.allow_drive, config.brain.language, brain_url, token
+        )
+    } else {
+        String::new()
+    };
+    let current_key = mcp_runtime
+        .as_ref()
+        .map(|runtime| runtime.key.clone())
+        .unwrap_or_default();
+    if desired_key == current_key {
+        return;
+    }
+    if let Some(mut runtime) = mcp_runtime.take() {
+        if let Some(shutdown) = runtime.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        runtime.handle.abort();
+    }
+    if desired_key.is_empty() {
+        return;
+    }
+    if let Ok(bind) = format!("127.0.0.1:{}", config.mcp.port).parse() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let http_config = HttpMcpConfig {
+            bind,
+            token,
+            mcp: pilot_mcp::McpConfig {
+                brain_url: brain_url.to_string(),
+                mode: Mode::DryRun,
+                fake: false,
+                allow_drive: config.mcp.allow_drive,
+                language: config.brain.language.clone(),
+                run_timeout: Duration::from_secs(120),
+            },
+        };
+        let task_handle = tokio::spawn(async move {
+            let shutdown = async move {
+                let _ = shutdown_rx.await;
+            };
+            if let Err(error) = pilot_mcp::serve_http(http_config, shutdown).await {
+                eprintln!("[pilot-desktop] MCP HTTP server stopped: {error}");
+            }
+        });
+        *mcp_runtime = Some(McpRuntime {
+            shutdown: Some(shutdown_tx),
+            handle: task_handle,
+            key: desired_key,
+        });
+        state::append_audit(&format!("[mcp] HTTP server on http://{bind}/mcp"));
+    } else {
+        state::append_audit("[mcp] invalid MCP port in settings");
+    }
+}
+
+/// Settings → Voice live test: records one utterance straight into the
+/// selected STT engine, emits live partials/final text and timing, and never
+/// contacts the brain or executes any actions. Regular listening is suspended
+/// while this runs; the caller restores the previous listening state.
+async fn run_stt_test(
+    app: &AppHandle,
+    config: &PilotConfig,
+    engine: &SttEngine,
+    was_listening: bool,
+) {
+    let engine_kind = engine.kind();
+    let partials_enabled = engine_kind == EngineKind::CloudStream
+        || (config.voice.streaming_partials && engine.supports_partials());
+    let engine_desc = engine.describe();
+
+    {
+        let state = app.state::<AppState>();
+        let changed_while_preparing = !state.is_exiting() && state.is_listening() != was_listening;
+        if state.stt_test_stop_requested() || state.is_exiting() || changed_while_preparing {
+            finish_stt_test_cancelled(app, was_listening, 0);
+            return;
+        }
+    }
+
+    stt_test_update(app, |s| {
+        s.active = true;
+        s.state = "preparing".to_string();
+        s.engine = engine_kind.as_str().to_string();
+        s.partial.clear();
+        s.final_text.clear();
+        s.detail = engine_desc.clone();
+        s.reason.clear();
+        s.elapsed_ms = 0;
+        s.record_ms = 0;
+        s.latency_ms = None;
+        s.partials = partials_enabled;
+    });
+
+    // Connect the live Deepgram session before opening the microphone so the
+    // first words are not lost; cancel still works while connecting.
+    let mut live_stream: Option<DeepgramLive> = None;
+    if engine_kind == EngineKind::CloudStream {
+        let stream_cfg = cloud_stream_config(app, config);
+        tokio::select! {
+            result = DeepgramLive::connect(&stream_cfg) => {
+                match result {
+                    Ok(live) => live_stream = Some(live),
+                    Err(error) => {
+                        let message = format!("Deepgram stream error: {error}");
+                        stt_test_finish(app, |s| {
+                            s.state = "error".to_string();
+                            s.detail = message;
+                            s.reason.clear();
+                        });
+                        return;
+                    }
+                }
+            }
+            _ = wait_stt_test_cancel(app, was_listening) => {
+                finish_stt_test_cancelled(app, was_listening, 0);
+                return;
+            }
+        }
+        {
+            let state = app.state::<AppState>();
+            let changed = !state.is_exiting() && state.is_listening() != was_listening;
+            if state.stt_test_stop_requested() || state.is_exiting() || changed {
+                if let Some(live) = live_stream.take() {
+                    live.abort();
+                }
+                finish_stt_test_cancelled(app, was_listening, 0);
+                return;
+            }
+        }
+    }
+
+    let recorder = match MicRecorder::start() {
+        Ok(recorder) => recorder,
+        Err(error) => {
+            let message = format!("Microphone error: {error}");
+            stt_test_finish(app, |s| {
+                s.state = "error".to_string();
+                s.detail = message;
+                s.reason.clear();
+            });
+            return;
+        }
+    };
+    let started = Instant::now();
+    stt_test_update(app, |s| {
+        s.active = true;
+        s.state = "listening".to_string();
+        s.partial.clear();
+        s.final_text.clear();
+        s.reason.clear();
+        s.elapsed_ms = 0;
+        s.record_ms = 0;
+        s.latency_ms = None;
+    });
+
+    let threshold = config.voice.vad_threshold.clamp(0.001, 0.2);
+    let silence_limit = Duration::from_millis(config.voice.silence_ms.clamp(200, 5000));
+    let mut speech_started = false;
+    let mut last_voice = Instant::now();
+    let mut last_partial = Instant::now() - PARTIAL_INTERVAL;
+    let mut partial_task: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+    let mut live_sent_samples: usize = 0;
+    let mut last_emitted_partial = String::new();
+    let mut last_tick_emit = Instant::now();
+    let mut live_failure: Option<String> = None;
+    let mut cancelled = false;
+    let mut stop_clicked = false;
+
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+
+        if partial_task.as_ref().is_some_and(|task| task.is_finished()) {
+            if let Some(task) = partial_task.take() {
+                if let Ok(Ok(text)) = task.await {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() && text != last_emitted_partial {
+                        last_emitted_partial = text.clone();
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        stt_test_update(app, |s| {
+                            s.state = "listening".to_string();
+                            s.partial = text;
+                            s.elapsed_ms = elapsed;
+                        });
+                    }
+                }
+            }
+        }
+
+        {
+            let state = app.state::<AppState>();
+            if state.is_exiting() || state.is_listening() != was_listening {
+                cancelled = true;
+                break;
+            }
+            if state.stt_test_stop_requested() {
+                stop_clicked = true;
+                break;
+            }
+        }
+
+        let snapshot = recorder.snapshot();
+        if let Some(live) = live_stream.as_mut() {
+            if snapshot.len() > live_sent_samples {
+                let _ = live.send_samples(&snapshot[live_sent_samples..]);
+                live_sent_samples = snapshot.len();
+            }
+            while let Some(event) = live.try_recv() {
+                match event {
+                    LiveEvent::Partial { text, .. } | LiveEvent::Final { text } => {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() && text != last_emitted_partial {
+                            last_emitted_partial = text.clone();
+                            speech_started = true;
+                            last_voice = Instant::now();
+                            let elapsed = started.elapsed().as_millis() as u64;
+                            stt_test_update(app, |s| {
+                                s.state = "listening".to_string();
+                                s.partial = text;
+                                s.elapsed_ms = elapsed;
+                            });
+                        }
+                    }
+                    LiveEvent::Error { message } => {
+                        live_failure = Some(message);
+                        break;
+                    }
+                }
+            }
+            if live_failure.is_some() {
+                break;
+            }
+        }
+
+        let tail_len = (SAMPLE_RATE as usize * 700 / 1000).min(snapshot.len());
+        let tail = if tail_len == 0 {
+            &[][..]
+        } else {
+            &snapshot[snapshot.len() - tail_len..]
+        };
+        if has_speech(tail, threshold) {
+            speech_started = true;
+            last_voice = Instant::now();
+        }
+        if speech_started && last_voice.elapsed() >= silence_limit {
+            break;
+        }
+        if started.elapsed() >= MAX_STT_TEST {
+            break;
+        }
+
+        // Keep the elapsed timer moving even before partials exist (e.g. cloud-http).
+        if last_tick_emit.elapsed() >= Duration::from_millis(250) {
+            last_tick_emit = Instant::now();
+            let elapsed = started.elapsed().as_millis() as u64;
+            stt_test_update(app, |s| {
+                s.elapsed_ms = elapsed;
+            });
+        }
+
+        if partial_task.is_none()
+            && speech_started
+            && partials_enabled
+            && engine_kind != EngineKind::CloudStream
+            && last_partial.elapsed() >= PARTIAL_INTERVAL
+            && snapshot.len() > SAMPLE_RATE as usize / 2
+        {
+            let window_start = snapshot.len().saturating_sub(SAMPLE_RATE as usize * 12);
+            let slice = &snapshot[window_start..];
+            let trimmed = trim_silence(slice, (threshold * 0.25).clamp(0.001, 0.05), 120);
+            last_partial = Instant::now();
+            if trimmed.len() > SAMPLE_RATE as usize / 2 {
+                let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
+                let engine_for_partial = engine.clone();
+                partial_task = Some(tokio::spawn(async move {
+                    engine_for_partial
+                        .transcribe_partial(&wav)
+                        .await
+                        .map(|transcript| transcript.text)
+                        .map_err(|error| error.to_string())
+                }));
+            }
+        }
+    }
+    let stop_at = Instant::now();
+    let record_ms = stop_at.duration_since(started).as_millis() as u64;
+    if let Some(task) = partial_task.take() {
+        task.abort();
+    }
+
+    if cancelled {
+        if let Some(live) = live_stream.take() {
+            live.abort();
+        }
+        finish_stt_test_cancelled(app, was_listening, record_ms);
+        return;
+    }
+
+    let samples = match recorder.stop() {
+        Ok(samples) => samples,
+        Err(error) => {
+            if let Some(live) = live_stream.take() {
+                live.abort();
+            }
+            let message = format!("Recording error: {error}");
+            stt_test_finish(app, |s| {
+                s.state = "error".to_string();
+                s.detail = message;
+                s.reason.clear();
+                s.record_ms = record_ms;
+                s.elapsed_ms = record_ms;
+            });
+            return;
+        }
+    };
+
+    if let Some(error) = live_failure {
+        if let Some(live) = live_stream.take() {
+            live.abort();
+        }
+        stt_test_finish(app, |s| {
+            s.state = "error".to_string();
+            s.detail = format!("Deepgram stream error: {error}");
+            s.reason.clear();
+            s.record_ms = record_ms;
+            s.elapsed_ms = record_ms;
+        });
+        return;
+    }
+
+    if !speech_started || samples.len() < SAMPLE_RATE as usize / 4 {
+        if let Some(live) = live_stream.take() {
+            live.abort();
+        }
+        if stop_clicked && !speech_started {
+            stt_test_finish(app, |s| {
+                s.state = "cancelled".to_string();
+                s.reason = "before_speech".to_string();
+                s.detail.clear();
+                s.record_ms = record_ms;
+                s.elapsed_ms = record_ms;
+            });
+        } else {
+            stt_test_finish(app, |s| {
+                s.state = "error".to_string();
+                s.reason = "no_speech".to_string();
+                s.detail.clear();
+                s.record_ms = record_ms;
+                s.elapsed_ms = record_ms;
+            });
+        }
+        return;
+    }
+
+    stt_test_update(app, |s| {
+        s.state = "transcribing".to_string();
+        s.record_ms = record_ms;
+        s.elapsed_ms = record_ms;
+    });
+
+    let trimmed = trim_silence(&samples, (threshold * 0.25).clamp(0.001, 0.05), 150);
+    let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
+    let result: Result<String, String> = if let Some(live) = live_stream.take() {
+        live.finish()
+            .await
+            .map(|transcript| transcript.text)
+            .map_err(|error| error.to_string())
+    } else {
+        engine
+            .transcribe(&wav)
+            .await
+            .map(|transcript| transcript.text)
+            .map_err(|error| error.to_string())
+    };
+    let latency_ms = stop_at.elapsed().as_millis() as u64;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    match result {
+        Ok(text) => {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                stt_test_finish(app, |s| {
+                    s.state = "error".to_string();
+                    s.reason = "no_speech".to_string();
+                    s.detail.clear();
+                    s.record_ms = record_ms;
+                    s.latency_ms = Some(latency_ms);
+                    s.elapsed_ms = elapsed_ms;
+                });
+            } else {
+                stt_test_finish(app, |s| {
+                    s.state = "done".to_string();
+                    s.final_text = text;
+                    s.reason.clear();
+                    s.record_ms = record_ms;
+                    s.latency_ms = Some(latency_ms);
+                    s.elapsed_ms = elapsed_ms;
+                });
+            }
+        }
+        Err(error) => {
+            stt_test_finish(app, |s| {
+                s.state = "error".to_string();
+                s.reason.clear();
+                s.detail = format!("Transcription error: {error}");
+                s.record_ms = record_ms;
+                s.latency_ms = Some(latency_ms);
+                s.elapsed_ms = elapsed_ms;
+            });
+        }
+    }
+}
+
 async fn voice_loop(app: AppHandle) {
     pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
@@ -512,6 +1000,17 @@ async fn voice_loop(app: AppHandle) {
 
         // --- Consent gate: nothing leaves the machine before consent ---------
         if !config.general.consent_given {
+            {
+                let state = app.state::<AppState>();
+                if state.stt_test_requested() {
+                    let snapshot = state.finish_stt_test(|s| {
+                        s.state = "cancelled".to_string();
+                        s.reason = "consent".to_string();
+                        s.detail.clear();
+                    });
+                    state::emit_stt_test(&app, &snapshot);
+                }
+            }
             if let Some(receiver) = overlay_actions.as_mut() {
                 while receiver.try_recv().is_ok() {}
             }
@@ -555,8 +1054,11 @@ async fn voice_loop(app: AppHandle) {
             keys_generation = generation;
         }
 
+        let test_requested = app.state::<AppState>().stt_test_requested();
+
         // --- Embedded brain (starts even while listening is paused) ----------
-        if brain_key != next_brain_key {
+        // Skipped while a live STT test runs so a broken brain cannot block it.
+        if !test_requested && brain_key != next_brain_key {
             if let Some(mut old) = brain.take() {
                 old.shutdown();
             }
@@ -569,7 +1071,7 @@ async fn voice_loop(app: AppHandle) {
             }
             brain_retry_after = Instant::now();
         }
-        if brain.is_none() && Instant::now() >= brain_retry_after {
+        if !test_requested && brain.is_none() && Instant::now() >= brain_retry_after {
             match start_embedded_brain(&app, &config).await {
                 Ok(handle) => {
                     let resolved_provider = handle.provider.clone();
@@ -599,80 +1101,16 @@ async fn voice_loop(app: AppHandle) {
                 }
             }
         }
-        let Some(brain_handle) = brain.as_ref() else {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            continue;
-        };
-        let brain_url = brain_handle.url();
-
-        // --- Authenticated HTTP MCP server (when enabled + token saved) -------
-        {
-            let token = {
-                let store = app.state::<AppState>().secret_store_arc();
-                store
-                    .get("mcp_token")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
+        if !test_requested {
+            let Some(brain_handle) = brain.as_ref() else {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
             };
-            let desired_key = if config.mcp.enabled && !token.is_empty() {
-                format!(
-                    "{}|{}|{}|{}|{}",
-                    config.mcp.port, config.mcp.allow_drive, config.brain.language, brain_url, token
-                )
-            } else {
-                String::new()
-            };
-            let current_key = mcp_runtime
-                .as_ref()
-                .map(|runtime| runtime.key.clone())
-                .unwrap_or_default();
-            if desired_key != current_key {
-                if let Some(mut runtime) = mcp_runtime.take() {
-                    if let Some(shutdown) = runtime.shutdown.take() {
-                        let _ = shutdown.send(());
-                    }
-                    runtime.handle.abort();
-                }
-                if !desired_key.is_empty() {
-                    if let Ok(bind) = format!("127.0.0.1:{}", config.mcp.port).parse() {
-                        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-                        let http_config = HttpMcpConfig {
-                            bind,
-                            token,
-                            mcp: pilot_mcp::McpConfig {
-                                brain_url: brain_url.clone(),
-                                mode: Mode::DryRun,
-                                fake: false,
-                                allow_drive: config.mcp.allow_drive,
-                                language: config.brain.language.clone(),
-                                run_timeout: Duration::from_secs(120),
-                            },
-                        };
-                        let task_handle = tokio::spawn(async move {
-                            let shutdown = async move {
-                                let _ = shutdown_rx.await;
-                            };
-                            if let Err(error) = pilot_mcp::serve_http(http_config, shutdown).await {
-                                eprintln!("[pilot-desktop] MCP HTTP server stopped: {error}");
-                            }
-                        });
-                        mcp_runtime = Some(McpRuntime {
-                            shutdown: Some(shutdown_tx),
-                            handle: task_handle,
-                            key: desired_key,
-                        });
-                        state::append_audit(&format!("[mcp] HTTP server on http://{bind}/mcp"));
-                    } else {
-                        state::append_audit("[mcp] invalid MCP port in settings");
-                    }
-                }
-            }
+            // --- Authenticated HTTP MCP server (enabled + token saved) --------
+            ensure_mcp_runtime(&app, &config, &brain_handle.url(), &mut mcp_runtime);
         }
 
-        if !active {
+        if !active && !test_requested {
             // Controls on the paused overlay stay alive even when we are not
             // listening: play resumes, stop dismisses the paused pill.
             if let Some(receiver) = overlay_actions.as_mut() {
@@ -705,19 +1143,24 @@ async fn voice_loop(app: AppHandle) {
             tokio::time::sleep(Duration::from_millis(140)).await;
             continue;
         }
-        paused_overlay = false;
+        if !test_requested {
+            paused_overlay = false;
+        }
 
         // --- STT engine (rebuilt only when voice settings/secrets change) ----
         if engine.is_none()
             && engine_key == next_engine_key
             && Instant::now() < engine_retry_after
+            && !test_requested
         {
             tokio::time::sleep(Duration::from_millis(150)).await;
             continue;
         }
         if engine_key != next_engine_key || engine.is_none() {
             engine = None;
-            set_listening_detail(&app, "Starting speech engine…");
+            if !test_requested {
+                set_listening_detail(&app, "Starting speech engine…");
+            }
             let build_app = app.clone();
             let build_config = config.clone();
             let build_result = tokio::task::spawn_blocking(move || {
@@ -730,11 +1173,22 @@ async fn voice_loop(app: AppHandle) {
                     engine = Some(built);
                     engine_key = next_engine_key.clone();
                     engine_retry_after = Instant::now();
-                    set_listening_detail(&app, format!("Listening · {describe}"));
+                    if !test_requested {
+                        set_listening_detail(&app, format!("Listening · {describe}"));
+                    }
                 }
                 Ok(Err(error)) => {
                     engine_key = next_engine_key.clone();
                     engine_retry_after = Instant::now() + Duration::from_secs(5);
+                    if test_requested {
+                        stt_test_finish(&app, |s| {
+                            s.state = "error".to_string();
+                            s.reason.clear();
+                            s.detail = format!("Speech recognition error: {error}");
+                        });
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        continue 'outer;
+                    }
                     set_listening_detail(&app, format!("Speech recognition error: {error}"));
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue;
@@ -742,6 +1196,16 @@ async fn voice_loop(app: AppHandle) {
                 Err(join_error) => {
                     engine_key = next_engine_key.clone();
                     engine_retry_after = Instant::now() + Duration::from_secs(5);
+                    if test_requested {
+                        stt_test_finish(&app, |s| {
+                            s.state = "error".to_string();
+                            s.reason.clear();
+                            s.detail =
+                                format!("Speech recognition error: builder failed ({join_error})");
+                        });
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        continue 'outer;
+                    }
                     set_listening_detail(
                         &app,
                         format!("Speech recognition error: builder failed ({join_error})"),
@@ -754,6 +1218,24 @@ async fn voice_loop(app: AppHandle) {
         let Some(engine_ref) = engine.as_ref() else {
             continue;
         };
+
+        // --- Settings → Voice live test (no brain, no actions) ----------------
+        if test_requested {
+            if let Some(overlay) = &listening_overlay {
+                overlay.hide();
+            }
+            if let Some(frame) = &control_frame {
+                frame.hide();
+            }
+            run_stt_test(&app, &config, engine_ref, active).await;
+            if paused_overlay {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.show_paused();
+                }
+            }
+            continue 'outer;
+        }
+        paused_overlay = false;
 
         // --- Optional push-to-talk (toggle) when hands-free is off -----------
         let mut ptt: Option<(Hotkey, tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>)> = None;
@@ -781,7 +1263,10 @@ async fn voice_loop(app: AppHandle) {
                     }
                     _ = tokio::time::sleep(Duration::from_millis(150)) => {
                         let state = app.state::<AppState>();
-                        if !state.is_listening() || state.generation() != generation {
+                        if !state.is_listening()
+                            || state.generation() != generation
+                            || state.stt_test_requested()
+                        {
                             break;
                         }
                     }
@@ -879,7 +1364,7 @@ async fn voice_loop(app: AppHandle) {
                         manual_stop = true;
                     }
                 }
-                if !state.is_listening() {
+                if !state.is_listening() || state.stt_test_requested() {
                     manual_stop = true;
                 }
             }
@@ -1161,36 +1646,35 @@ async fn voice_loop(app: AppHandle) {
                 &mut presenter,
                 &confirmer,
             ));
-            if stop_watcher.is_some() || overlay_actions.is_some() {
-                loop {
-                    tokio::select! {
-                        result = &mut task => break TaskFinished::Outcome(result),
-                        _ = tokio::time::sleep(Duration::from_millis(80)) => {
-                            let mut stop_now = stop_watcher
-                                .as_ref()
-                                .is_some_and(|watcher| watcher.stop_requested());
-                            if !app.state::<AppState>().is_listening() {
+            loop {
+                tokio::select! {
+                    result = &mut task => break TaskFinished::Outcome(result),
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                        let mut stop_now = stop_watcher
+                            .as_ref()
+                            .is_some_and(|watcher| watcher.stop_requested());
+                        {
+                            let state = app.state::<AppState>();
+                            if !state.is_listening() || state.stt_test_requested() {
                                 stop_now = true;
                             }
-                            if let Some(receiver) = overlay_actions.as_mut() {
-                                while let Ok(action) = receiver.try_recv() {
-                                    match action {
-                                        ListeningAction::Stop => stop_now = true,
-                                        ListeningAction::TogglePause => {
-                                            set_listening_external(&app, false);
-                                            stop_now = true;
-                                        }
+                        }
+                        if let Some(receiver) = overlay_actions.as_mut() {
+                            while let Ok(action) = receiver.try_recv() {
+                                match action {
+                                    ListeningAction::Stop => stop_now = true,
+                                    ListeningAction::TogglePause => {
+                                        set_listening_external(&app, false);
+                                        stop_now = true;
                                     }
                                 }
                             }
-                            if stop_now {
-                                break TaskFinished::Stopped;
-                            }
+                        }
+                        if stop_now {
+                            break TaskFinished::Stopped;
                         }
                     }
                 }
-            } else {
-                TaskFinished::Outcome(task.await)
             }
         };
 

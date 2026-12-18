@@ -9,7 +9,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { createDefaultConfig, normalizeConfig } from "./defaults";
+import { createDefaultConfig, createIdleSttTest, normalizeConfig } from "./defaults";
 import {
   APP_VERSION,
   README_URL,
@@ -20,6 +20,7 @@ import {
   type AppInfo,
   type PilotConfig,
   type StatusSnapshot,
+  type SttTestSnapshot,
   type UpdateCheckResult,
 } from "./types";
 
@@ -30,6 +31,7 @@ export const EVENTS = {
   update: "pilot://update",
   toggleListening: "pilot://toggle-listening",
   checkUpdates: "pilot://check-updates",
+  sttTest: "pilot://stt-test",
 } as const;
 
 export interface ToggleListeningPayload {
@@ -48,7 +50,9 @@ export interface PilotBackend {
   getStatus(): Promise<StatusSnapshot>;
   setListening(enabled: boolean): Promise<StatusSnapshot>;
   testBrain(spec: string): Promise<string>;
-  testStt(engine: string): Promise<string>;
+  getSttTest(): Promise<SttTestSnapshot>;
+  startSttTest(): Promise<SttTestSnapshot>;
+  stopSttTest(): Promise<SttTestSnapshot>;
   listMicrophones(): Promise<string[]>;
   getAppInfo(): Promise<AppInfo>;
   openConfigFolder(): Promise<void>;
@@ -58,6 +62,7 @@ export interface PilotBackend {
   onStatus(handler: (snapshot: StatusSnapshot) => void): Promise<UnlistenFn>;
   onToggleListening(handler: (payload: ToggleListeningPayload) => void): Promise<UnlistenFn>;
   onCheckUpdates(handler: () => void): Promise<UnlistenFn>;
+  onSttTest(handler: (snapshot: SttTestSnapshot) => void): Promise<UnlistenFn>;
 }
 
 export function isTauriRuntime(): boolean {
@@ -113,8 +118,16 @@ export class TauriBackend implements PilotBackend {
     return invoke<string>("test_brain", { spec });
   }
 
-  testStt(engine: string): Promise<string> {
-    return invoke<string>("test_stt", { engine });
+  getSttTest(): Promise<SttTestSnapshot> {
+    return invoke<SttTestSnapshot>("get_stt_test");
+  }
+
+  startSttTest(): Promise<SttTestSnapshot> {
+    return invoke<SttTestSnapshot>("start_stt_test");
+  }
+
+  stopSttTest(): Promise<SttTestSnapshot> {
+    return invoke<SttTestSnapshot>("stop_stt_test");
   }
 
   listMicrophones(): Promise<string[]> {
@@ -153,6 +166,10 @@ export class TauriBackend implements PilotBackend {
 
   onCheckUpdates(handler: () => void): Promise<UnlistenFn> {
     return listen(EVENTS.checkUpdates, () => handler());
+  }
+
+  onSttTest(handler: (snapshot: SttTestSnapshot) => void): Promise<UnlistenFn> {
+    return listen<SttTestSnapshot>(EVENTS.sttTest, (event) => handler(event.payload));
   }
 }
 
@@ -193,9 +210,11 @@ export class MockBackend implements PilotBackend {
   private listening = false;
   private lastTranscript = "";
   private lastReply = "";
+  private sttTest: SttTestSnapshot = createIdleSttTest();
   private readonly statusHandlers = new Set<(snapshot: StatusSnapshot) => void>();
   private readonly toggleHandlers = new Set<(payload: ToggleListeningPayload) => void>();
   private readonly checkUpdatesHandlers = new Set<() => void>();
+  private readonly sttTestHandlers = new Set<(snapshot: SttTestSnapshot) => void>();
 
   constructor() {
     this.config = createDefaultConfig();
@@ -214,6 +233,7 @@ export class MockBackend implements PilotBackend {
     this.listening = false;
     this.lastTranscript = "";
     this.lastReply = "";
+    this.sttTest = createIdleSttTest();
   }
 
   private restore(): void {
@@ -327,12 +347,64 @@ export class MockBackend implements PilotBackend {
     return `${trimmed} (browser preview mock — configuration looks valid)`;
   }
 
-  async testStt(engine: string): Promise<string> {
-    await delay(20);
+  private cloneSttTest(): SttTestSnapshot {
+    return { ...this.sttTest };
+  }
+
+  private emitSttTestSnapshot(): SttTestSnapshot {
+    const snapshot = this.cloneSttTest();
+    for (const handler of this.sttTestHandlers) handler(snapshot);
+    return snapshot;
+  }
+
+  /** Test helper: simulates a runtime STT test update (partial/final/error). */
+  emitSttTest(patch: Partial<SttTestSnapshot>): SttTestSnapshot {
+    this.sttTest = { ...this.sttTest, ...patch };
+    return this.emitSttTestSnapshot();
+  }
+
+  async getSttTest(): Promise<SttTestSnapshot> {
+    return this.cloneSttTest();
+  }
+
+  async startSttTest(): Promise<SttTestSnapshot> {
+    await delay(10);
+    if (!this.config.general.consent_given) {
+      throw new Error("Consent is required before testing speech recognition.");
+    }
+    const engine = this.config.voice.engine;
     if (!(STT_ENGINES as readonly string[]).includes(engine)) {
       throw new Error(`Unknown speech recognition engine: ${engine}`);
     }
-    return `Speech recognition test for "${engine}" runs in the desktop app (browser preview mock).`;
+    this.sttTest = {
+      active: true,
+      state: "listening",
+      engine,
+      partial: "",
+      final_text: "",
+      detail: "",
+      reason: "",
+      elapsed_ms: 0,
+      record_ms: 0,
+      latency_ms: null,
+      partials:
+        this.config.voice.streaming_partials &&
+        engine !== "cloud-http" &&
+        engine !== "native-onnx",
+    };
+    return this.emitSttTestSnapshot();
+  }
+
+  async stopSttTest(): Promise<SttTestSnapshot> {
+    if (!this.sttTest.active) return this.cloneSttTest();
+    this.sttTest = {
+      ...this.sttTest,
+      active: false,
+      state: "cancelled",
+      reason: this.sttTest.partial ? "cancelled" : "before_speech",
+      detail: "",
+    };
+    return this.emitSttTestSnapshot();
   }
 
   async listMicrophones(): Promise<string[]> {
@@ -396,6 +468,13 @@ export class MockBackend implements PilotBackend {
     };
   }
 
+  async onSttTest(handler: (snapshot: SttTestSnapshot) => void): Promise<UnlistenFn> {
+    this.sttTestHandlers.add(handler);
+    return () => {
+      this.sttTestHandlers.delete(handler);
+    };
+  }
+
   /** Test helper: simulates the tray "Check for Updates" menu item. */
   emitCheckUpdates(): void {
     for (const handler of this.checkUpdatesHandlers) handler();
@@ -437,7 +516,9 @@ export const backend: PilotBackend = {
   getStatus: () => getBackend().getStatus(),
   setListening: (enabled) => getBackend().setListening(enabled),
   testBrain: (spec) => getBackend().testBrain(spec),
-  testStt: (engine) => getBackend().testStt(engine),
+  getSttTest: () => getBackend().getSttTest(),
+  startSttTest: () => getBackend().startSttTest(),
+  stopSttTest: () => getBackend().stopSttTest(),
   listMicrophones: () => getBackend().listMicrophones(),
   getAppInfo: () => getBackend().getAppInfo(),
   openConfigFolder: () => getBackend().openConfigFolder(),
@@ -447,6 +528,7 @@ export const backend: PilotBackend = {
   onStatus: (handler) => getBackend().onStatus(handler),
   onToggleListening: (handler) => getBackend().onToggleListening(handler),
   onCheckUpdates: (handler) => getBackend().onCheckUpdates(handler),
+  onSttTest: (handler) => getBackend().onSttTest(handler),
 };
 
 /** Error message extraction for rejected invoke()/mock calls. */

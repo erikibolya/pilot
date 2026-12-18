@@ -153,7 +153,7 @@ export const cs: Dictionary = {
   updates: {
     title: "Aktualizace",
     description:
-      "Pilot kontroluje GitHub Releases a před instalací ověří SHA-256 kontrolní součet každého instalátoru.",
+      "Pilot kontroluje GitHub Releases, ověří Ed25519 podepsaný manifest aktualizace a před instalací zkontroluje SHA-256 instalátoru.",
     currentVersion: "Aktuální verze",
     check: "Zkontrolovat aktualizace",
     checking: "Kontroluji aktualizace…",
@@ -236,7 +236,7 @@ export const cs: Dictionary = {
       },
       "cloud-stream": {
         name: "Cloud streaming",
-        description: "Deepgram WebSocket session — připojí se po skončení promluvy (živé partials v runtime zatím nejsou).",
+        description: "Deepgram WebSocket streaming — průběžný přepis během mluvení a finální přepis po skončení.",
       },
       hybrid: {
         name: "Hybridní",
@@ -304,10 +304,25 @@ export const cs: Dictionary = {
     },
     test: {
       button: "Otestovat rozpoznávání řeči",
-      testing: "Testuji…",
-      successTitle: "Test dokončen",
+      stop: "Zastavit test",
+      preparing: "Připravuji engine…",
+      listening: "Poslouchám — mluvte…",
+      transcribing: "Přepisuji…",
+      doneTitle: "Rozpoznáno",
       errorTitle: "Test selhal",
-      hint: "Ověří, že backend přijme zvolenou konfiguraci engine.",
+      cancelledTitle: "Test zastaven",
+      placeholder: "Začněte mluvit — průběžný přepis se zobrazí zde.",
+      finalizing: "Dokončuji přepis…",
+      preparingHint: "Spouštím engine rozpoznávání řeči a mikrofon…",
+      hint: "Otevře mikrofon na jednu promluvu a přepíše ji přímo zvoleným enginem. Nic se neposílá mozku a neprovádějí se žádné akce; běžné poslouchání se během testu pozastaví a potom obnoví.",
+      stats: "Nahrávka {record} s · Finální přepis {latency} s",
+      livePartials: "Průběžný přepis zapnutý",
+      finalOnly: "Jen finální přepis",
+      noSpeech: "Řeč nebyla rozpoznána — zkontrolujte mikrofon nebo snižte prahovou hodnotu VAD.",
+      cancelBeforeSpeech: "Test byl zastaven dřív, než byla rozpoznána řeč.",
+      cancelListeningChanged: "Test byl zrušen, protože se změnilo poslouchání.",
+      cancelConsent: "Pro test rozpoznávání řeči je potřeba udělit souhlas.",
+      cancelled: "Test zrušen.",
     },
     activation: {
       title: "Aktivace a vstup",

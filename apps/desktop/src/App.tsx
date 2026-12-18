@@ -88,6 +88,7 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
   const [saveError, setSaveError] = useState<string | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<PilotConfig | null>(null);
+  const inflightRef = useRef<Promise<void> | null>(null);
   const seqRef = useRef(0);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -134,20 +135,43 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
     const seq = ++seqRef.current;
     setSaveState("saving");
     setSaveError(null);
-    try {
-      const normalized = normalizeConfig(await backend.saveConfig(target));
-      if (seq !== seqRef.current) return;
-      if (configRef.current === target) {
-        configRef.current = normalized;
-        setConfig(normalized);
+    const run = (async () => {
+      try {
+        const normalized = normalizeConfig(await backend.saveConfig(target));
+        if (seq !== seqRef.current) return;
+        if (configRef.current === target) {
+          configRef.current = normalized;
+          setConfig(normalized);
+        }
+        setSaveState("saved");
+      } catch (error) {
+        if (seq !== seqRef.current) return;
+        setSaveError(errorMessage(error));
+        setSaveState("error");
       }
-      setSaveState("saved");
-    } catch (error) {
-      if (seq !== seqRef.current) return;
-      setSaveError(errorMessage(error));
-      setSaveState("error");
+    })();
+    inflightRef.current = run;
+    try {
+      await run;
+    } finally {
+      if (inflightRef.current === run) inflightRef.current = null;
     }
   }, []);
+
+  /**
+   * Forces any debounced or in-flight save to finish before an action that
+   * depends on the persisted config (for example the Voice live STT test).
+   */
+  const flushSave = useCallback(async () => {
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    const target = pendingRef.current;
+    pendingRef.current = null;
+    if (target) await persist(target);
+    if (inflightRef.current) await inflightRef.current;
+  }, [persist]);
 
   const queueSave = useCallback(
     (next: PilotConfig) => {
@@ -365,6 +389,7 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
             saveState={saveState}
             saveError={saveError}
             onRetrySave={retrySave}
+            flushSave={flushSave}
           />
         </div>
         {onboardingOpen ? (
@@ -398,6 +423,7 @@ interface MainAreaProps {
   saveState: SaveState;
   saveError: string | null;
   onRetrySave: () => void;
+  flushSave: () => Promise<void>;
 }
 
 function MainArea({
@@ -410,6 +436,7 @@ function MainArea({
   saveState,
   saveError,
   onRetrySave,
+  flushSave,
 }: MainAreaProps) {
   const { t } = useI18n();
   const header = HEADER_KEYS[section];
@@ -441,7 +468,9 @@ function MainArea({
                 onCheckHandled={onCheckHandled}
               />
             ) : null}
-            {section === "voice" ? <VoicePage config={config} update={update} /> : null}
+            {section === "voice" ? (
+              <VoicePage config={config} update={update} flushSave={flushSave} />
+            ) : null}
             {section === "brain" ? <BrainPage config={config} update={update} /> : null}
             {section === "mcp" ? <McpPage config={config} update={update} /> : null}
             {section === "autonomy" ? <AutonomyPage config={config} update={update} /> : null}

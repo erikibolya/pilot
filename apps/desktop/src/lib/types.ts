@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.2";
+export const APP_VERSION = "0.2.3";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -145,6 +145,32 @@ export interface StatusSnapshot {
   last_transcript: string;
   last_reply: string;
   updated_at: number;
+}
+
+export const STT_TEST_STATES = [
+  "idle",
+  "preparing",
+  "listening",
+  "transcribing",
+  "done",
+  "error",
+  "cancelled",
+] as const;
+export type SttTestState = (typeof STT_TEST_STATES)[number];
+
+/** Live state of the Settings → Voice speech-recognition test. */
+export interface SttTestSnapshot {
+  active: boolean;
+  state: SttTestState;
+  engine: string;
+  partial: string;
+  final_text: string;
+  detail: string;
+  reason: string;
+  elapsed_ms: number;
+  record_ms: number;
+  latency_ms: number | null;
+  partials: boolean;
 }
 
 export interface ReleaseInfo {

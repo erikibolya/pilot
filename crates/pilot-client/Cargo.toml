@@ -1,0 +1,19 @@
+[package]
+name = "pilot-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pilot client core: WebSocket session, executor/presenter abstractions, confirmations."
+
+[dependencies]
+futures-util.workspace = true
+pilot-lines = { path = "../pilot-lines" }
+pilot-protocol = { path = "../pilot-protocol" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

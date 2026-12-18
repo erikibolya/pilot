@@ -834,6 +834,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing",
 ]
 
@@ -859,15 +860,12 @@ name = "pilot-client"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "pilot-core",
- "pilot-gate",
  "pilot-lines",
  "pilot-protocol",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
- "tracing",
 ]
 
 [[package]]
@@ -914,7 +912,6 @@ dependencies = [
  "pilot-lines",
  "pilot-protocol",
  "thiserror",
- "tracing",
  "windows-sys 0.101.0",
 ]
 

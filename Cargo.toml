@@ -27,7 +27,7 @@ futures-util = "0.3"
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows-sys = "0.101"

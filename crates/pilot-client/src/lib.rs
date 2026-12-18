@@ -1,0 +1,196 @@
+//! Pilot client core.
+//!
+//! The client is a thin, safe shell around a brain WebSocket session. It owns
+//! the connection, sends user requests, receives speech/commands/confirmation
+//! requests and delegates actual desktop effects to an [`Executor`] and UI
+//! output to a [`Presenter`]. There is no text-to-speech here: speech is text
+//! shown in the on-screen chip.
+
+use std::time::Duration;
+
+use pilot_lines::Command;
+use pilot_protocol::{ElementInfo, Mode, Platform, RiskLevel, SpeechKind, TaskStatus};
+
+pub const CLIENT_NAME: &str = concat!("pilot/", env!("CARGO_PKG_VERSION"));
+
+/// Configuration of one client session.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// Full WebSocket URL, e.g. `ws://127.0.0.1:8765/v1/session`.
+    pub brain_url: String,
+    pub client_name: String,
+    pub platform: Platform,
+    pub mode: Mode,
+    pub private_app: Option<String>,
+    pub language: Option<String>,
+    /// How long one task may take before the client gives up.
+    pub run_timeout: Duration,
+}
+
+impl ClientConfig {
+    pub fn new(brain_url: impl Into<String>, platform: Platform, mode: Mode) -> Self {
+        Self {
+            brain_url: brain_url.into(),
+            client_name: CLIENT_NAME.to_string(),
+            platform,
+            mode,
+            private_app: None,
+            language: Some("cs".to_string()),
+            run_timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("nelze se připojit k mozku {url}: {message}")]
+    Connect { url: String, message: String },
+    #[error("chyba komunikace s mozkem: {0}")]
+    Transport(String),
+    #[error("mozek odmítl požadavek ({code}): {message}")]
+    Brain { code: String, message: String },
+    #[error("úloha selhala: {0}")]
+    TaskFailed(String),
+    #[error("vypršel čas za {0:?}")]
+    Timeout(Duration),
+    #[error("neplatný příkaz: {0}")]
+    BadCommand(String),
+    #[error("neplatná odpověď mozku: {0}")]
+    Protocol(String),
+}
+
+/// Result of one task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutcome {
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub summary: String,
+}
+
+/// Executes parsed commands on the desktop (or on a fake desktop in tests).
+pub trait Executor: Send {
+    /// Run one command line in the client's current mode. Returns a short,
+    /// human-readable outcome for the log.
+    fn execute(&mut self, command: &Command, raw_line: &str) -> Result<String, String>;
+    fn mode(&self) -> Mode;
+    fn set_mode(&mut self, _mode: Mode) {}
+    /// Accessibility elements visible right now; sent to the brain before a task.
+    fn snapshot_elements(&mut self) -> Vec<ElementInfo> {
+        Vec::new()
+    }
+    /// True when the focused control is a password field.
+    fn secure_focus(&mut self) -> bool {
+        false
+    }
+}
+
+/// Receives text for the chip, logs and state changes. No audio output.
+pub trait Presenter: Send {
+    fn speech(&mut self, _text: &str, _kind: SpeechKind) {}
+    fn log(&mut self, _level: &str, _message: &str) {}
+    fn state(&mut self, _state: &str) {}
+}
+
+/// Answers a confirmation request from the brain.
+pub trait Confirmer: Send + Sync {
+    fn confirm(&self, summary: &str, risk: RiskLevel) -> bool;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyConfirmer;
+
+impl Confirmer for DenyConfirmer {
+    fn confirm(&self, _summary: &str, _risk: RiskLevel) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ApproveConfirmer;
+
+impl Confirmer for ApproveConfirmer {
+    fn confirm(&self, _summary: &str, _risk: RiskLevel) -> bool {
+        true
+    }
+}
+
+/// Offline executor for tests and `--fake` runs. Never touches the desktop.
+#[derive(Debug, Default)]
+pub struct FakeExecutor {
+    mode: Mode,
+    /// Raw lines that actually executed (not dry-run / refused).
+    pub executed: Vec<String>,
+    pub elements: Vec<ElementInfo>,
+}
+
+impl FakeExecutor {
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            executed: Vec::new(),
+            elements: Vec::new(),
+        }
+    }
+
+    pub fn with_elements(mut self, elements: Vec<ElementInfo>) -> Self {
+        self.elements = elements;
+        self
+    }
+}
+
+impl Executor for FakeExecutor {
+    fn execute(&mut self, command: &Command, raw_line: &str) -> Result<String, String> {
+        match self.mode {
+            Mode::DryRun if command.is_acting() || command.is_ink() => {
+                Ok(format!("[dry-run] {raw_line}"))
+            }
+            Mode::Guide if command.is_acting() => {
+                Err("Guide režim neprovádí akce na ploše.".to_string())
+            }
+            _ => {
+                self.executed.push(raw_line.to_string());
+                Ok(format!("[fake] {raw_line}"))
+            }
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
+    fn snapshot_elements(&mut self) -> Vec<ElementInfo> {
+        self.elements.clone()
+    }
+}
+
+mod session;
+
+pub use session::run_text;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pilot_lines::parse_line;
+
+    #[test]
+    fn fake_executor_respects_modes() {
+        let mut dry = FakeExecutor::new(Mode::DryRun);
+        let click = parse_line("click 10 20").unwrap();
+        assert_eq!(
+            dry.execute(&click, "click 10 20").unwrap(),
+            "[dry-run] click 10 20"
+        );
+        assert!(dry.executed.is_empty());
+
+        let mut drive = FakeExecutor::new(Mode::Drive);
+        assert_eq!(drive.execute(&click, "click 10 20").unwrap(), "[fake] click 10 20");
+        assert_eq!(drive.executed, vec!["click 10 20"]);
+
+        let mut guide = FakeExecutor::new(Mode::Guide);
+        assert!(guide.execute(&click, "click 10 20").is_err());
+    }
+}

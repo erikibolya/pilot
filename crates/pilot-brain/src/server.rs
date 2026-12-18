@@ -120,6 +120,7 @@ struct TaskContext {
     secure_focus: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<FrameImage>>>,
     signals: LiveSignals,
+    debug_trace: bool,
 }
 
 impl TaskContext {
@@ -132,6 +133,25 @@ impl TaskContext {
             session: self.session.clone(),
             level: level.to_string(),
             message: message.into(),
+        });
+    }
+
+    /// Structured debug trace event forwarded to the tray runtime's trace file
+    /// when `debug.enabled` is on. No-op (no WS traffic) otherwise.
+    fn trace(&self, event: &str, data: serde_json::Value) {
+        if !self.debug_trace {
+            return;
+        }
+        let payload = serde_json::json!({
+            "event": event,
+            "task_id": self.task_id,
+            "session": self.session,
+            "data": data,
+        });
+        self.emit(BrainToClient::Log {
+            session: self.session.clone(),
+            level: "trace".to_string(),
+            message: payload.to_string(),
         });
     }
 }
@@ -654,6 +674,7 @@ async fn handle_client_message(
                 secure_focus: secure_focus.clone(),
                 frames: frames.clone(),
                 signals: signals.clone(),
+                debug_trace: state.config.debug_trace,
             };
             let handle = tokio::spawn(run_task(context, cancel_rx, request, instant));
             *active = Some(ActiveTask {
@@ -787,6 +808,19 @@ async fn run_task(
     instant: Option<String>,
 ) {
     let instruction = request.instruction.clone();
+    context.trace(
+        "task_start",
+        serde_json::json!({
+            "instruction": &instruction,
+            "mode": format!("{:?}", context.mode),
+            "provider": context.backend.name(),
+            "demo_dry_run_only": context.demo_dry_run_only,
+            "active_app": &request.active_app,
+            "app_notes": &request.app_notes,
+            "autonomy": &context.autonomy,
+            "instant": instant.is_some(),
+        }),
+    );
     if context.demo_dry_run_only {
         context.log(
             "warn",
@@ -816,24 +850,68 @@ async fn run_task(
             let mut turn_request = request.clone();
             turn_request.previous_outcomes = previous_outcomes.clone();
             turn_request.history = context.history.lock().await.clone();
+            let tasks_summary = {
+                let store = context.tasks.lock().await;
+                render_tasks(&store)
+            };
+            let frames = context.frames.lock().await.clone();
 
+            let mut turn_source = "model";
             let mut stream: PlanStream = match instant_script.take() {
                 Some(script) => {
+                    turn_source = "instant";
+                    context.trace(
+                        "planner_turn",
+                        serde_json::json!({
+                            "turn": turn_index + 1,
+                            "source": "instant",
+                            "instruction": &turn_request.instruction,
+                            "previous_outcomes": &turn_request.previous_outcomes,
+                        }),
+                    );
                     let item: Result<String, PlannerError> = Ok(script);
                     Box::pin(futures_util::stream::once(async move { item }))
                 }
                 None => {
-                    let tasks_summary = {
-                        let store = context.tasks.lock().await;
-                        render_tasks(&store)
-                    };
-                    let frames = context.frames.lock().await.clone();
+                    let prompt = crate::prompt::build_prompt_with_frames(
+                        &turn_request,
+                        &elements,
+                        &tasks_summary,
+                        context.mode,
+                        &frames,
+                    );
+                    context.trace(
+                        "planner_turn",
+                        serde_json::json!({
+                            "turn": turn_index + 1,
+                            "source": "model",
+                            "instruction": &turn_request.instruction,
+                            "previous_outcomes": &turn_request.previous_outcomes,
+                            "active_app": &turn_request.active_app,
+                            "app_notes": &turn_request.app_notes,
+                            "history": &turn_request.history,
+                            "tasks_summary": &tasks_summary,
+                            "elements_count": elements.len(),
+                            "elements_secure_focus": secure_focus,
+                            "elements": &elements,
+                            "frames": frames.iter().map(|f| serde_json::json!({
+                                "monitor": f.monitor,
+                                "monitors": f.monitors,
+                                "width": f.width,
+                                "height": f.height,
+                                "mime": f.mime,
+                                "base64_chars": f.data_base64.len(),
+                            })).collect::<Vec<_>>(),
+                            "prompt": &prompt,
+                        }),
+                    );
                     context
                         .backend
                         .plan_turn(turn_request, elements, tasks_summary, frames)
                 }
             };
             let mut dispatched: Vec<(String, String)> = Vec::new();
+            let mut raw_output = String::new();
 
             let turn_outcome = 'turn: loop {
                 let next = tokio::select! {
@@ -843,6 +921,7 @@ async fn run_task(
                 };
                 match next {
                     Some(Ok(chunk)) => {
+                        raw_output.push_str(&chunk);
                         let events = processor.push_chunk(&chunk);
                         match handle_events(
                             &context,
@@ -875,6 +954,30 @@ async fn run_task(
                     }
                 }
             };
+
+            let outcome_label = match &turn_outcome {
+                TurnOutcome::Done { .. } => "done",
+                TurnOutcome::Failed(_) => "failed",
+                TurnOutcome::Cancelled => "cancelled",
+                TurnOutcome::EndedWithoutDone => "ended_without_done",
+            };
+            let done_summary = match &turn_outcome {
+                TurnOutcome::Done { summary } => Some(summary.clone()),
+                _ => None,
+            };
+            context.trace(
+                "planner_response",
+                serde_json::json!({
+                    "turn": turn_index + 1,
+                    "source": turn_source,
+                    "raw_output": &raw_output,
+                    "dispatched": dispatched.iter().map(|(id, line)| {
+                        serde_json::json!({ "id": id, "line": line })
+                    }).collect::<Vec<_>>(),
+                    "outcome": outcome_label,
+                    "done_summary": &done_summary,
+                }),
+            );
 
             match turn_outcome {
                 TurnOutcome::Done { .. }
@@ -923,6 +1026,17 @@ async fn run_task(
                         };
                         previous_outcomes.push(entry);
                     }
+                    context.trace(
+                        "turn_results",
+                        serde_json::json!({
+                            "turn": turn_index + 1,
+                            "previous_outcomes": &previous_outcomes,
+                            "elements_received": *elements_rx.borrow(),
+                            "elements_baseline": elements_baseline,
+                            "frames_received": *frames_rx.borrow(),
+                            "frames_baseline": frames_baseline,
+                        }),
+                    );
                     let fresh = wait_for_fresh_ui(
                         &mut frames_rx,
                         frames_baseline,
@@ -945,6 +1059,10 @@ async fn run_task(
 
     match outcome {
         TurnOutcome::Done { summary } => {
+            context.trace(
+                "task_finish",
+                serde_json::json!({"status": "done", "summary": &summary}),
+            );
             let reply = if summary.is_empty() {
                 last_speech.unwrap_or_default()
             } else {
@@ -965,6 +1083,7 @@ async fn run_task(
             });
         }
         TurnOutcome::Cancelled => {
+            context.trace("task_finish", serde_json::json!({"status": "cancelled"}));
             context.emit(BrainToClient::TaskUpdate {
                 session: context.session.clone(),
                 task_id: context.task_id.clone(),
@@ -977,6 +1096,14 @@ async fn run_task(
             });
         }
         TurnOutcome::Failed(error) => {
+            context.trace(
+                "task_finish",
+                serde_json::json!({
+                    "status": "failed",
+                    "code": &error.code,
+                    "message": &error.message,
+                }),
+            );
             context.emit(BrainToClient::Error {
                 session: context.session.clone(),
                 code: error.code.clone(),
@@ -994,6 +1121,10 @@ async fn run_task(
             });
         }
         TurnOutcome::EndedWithoutDone => {
+            context.trace(
+                "task_finish",
+                serde_json::json!({"status": "done_without_summary"}),
+            );
             context.emit(BrainToClient::TaskUpdate {
                 session: context.session.clone(),
                 task_id: context.task_id.clone(),
@@ -1399,6 +1530,7 @@ mod tests {
                 "pilot-brain-frame-test-missing-{}.json",
                 std::process::id()
             )),
+            debug_trace: false,
         };
         let counting = Arc::new(CountingBackend::default());
         let backend: Arc<dyn PlanBackend> = counting.clone();
@@ -2275,6 +2407,115 @@ mod tests {
             }
         }
         assert!(dispatched_again);
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn debug_trace_emits_structured_planner_prompt_and_response_events() {
+        let backend = Arc::new(ScriptedBackend::new(&[
+            "say \"Ahoj\"\ndone \"Hotovo\"\n",
+        ]));
+        let dyn_backend: Arc<dyn PlanBackend> = backend.clone();
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:scripted".to_string(),
+            debug_trace: true,
+            ..Default::default()
+        };
+        let mut handle = start(config, "test:scripted".to_string(), dyn_backend)
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode: Mode::DryRun,
+                private_app: None,
+                language: Some("cs".to_string()),
+                autonomy: None,
+                app_notes: Vec::new(),
+                active_app: Some("chrome".to_string()),
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session,
+                text: "otestuj debug trace".to_string(),
+                active_app: Some("chrome".to_string()),
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+
+        let mut traces: Vec<serde_json::Value> = Vec::new();
+        loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::Log {
+                    level, message, ..
+                } if level == "trace" => {
+                    traces.push(serde_json::from_str(&message).expect("trace JSON"));
+                }
+                BrainToClient::TaskUpdate { status: TaskStatus::Done, .. } => break,
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                _ => {}
+            }
+        }
+        let events: Vec<&str> = traces
+            .iter()
+            .filter_map(|value| value.get("event").and_then(|event| event.as_str()))
+            .collect();
+        for expected in [
+            "task_start",
+            "planner_turn",
+            "planner_response",
+            "task_finish",
+        ] {
+            assert!(events.contains(&expected), "missing {expected} in {events:?}");
+        }
+        let turn = traces
+            .iter()
+            .find(|value| value["event"] == "planner_turn")
+            .expect("planner_turn trace");
+        let prompt = turn
+            .pointer("/data/prompt")
+            .and_then(|value| value.as_str())
+            .expect("prompt in trace");
+        assert!(prompt.contains("otestuj debug trace"));
+        assert_eq!(turn.pointer("/data/elements_count").and_then(|v| v.as_u64()), Some(0));
+        let response = traces
+            .iter()
+            .find(|value| value["event"] == "planner_response")
+            .expect("planner_response trace");
+        assert_eq!(
+            response.pointer("/data/raw_output").and_then(|v| v.as_str()),
+            Some("say \"Ahoj\"\ndone \"Hotovo\"\n")
+        );
+        assert_eq!(
+            response.pointer("/data/outcome").and_then(|v| v.as_str()),
+            Some("done")
+        );
+        let finish = traces
+            .iter()
+            .find(|value| value["event"] == "task_finish")
+            .expect("task_finish trace");
+        assert_eq!(
+            finish.pointer("/data/status").and_then(|v| v.as_str()),
+            Some("done")
+        );
 
         drop(ws);
         handle.shutdown();

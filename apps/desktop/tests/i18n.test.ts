@@ -68,6 +68,12 @@ describe("config defaults and normalisation", () => {
     expect(config.appearance.accent).toBe("amber");
     expect(config.appearance.chip_position).toBe("bottom");
     expect(config.appearance.control_frame_opacity).toBe(0.85);
+    expect(config.appearance.overlays).toEqual({
+      chip: { x: 0.5, y: 0.7, scale: 1, opacity: 1, color: "" },
+      listening: { x: 0.5, y: 0.896, scale: 1, opacity: 1, color: "" },
+      confirm: { x: 0.88, y: 0.88, scale: 1, opacity: 1, color: "" },
+      control_frame: { color: "", thickness: 1 },
+    });
     // These defaults mirror pilot_settings::default_config().
     expect(config.voice.vad_threshold).toBe(0.012);
     expect(config.voice.silence_ms).toBe(900);
@@ -79,6 +85,7 @@ describe("config defaults and normalisation", () => {
     expect(config.autonomy.per_app_notes).toEqual([]);
     expect(config.mcp.enabled).toBe(true);
     expect(config.mcp.port).toBe(8766);
+    expect(config.debug).toEqual({ enabled: false, save_screenshots: true, max_traces: 20 });
   });
 
   it("fills missing fields from defaults", () => {
@@ -120,6 +127,7 @@ describe("config defaults and normalisation", () => {
       appearance: { theme: "neon", accent: "pink", control_frame_opacity: 5 },
       brain: { confirm_timeout_secs: 99999 },
       mcp: { port: 999999 },
+      debug: { enabled: true, save_screenshots: "no", max_traces: 5000 },
     });
     expect(config.voice.engine).toBe("local-gpu");
     expect(config.voice.vad_threshold).toBe(0.2);
@@ -132,6 +140,87 @@ describe("config defaults and normalisation", () => {
     expect(config.appearance.control_frame_opacity).toBe(1);
     expect(config.brain.confirm_timeout_secs).toBe(300);
     expect(config.mcp.port).toBe(65535);
+    expect(config.debug.enabled).toBe(true);
+    expect(config.debug.save_screenshots).toBe(true);
+    expect(config.debug.max_traces).toBe(100);
+  });
+
+  it("fills overlay layout defaults for legacy configs without overlays", () => {
+    const config = normalizeConfig({
+      appearance: {
+        theme: "light",
+        accent: "indigo",
+        chip_position: "top",
+        control_frame_opacity: 0.5,
+      },
+    });
+    expect(config.appearance.theme).toBe("light");
+    expect(config.appearance.accent).toBe("indigo");
+    expect(config.appearance.chip_position).toBe("top");
+    expect(config.appearance.control_frame_opacity).toBe(0.5);
+    expect(config.appearance.overlays).toEqual(createDefaultConfig().appearance.overlays);
+
+    const defaults = normalizeConfig({});
+    expect(defaults.appearance.chip_position).toBe("bottom");
+    expect(defaults.appearance.overlays).toEqual(createDefaultConfig().appearance.overlays);
+  });
+
+  it("normalises overlay layout ranges, partial entries and colours", () => {
+    const config = normalizeConfig({
+      appearance: {
+        chip_position: "sideways",
+        overlays: {
+          chip: { x: 5, y: -2, scale: 9, opacity: 0.01, color: " #FF00aa " },
+          listening: { x: Number.NaN, y: Infinity, scale: 0.1, opacity: 2, color: "red" },
+          confirm: { color: "#ABCDEF" },
+          control_frame: { color: "#12345", thickness: 10 },
+        },
+      },
+    });
+    const overlays = config.appearance.overlays;
+    expect(overlays.chip).toEqual({
+      x: 1,
+      y: 0,
+      scale: 1.6,
+      opacity: 0.35,
+      color: "#ff00aa",
+    });
+    expect(overlays.listening).toEqual({
+      x: 0.5,
+      y: 0.896,
+      scale: 0.6,
+      opacity: 1,
+      color: "",
+    });
+    expect(overlays.confirm).toEqual({
+      x: 0.88,
+      y: 0.88,
+      scale: 1,
+      opacity: 1,
+      color: "#abcdef",
+    });
+    expect(overlays.control_frame).toEqual({ color: "", thickness: 2 });
+    expect(config.appearance.chip_position).toBe("bottom");
+  });
+
+  it("accepts valid overlay colours and rejects malformed ones", () => {
+    const config = normalizeConfig({
+      appearance: {
+        overlays: {
+          chip: { color: "#00ffAA" },
+          listening: { color: "22d3ee" },
+          confirm: { color: "#22d3e" },
+          control_frame: { color: "#48C78E", thickness: 0.1 },
+        },
+      },
+    });
+    expect(config.appearance.overlays.chip.color).toBe("#00ffaa");
+    expect(config.appearance.overlays.listening.color).toBe("");
+    expect(config.appearance.overlays.confirm.color).toBe("");
+    expect(config.appearance.overlays.control_frame).toEqual({
+      color: "#48c78e",
+      thickness: 0.5,
+    });
   });
 });
 

@@ -6,6 +6,8 @@
 //! creates desktop windows; the pure placement helpers below are always
 //! compiled and tested.
 
+use crate::overlay::{default_chip_style, sanitize_overlay_style, OverlayStyle};
+
 /// Vertical placement of the chip inside the work area of the monitor under
 /// the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,6 +28,7 @@ pub(crate) const CHIP_TOP_MARGIN: i32 = 72;
 /// `(left, top, right, bottom)` for `position` and DPI `scale`.
 ///
 /// The card is clamped to stay inside the vertical work area.
+#[allow(dead_code)]
 pub(crate) fn chip_card_top(
     work: (i32, i32, i32, i32),
     card_h: i32,
@@ -46,6 +49,7 @@ pub(crate) fn chip_card_top(
 
 /// Pure: absolute screen x of the chip window (card + glow margins) centred
 /// horizontally in `work` `(left, top, right, bottom)` and clamped inside it.
+#[allow(dead_code)]
 pub(crate) fn chip_window_x(work: (i32, i32, i32, i32), window_w: i32) -> i32 {
     let (left, _, right, _) = work;
     let work_w = (right - left).max(1);
@@ -58,6 +62,46 @@ pub(crate) fn chip_window_x(work: (i32, i32, i32, i32), window_w: i32) -> i32 {
         x = left;
     }
     x
+}
+
+/// Pure: map the legacy vertical [`ChipPosition`] to an overlay style.
+/// `Bottom` is [`default_chip_style`]; `Top` uses the same style with
+/// `y = 0.15`.
+#[allow(dead_code)]
+pub(crate) fn chip_style_for_position(position: ChipPosition) -> OverlayStyle {
+    match position {
+        ChipPosition::Bottom => default_chip_style(),
+        ChipPosition::Top => OverlayStyle {
+            y: 0.15,
+            ..default_chip_style()
+        },
+    }
+}
+
+/// Pure: absolute screen position of the chip window for `style`. The anchor
+/// `(style.x, style.y)` is the normalised centre of the card (== window centre
+/// because glow margins are symmetrical) inside the work area; the window is
+/// clamped fully inside the work area.
+#[allow(dead_code)]
+pub(crate) fn chip_window_pos_styled(
+    work: (i32, i32, i32, i32),
+    window_w: i32,
+    window_h: i32,
+    style: OverlayStyle,
+) -> (i32, i32) {
+    let (left, top, right, bottom) = work;
+    let style = sanitize_overlay_style(style);
+    let work_w = (right - left).max(1) as f32;
+    let work_h = (bottom - top).max(1) as f32;
+    let window_w = window_w.max(0);
+    let window_h = window_h.max(0);
+    let cx = left as f32 + style.x * work_w;
+    let cy = top as f32 + style.y * work_h;
+    let raw_x = (cx - window_w as f32 * 0.5).round() as i32;
+    let raw_y = (cy - window_h as f32 * 0.5).round() as i32;
+    let max_x = (right - window_w).max(left);
+    let max_y = (bottom - window_h).max(top);
+    (raw_x.clamp(left, max_x), raw_y.clamp(top, max_y))
 }
 
 #[cfg(all(windows, not(test)))]
@@ -141,5 +185,95 @@ mod tests {
         // Work area narrower than the window clamps to its left edge.
         assert_eq!(chip_window_x((100, 50, 300, 650), 400), 100);
         assert_eq!(chip_window_x((50, 0, 1920, 1040), 400), (50 + (1870 - 400) / 2));
+    }
+
+    #[test]
+    fn chip_style_for_position_maps_bottom_and_top() {
+        let bottom = chip_style_for_position(ChipPosition::Bottom);
+        assert_eq!(bottom, default_chip_style());
+        assert_eq!((bottom.x, bottom.y), (0.5, 0.70));
+        let top = chip_style_for_position(ChipPosition::Top);
+        assert_eq!(top.x, 0.5);
+        assert_eq!(top.y, 0.15);
+        assert_eq!(top.scale, 1.0);
+        assert_eq!(top.opacity, 1.0);
+        assert_eq!(top.accent, None);
+    }
+
+    #[test]
+    fn styled_chip_position_anchors_card_centre_and_clamps() {
+        let work = (0, 0, 1920, 1040);
+        let style = default_chip_style();
+        // Window 400 x 200 (card + symmetrical glow): anchor (960, 728).
+        let (x, y) = chip_window_pos_styled(work, 400, 200, style);
+        assert_eq!(x, 960 - 200);
+        assert_eq!(y, 728 - 100);
+        // Window centre equals the normalised anchor.
+        assert_eq!(x + 200, 960);
+        assert_eq!(y + 100, 728);
+
+        // Arbitrary anchor.
+        let custom = OverlayStyle {
+            x: 0.25,
+            y: 0.4,
+            ..style
+        };
+        let (x, y) = chip_window_pos_styled(work, 400, 200, custom);
+        assert_eq!(x, (0.25_f32 * 1920.0 - 200.0).round() as i32);
+        assert_eq!(y, (0.4_f32 * 1040.0 - 100.0).round() as i32);
+
+        // Clamped fully inside the work area at both extremes.
+        let top_left = OverlayStyle {
+            x: 0.0,
+            y: 0.0,
+            ..style
+        };
+        assert_eq!(chip_window_pos_styled(work, 400, 200, top_left), (0, 0));
+        let bottom_right = OverlayStyle {
+            x: 1.0,
+            y: 1.0,
+            ..style
+        };
+        assert_eq!(
+            chip_window_pos_styled(work, 400, 200, bottom_right),
+            (1920 - 400, 1040 - 200)
+        );
+        // Window larger than the work area clamps to its origin.
+        assert_eq!(
+            chip_window_pos_styled((10, 20, 300, 150), 400, 200, style),
+            (10, 20)
+        );
+
+        // Secondary monitor left of the primary with a negative x origin.
+        let left = (-1920, 0, 0, 1000);
+        let (x, y) = chip_window_pos_styled(left, 400, 200, style);
+        assert_eq!(x, -1920 + 960 - 200);
+        assert_eq!(y, (0.70_f32 * 1000.0 - 100.0).round() as i32);
+        // Secondary monitor above the primary with a negative y origin.
+        let above = (0, -1080, 1920, -40);
+        let (x, y) = chip_window_pos_styled(above, 400, 200, style);
+        assert_eq!(x, 960 - 200);
+        assert_eq!(y, (-1080.0_f32 + 0.70 * 1040.0 - 100.0).round() as i32);
+        assert!(y >= -1080 && y + 200 <= -40);
+
+        // Scaling the window (effective scale 1.5x -> 600 x 300) keeps the
+        // anchor at the card centre.
+        let effective = crate::overlay::effective_overlay_scale(1.5, 1.0);
+        let scaled_w = crate::helpers::scale_px(400, effective);
+        let scaled_h = crate::helpers::scale_px(200, effective);
+        assert_eq!((scaled_w, scaled_h), (600, 300));
+        let (x, y) = chip_window_pos_styled(work, scaled_w, scaled_h, style);
+        assert_eq!(x + scaled_w / 2, 960);
+        assert_eq!(y + scaled_h / 2, 728);
+
+        // Non-finite style coordinates sanitize to the 0.5/0.5 default.
+        let nan = OverlayStyle {
+            x: f32::NAN,
+            y: f32::NAN,
+            ..style
+        };
+        let (x, y) = chip_window_pos_styled(work, 400, 200, nan);
+        assert_eq!(x + 200, 960);
+        assert_eq!(y + 100, 520);
     }
 }

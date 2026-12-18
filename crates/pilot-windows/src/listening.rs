@@ -220,6 +220,7 @@ pub struct ListeningLayout {
 
 /// Compute the overlay geometry from the primary work area
 /// `(left, top, right, bottom)` and DPI scale.
+#[allow(dead_code)]
 pub fn listening_layout(work: (i32, i32, i32, i32), scale: f32) -> ListeningLayout {
     use crate::helpers::{sanitize_scale, scale_px};
     let scale = sanitize_scale(scale);
@@ -240,6 +241,51 @@ pub fn listening_layout(work: (i32, i32, i32, i32), scale: f32) -> ListeningLayo
     if window_x + window_width > right {
         window_x = (right - window_width).max(left);
     }
+    ListeningLayout {
+        window_x,
+        window_y,
+        window_width,
+        window_height,
+        pill_left,
+        pill_top,
+        pill_width,
+        pill_height,
+        caption_bottom,
+    }
+}
+
+/// Styled variant of [`listening_layout`]: anchors the pill centre at the
+/// normalised `(style.x, style.y)` inside `work`, scales every metric by the
+/// effective scale (`dpi_scale * style.scale`) and clamps the overlay window
+/// fully inside the work area.
+#[allow(dead_code)]
+pub(crate) fn listening_layout_styled(
+    work: (i32, i32, i32, i32),
+    dpi_scale: f32,
+    style: crate::overlay::OverlayStyle,
+) -> ListeningLayout {
+    use crate::helpers::scale_px;
+    use crate::overlay::{effective_overlay_scale, sanitize_overlay_style};
+    let style = sanitize_overlay_style(style);
+    let s = effective_overlay_scale(dpi_scale, style.scale);
+    let window_width = scale_px(LISTENING_WINDOW_WIDTH, s);
+    let window_height = scale_px(LISTENING_WINDOW_HEIGHT, s);
+    let pill_width = scale_px(LISTENING_PILL_WIDTH, s);
+    let pill_height = scale_px(LISTENING_PILL_HEIGHT, s);
+    let pill_left = ((window_width - pill_width) / 2).max(0);
+    let pill_top = (window_height - scale_px(30, s) - pill_height).max(0);
+    let caption_bottom = (pill_top - scale_px(10, s)).max(0);
+    let (left, top, right, bottom) = work;
+    let work_w = (right - left).max(1) as f32;
+    let work_h = (bottom - top).max(1) as f32;
+    let cx = left as f32 + style.x * work_w;
+    let cy = top as f32 + style.y * work_h;
+    let raw_x = (cx - (pill_left as f32 + pill_width as f32 * 0.5)).round() as i32;
+    let raw_y = (cy - (pill_top as f32 + pill_height as f32 * 0.5)).round() as i32;
+    let max_x = (right - window_width).max(left);
+    let max_y = (bottom - window_height).max(top);
+    let window_x = raw_x.clamp(left, max_x);
+    let window_y = raw_y.clamp(top, max_y);
     ListeningLayout {
         window_x,
         window_y,
@@ -513,6 +559,107 @@ mod tests {
         assert_eq!(pill_bottom, -scale_px(LISTENING_BOTTOM_MARGIN, 1.5));
         assert!(above.window_y >= -1080);
         assert!(above.window_x >= 0 && above.window_x + above.window_width <= 1920);
+    }
+
+    #[test]
+    fn styled_listening_layout_anchors_pill_centre_and_clamps() {
+        use crate::helpers::scale_px;
+        use crate::overlay::{default_listening_style, OverlayStyle};
+
+        let work = (0, 0, 1920, 1040);
+        let old = listening_layout(work, 1.0);
+        let styled = listening_layout_styled(work, 1.0, default_listening_style());
+        // The default style approximates the legacy bottom-centre placement on
+        // a 1080p work area.
+        assert_eq!(styled.window_x, old.window_x);
+        assert_eq!(styled.window_y, old.window_y);
+        assert_eq!(styled.window_width, old.window_width);
+        assert_eq!(styled.window_height, old.window_height);
+        assert_eq!(styled.pill_left, old.pill_left);
+        assert_eq!(styled.pill_top, old.pill_top);
+        let pill_cx = styled.window_x + styled.pill_left + styled.pill_width / 2;
+        let pill_cy = styled.window_y + styled.pill_top + styled.pill_height / 2;
+        assert!((pill_cx as f32 - 0.5 * 1920.0).abs() <= 1.0);
+        assert!((pill_cy as f32 - 0.896 * 1040.0).abs() <= 1.0);
+
+        // Explicit centre anchor puts the pill centre at the work-area centre.
+        let centred = OverlayStyle {
+            x: 0.5,
+            y: 0.5,
+            ..default_listening_style()
+        };
+        let layout = listening_layout_styled(work, 1.0, centred);
+        let pill_cx = layout.window_x + layout.pill_left + layout.pill_width / 2;
+        let pill_cy = layout.window_y + layout.pill_top + layout.pill_height / 2;
+        assert!((pill_cx - 960).abs() <= 1);
+        assert!((pill_cy - 520).abs() <= 1);
+
+        // Effective scale = DPI scale * style.scale (1.25 * 1.2 = 1.5):
+        // dimensions match the legacy 1.5x layout and the anchor still holds
+        // on a secondary monitor with a positive origin.
+        let style_scaled = OverlayStyle {
+            scale: 1.2,
+            ..default_listening_style()
+        };
+        let second_work = (1920, 0, 4480, 1392);
+        let second = listening_layout_styled(second_work, 1.25, style_scaled);
+        let expected = listening_layout((0, 0, 1920, 1040), 1.5);
+        assert_eq!(second.window_width, expected.window_width);
+        assert_eq!(second.window_height, expected.window_height);
+        assert_eq!(second.pill_width, expected.pill_width);
+        assert_eq!(second.pill_height, expected.pill_height);
+        let pill_cx = second.window_x + second.pill_left + second.pill_width / 2;
+        let pill_cy = second.window_y + second.pill_top + second.pill_height / 2;
+        assert!((pill_cx as f32 - (1920.0 + 0.5 * 2560.0)).abs() <= 1.0);
+        assert!((pill_cy as f32 - 0.896 * 1392.0).abs() <= 1.0);
+        assert!(second.window_x >= 1920 && second.window_x + second.window_width <= 4480);
+        assert!(second.window_y >= 0 && second.window_y + second.window_height <= 1392);
+
+        // Secondary monitor above the primary with a negative origin.
+        let above = listening_layout_styled((0, -1080, 1920, 0), 1.0, centred);
+        let pill_cx = above.window_x + above.pill_left + above.pill_width / 2;
+        let pill_cy = above.window_y + above.pill_top + above.pill_height / 2;
+        assert!((pill_cx - 960).abs() <= 1);
+        assert!((pill_cy + 540).abs() <= 1);
+
+        // Corners clamp the window fully inside the work area.
+        let top_left = OverlayStyle {
+            x: 0.0,
+            y: 0.0,
+            ..default_listening_style()
+        };
+        let tl = listening_layout_styled(work, 1.0, top_left);
+        assert_eq!((tl.window_x, tl.window_y), (0, 0));
+        let bottom_right = OverlayStyle {
+            x: 1.0,
+            y: 1.0,
+            ..default_listening_style()
+        };
+        let br = listening_layout_styled(work, 1.0, bottom_right);
+        assert_eq!(br.window_x, 1920 - br.window_width);
+        assert_eq!(br.window_y, 1040 - br.window_height);
+
+        // Non-finite style values sanitize to the 0.5/0.5 default.
+        let nan = OverlayStyle {
+            x: f32::NAN,
+            y: f32::NAN,
+            scale: f32::NAN,
+            opacity: f32::NAN,
+            accent: None,
+        };
+        assert_eq!(
+            listening_layout_styled(work, 1.0, nan),
+            listening_layout_styled(work, 1.0, centred)
+        );
+
+        // Tiny work area clamps to the origin.
+        let tiny = listening_layout_styled((0, 0, 200, 100), 1.0, default_listening_style());
+        assert_eq!((tiny.window_x, tiny.window_y), (0, 0));
+        assert_eq!(tiny.window_width, scale_px(LISTENING_WINDOW_WIDTH, 1.0));
+
+        // The existing legacy layout API is unchanged.
+        assert_eq!(old.window_x, 690);
+        assert_eq!(old.window_y, 788);
     }
 
     #[test]

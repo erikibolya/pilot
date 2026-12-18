@@ -2,22 +2,25 @@
 //!
 //! Cargo tests must never create desktop windows, so the unit-test build
 //! selects this handle instead of the real full-screen layered window. It
-//! records the configured opacity behind a mutex so the handle stays
-//! `Send + Sync` and tests can assert the persisted value.
+//! records the configured opacity and style behind mutexes so the handle stays
+//! `Send + Sync` and tests can assert the persisted values.
 
 use std::sync::{Mutex, MutexGuard};
 
 use super::{clamp_frame_opacity, ControlFrameState, FRAME_OPACITY_DEFAULT};
+use crate::overlay::{sanitize_control_frame_style, ControlFrameStyle};
 
 /// A handle to the control frame overlay thread (test double, no real window).
 pub struct ControlFrame {
     opacity: Mutex<f32>,
+    style: Mutex<ControlFrameStyle>,
 }
 
 impl ControlFrame {
     pub fn spawn() -> Result<ControlFrame, String> {
         Ok(ControlFrame {
             opacity: Mutex::new(FRAME_OPACITY_DEFAULT),
+            style: Mutex::new(ControlFrameStyle::default()),
         })
     }
 
@@ -30,13 +33,27 @@ impl ControlFrame {
         *self.lock_opacity() = clamp_frame_opacity(opacity);
     }
 
+    /// Record the sanitised frame style (colour override + thickness).
+    pub fn set_style(&self, style: ControlFrameStyle) {
+        *self.lock_style() = sanitize_control_frame_style(style);
+    }
+
     fn lock_opacity(&self) -> MutexGuard<'_, f32> {
         self.opacity.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_style(&self) -> MutexGuard<'_, ControlFrameStyle> {
+        self.style.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     #[cfg(test)]
     pub(crate) fn opacity(&self) -> f32 {
         *self.lock_opacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn style(&self) -> ControlFrameStyle {
+        *self.lock_style()
     }
 }
 
@@ -66,6 +83,38 @@ mod tests {
         frame.hide();
         frame.show(ControlFrameState::WaitingConfirmation);
         assert!((frame.opacity() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_double_records_style_with_clamp_and_persists_across_hide_show() {
+        let frame = ControlFrame::spawn().expect("spawn test double");
+        assert_eq!(frame.style(), ControlFrameStyle::default());
+        assert_eq!(frame.style().color, None);
+        assert_eq!(frame.style().thickness, 1.0);
+
+        frame.set_style(ControlFrameStyle {
+            color: Some([9, 8, 7]),
+            thickness: 9.0,
+        });
+        assert_eq!(frame.style().color, Some([9, 8, 7]));
+        assert_eq!(frame.style().thickness, 2.0);
+
+        frame.set_style(ControlFrameStyle {
+            color: None,
+            thickness: 0.1,
+        });
+        assert_eq!(frame.style().color, None);
+        assert_eq!(frame.style().thickness, 0.5);
+
+        let valid = ControlFrameStyle {
+            color: Some([10, 200, 30]),
+            thickness: 1.5,
+        };
+        frame.set_style(valid);
+        frame.show(ControlFrameState::Acting);
+        frame.hide();
+        frame.show(ControlFrameState::Guide);
+        assert_eq!(frame.style(), valid);
     }
 
     #[test]

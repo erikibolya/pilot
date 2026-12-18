@@ -93,6 +93,7 @@ pub struct ConfirmLayout {
 
 /// Compute the confirmation card geometry: bottom-right of the work area
 /// `(left, top, right, bottom)`, above the taskbar, scaled for DPI.
+#[allow(dead_code)]
 pub fn confirm_layout(work: (i32, i32, i32, i32), scale: f32) -> ConfirmLayout {
     use crate::helpers::{sanitize_scale, scale_px};
     let s = sanitize_scale(scale);
@@ -109,6 +110,50 @@ pub fn confirm_layout(work: (i32, i32, i32, i32), scale: f32) -> ConfirmLayout {
     let max_y = (wb - window_height).max(wt);
     let window_x = (wr - window_width - margin_x).clamp(wl, max_x);
     let window_y = (wb - window_height - margin_y).clamp(wt, max_y);
+    confirm_layout_at(s, window_x, window_y)
+}
+
+/// Styled variant of [`confirm_layout`]: anchors the card centre at the
+/// normalised `(style.x, style.y)` inside `work`, scales every metric by the
+/// effective scale (`dpi_scale * style.scale`) and clamps the whole window
+/// inside the work area.
+#[allow(dead_code)]
+pub(crate) fn confirm_layout_styled(
+    work: (i32, i32, i32, i32),
+    dpi_scale: f32,
+    style: crate::overlay::OverlayStyle,
+) -> ConfirmLayout {
+    use crate::helpers::scale_px;
+    use crate::overlay::{effective_overlay_scale, sanitize_overlay_style};
+    let style = sanitize_overlay_style(style);
+    let s = effective_overlay_scale(dpi_scale, style.scale);
+    let (wl, wt, wr, wb) = work;
+    let margin = scale_px(CONFIRM_SHADOW_MARGIN, s);
+    let card_w = scale_px(CONFIRM_CARD_WIDTH, s);
+    let card_h = scale_px(CONFIRM_CARD_HEIGHT, s);
+    let window_width = card_w + 2 * margin;
+    let window_height = card_h + 2 * margin;
+    let work_w = (wr - wl).max(1) as f32;
+    let work_h = (wb - wt).max(1) as f32;
+    let cx = wl as f32 + style.x * work_w;
+    let cy = wt as f32 + style.y * work_h;
+    let raw_x = (cx - window_width as f32 * 0.5).round() as i32;
+    let raw_y = (cy - window_height as f32 * 0.5).round() as i32;
+    let max_x = (wr - window_width).max(wl);
+    let max_y = (wb - window_height).max(wt);
+    let window_x = raw_x.clamp(wl, max_x);
+    let window_y = raw_y.clamp(wt, max_y);
+    confirm_layout_at(s, window_x, window_y)
+}
+
+fn confirm_layout_at(s: f32, window_x: i32, window_y: i32) -> ConfirmLayout {
+    use crate::helpers::{sanitize_scale, scale_px};
+    let s = sanitize_scale(s);
+    let margin = scale_px(CONFIRM_SHADOW_MARGIN, s);
+    let card_w = scale_px(CONFIRM_CARD_WIDTH, s);
+    let card_h = scale_px(CONFIRM_CARD_HEIGHT, s);
+    let window_width = card_w + 2 * margin;
+    let window_height = card_h + 2 * margin;
 
     let card = ConfirmRect {
         left: margin,
@@ -360,6 +405,139 @@ mod tests {
         let cx = (layout.allow.left + layout.allow.right) / 2;
         let cy = (layout.allow.top + layout.allow.bottom) / 2;
         assert_eq!(confirm_hit(&layout, cx, cy), Some(ConfirmHit::Allow));
+    }
+
+    #[test]
+    fn styled_confirm_layout_anchors_card_centre_clamps_and_scales() {
+        use crate::helpers::scale_px;
+        use crate::overlay::{default_confirm_style, OverlayStyle};
+
+        let work = (0, 0, 1920, 1040);
+        let style = default_confirm_style();
+        let layout = confirm_layout_styled(work, 1.0, style);
+        assert_eq!(layout.window_width, CONFIRM_WINDOW_WIDTH);
+        assert_eq!(layout.window_height, CONFIRM_WINDOW_HEIGHT);
+        // Default 0.88/0.88 approximates the legacy bottom-right placement.
+        assert_eq!(layout.window_x, 1474);
+        assert_eq!(layout.window_y, 809);
+        assert!(layout.window_x >= 0 && layout.window_x + layout.window_width <= 1920);
+        assert!(layout.window_y >= 0 && layout.window_y + layout.window_height <= 1040);
+        // The card centre sits on the normalised anchor (within rounding).
+        let card_cx = layout.window_x + (layout.card.left + layout.card.right) / 2;
+        let card_cy = layout.window_y + (layout.card.top + layout.card.bottom) / 2;
+        assert!((card_cx as f32 - 0.88 * 1920.0).abs() <= 1.0);
+        assert!((card_cy as f32 - 0.88 * 1040.0).abs() <= 1.0);
+
+        // Explicit centre anchor places the card exactly in the middle.
+        let centred = OverlayStyle {
+            x: 0.5,
+            y: 0.5,
+            ..style
+        };
+        let layout = confirm_layout_styled(work, 1.0, centred);
+        let card_cx = layout.window_x + (layout.card.left + layout.card.right) / 2;
+        let card_cy = layout.window_y + (layout.card.top + layout.card.bottom) / 2;
+        assert_eq!((card_cx, card_cy), (960, 520));
+        assert_eq!(layout.window_x, 960 - CONFIRM_WINDOW_WIDTH / 2);
+        assert_eq!(layout.window_y, 520 - CONFIRM_WINDOW_HEIGHT / 2);
+
+        // Clamped fully inside the work area at all corners.
+        let top_left = OverlayStyle {
+            x: 0.0,
+            y: 0.0,
+            ..style
+        };
+        assert_eq!(
+            {
+                let l = confirm_layout_styled(work, 1.0, top_left);
+                (l.window_x, l.window_y)
+            },
+            (0, 0)
+        );
+        let bottom_right = OverlayStyle {
+            x: 1.0,
+            y: 1.0,
+            ..style
+        };
+        let br = confirm_layout_styled(work, 1.0, bottom_right);
+        assert_eq!(
+            (br.window_x, br.window_y),
+            (1920 - CONFIRM_WINDOW_WIDTH, 1040 - CONFIRM_WINDOW_HEIGHT)
+        );
+        // Work area smaller than the card clamps to its origin.
+        let tiny = confirm_layout_styled((10, 20, 200, 150), 1.0, style);
+        assert_eq!((tiny.window_x, tiny.window_y), (10, 20));
+
+        // Secondary monitor with a positive origin.
+        let second_work = (1920, 0, 4480, 1392);
+        let second = confirm_layout_styled(second_work, 1.0, centred);
+        let card_cx = second.window_x + (second.card.left + second.card.right) / 2;
+        let card_cy = second.window_y + (second.card.top + second.card.bottom) / 2;
+        assert!((card_cx - (1920 + 1280)).abs() <= 1);
+        assert!((card_cy - 696).abs() <= 1);
+        assert!(second.window_x >= 1920 && second.window_x + second.window_width <= 4480);
+        assert!(second.window_y >= 0 && second.window_y + second.window_height <= 1392);
+
+        // Secondary monitor to the left with a negative origin.
+        let left_work = (-1920, 0, 0, 1000);
+        let left = confirm_layout_styled(left_work, 1.0, centred);
+        let card_cx = left.window_x + (left.card.left + left.card.right) / 2;
+        let card_cy = left.window_y + (left.card.top + left.card.bottom) / 2;
+        assert!((card_cx + 960).abs() <= 1);
+        assert!((card_cy - 500).abs() <= 1);
+
+        // Effective scale = DPI scale * style.scale (1.25 * 1.2 = 1.5):
+        // dimensions match a 150 % DPI layout and buttons/progress scale too.
+        let style_scaled = OverlayStyle {
+            scale: 1.2,
+            ..style
+        };
+        let scaled = confirm_layout_styled(work, 1.25, style_scaled);
+        let dpi_scaled = confirm_layout_styled(work, 1.5, style);
+        assert_eq!(scaled.window_width, dpi_scaled.window_width);
+        assert_eq!(scaled.window_height, dpi_scaled.window_height);
+        assert_eq!(scaled.card, dpi_scaled.card);
+        assert_eq!(scaled.allow, dpi_scaled.allow);
+        assert_eq!(scaled.deny, dpi_scaled.deny);
+        assert_eq!(
+            scaled.window_width,
+            scale_px(CONFIRM_CARD_WIDTH, 1.5) + 2 * scale_px(CONFIRM_SHADOW_MARGIN, 1.5)
+        );
+        assert!(scaled.window_width > CONFIRM_WINDOW_WIDTH);
+        // At 0.88/0.88 the larger card would overflow the bottom-right corner,
+        // so the window clamps flush with the work-area edges.
+        assert_eq!(scaled.window_x, 1920 - scaled.window_width);
+        assert_eq!(scaled.window_y, 1040 - scaled.window_height);
+        // With a centred anchor the larger card centre stays on the anchor.
+        let scaled_centred = confirm_layout_styled(
+            work,
+            1.25,
+            OverlayStyle {
+                x: 0.5,
+                y: 0.5,
+                ..style_scaled
+            },
+        );
+        assert_eq!(scaled_centred.window_width, scaled.window_width);
+        assert_eq!(scaled_centred.window_height, scaled.window_height);
+        let card_cx = scaled_centred.window_x + (scaled_centred.card.left + scaled_centred.card.right) / 2;
+        let card_cy = scaled_centred.window_y + (scaled_centred.card.top + scaled_centred.card.bottom) / 2;
+        assert!((card_cx - 960).abs() <= 1);
+        assert!((card_cy - 520).abs() <= 1);
+
+        // Non-finite style values sanitize to the centred 0.5/0.5 default
+        // with scale 1.0.
+        let nan = OverlayStyle {
+            x: f32::NAN,
+            y: f32::NAN,
+            scale: f32::NAN,
+            opacity: f32::NAN,
+            accent: None,
+        };
+        assert_eq!(
+            confirm_layout_styled(work, 1.0, nan),
+            confirm_layout_styled(work, 1.0, centred)
+        );
     }
 
     #[test]

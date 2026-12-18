@@ -44,6 +44,8 @@ pub struct PilotConfig {
     pub appearance: AppearanceConfig,
     /// Built-in MCP server settings.
     pub mcp: McpConfig,
+    /// Developer/debug tracing settings.
+    pub debug: DebugConfig,
 }
 
 impl Default for PilotConfig {
@@ -56,6 +58,7 @@ impl Default for PilotConfig {
             autonomy: AutonomyConfig::default(),
             appearance: AppearanceConfig::default(),
             mcp: McpConfig::default(),
+            debug: DebugConfig::default(),
         }
     }
 }
@@ -263,6 +266,91 @@ impl Default for BrainConfig {
     }
 }
 
+/// Geometry, opacity and accent colour of one floating overlay element
+/// (response chip, listening pill or confirmation bar).
+///
+/// `x`/`y` are the normalized centre (0.0..=1.0) inside the work area of the
+/// monitor under the cursor when the overlay is shown; `scale` multiplies the
+/// monitor DPI scale; `opacity` multiplies the rendered alpha; `color` is an
+/// optional `#rrggbb` accent override (empty = theme default).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OverlayElementStyleConfig {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub opacity: f32,
+    pub color: String,
+}
+
+impl Default for OverlayElementStyleConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            scale: 1.0,
+            opacity: 1.0,
+            color: String::new(),
+        }
+    }
+}
+
+/// Accent colour and border thickness of the full-screen control frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ControlFrameStyleConfig {
+    /// Optional `#rrggbb` accent override; empty = state palette default.
+    pub color: String,
+    /// Border thickness multiplier (0.5..=2.0); default `1.0`.
+    pub thickness: f32,
+}
+
+impl Default for ControlFrameStyleConfig {
+    fn default() -> Self {
+        Self {
+            color: String::new(),
+            thickness: 1.0,
+        }
+    }
+}
+
+/// Per-element layout and styling of the on-screen overlays.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OverlayLayoutConfig {
+    /// Response chip: default above the listening pill so they do not overlap.
+    pub chip: OverlayElementStyleConfig,
+    /// Listening / paused pill: bottom-centre default.
+    pub listening: OverlayElementStyleConfig,
+    /// Confirmation card: bottom-right default.
+    pub confirm: OverlayElementStyleConfig,
+    /// Full-screen control frame glow.
+    pub control_frame: ControlFrameStyleConfig,
+}
+
+impl Default for OverlayLayoutConfig {
+    fn default() -> Self {
+        Self {
+            chip: OverlayElementStyleConfig {
+                x: 0.5,
+                y: 0.70,
+                ..OverlayElementStyleConfig::default()
+            },
+            listening: OverlayElementStyleConfig {
+                x: 0.5,
+                y: 0.896,
+                ..OverlayElementStyleConfig::default()
+            },
+            confirm: OverlayElementStyleConfig {
+                x: 0.88,
+                y: 0.88,
+                ..OverlayElementStyleConfig::default()
+            },
+            control_frame: ControlFrameStyleConfig::default(),
+        }
+    }
+}
+
 /// Overlay and settings-window appearance.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -271,7 +359,8 @@ pub struct AppearanceConfig {
     pub theme: String,
     /// Accent colour: `"amber"`, `"indigo"`, `"cyan"` or `"violet"`; default `"amber"`.
     pub accent: String,
-    /// CHIP position: `"bottom"` or `"top"`; default `"bottom"`.
+    /// Legacy CHIP position: `"bottom"` or `"top"`; kept for compatibility.
+    /// Runtime placement uses [`OverlayLayoutConfig::chip`].
     pub chip_position: String,
     /// Show the listening animation overlay; default `true`.
     pub listening_animation: bool,
@@ -279,6 +368,8 @@ pub struct AppearanceConfig {
     pub control_frame: bool,
     /// Control-frame opacity (0.0..=1.0); default `0.85`.
     pub control_frame_opacity: f32,
+    /// Per-element overlay layout, size, opacity and accent colour.
+    pub overlays: OverlayLayoutConfig,
 }
 
 impl Default for AppearanceConfig {
@@ -290,6 +381,30 @@ impl Default for AppearanceConfig {
             listening_animation: true,
             control_frame: true,
             control_frame_opacity: 0.85,
+            overlays: OverlayLayoutConfig::default(),
+        }
+    }
+}
+
+/// Developer/debug tracing settings (Settings → Debug & Logs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DebugConfig {
+    /// Record verbose task traces (planner prompts/outputs, commands, results,
+    /// UI elements, screenshots) for diagnosing misbehaving actions.
+    pub enabled: bool,
+    /// Save captured screenshots into the trace folder while tracing.
+    pub save_screenshots: bool,
+    /// Number of most recent traces kept on disk (1..=100).
+    pub max_traces: u32,
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            save_screenshots: true,
+            max_traces: 20,
         }
     }
 }
@@ -345,6 +460,29 @@ fn normalize_choice(value: &str, allowed: &[&str], fallback: &str) -> String {
     } else {
         fallback.to_string()
     }
+}
+
+/// Normalise an optional overlay accent colour: empty or `#rrggbb` lowercase;
+/// any other value resets to "theme default" (empty).
+fn normalize_hex_color(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("#{}", hex.to_ascii_lowercase())
+    } else {
+        String::new()
+    }
+}
+
+fn normalize_overlay_element(style: &mut OverlayElementStyleConfig, default_x: f32, default_y: f32) {
+    style.x = clamp_finite(style.x, 0.0, 1.0, default_x);
+    style.y = clamp_finite(style.y, 0.0, 1.0, default_y);
+    style.scale = clamp_finite(style.scale, 0.6, 1.6, 1.0);
+    style.opacity = clamp_finite(style.opacity, 0.35, 1.0, 1.0);
+    style.color = normalize_hex_color(&style.color);
 }
 
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -468,9 +606,23 @@ impl PilotConfig {
             normalize_choice(&appearance.chip_position, &["bottom", "top"], "bottom");
         appearance.control_frame_opacity =
             clamp_finite(appearance.control_frame_opacity, 0.0, 1.0, 0.85);
+        normalize_overlay_element(&mut appearance.overlays.chip, 0.5, 0.70);
+        normalize_overlay_element(&mut appearance.overlays.listening, 0.5, 0.896);
+        normalize_overlay_element(&mut appearance.overlays.confirm, 0.88, 0.88);
+        appearance.overlays.control_frame.color =
+            normalize_hex_color(&appearance.overlays.control_frame.color);
+        appearance.overlays.control_frame.thickness = clamp_finite(
+            appearance.overlays.control_frame.thickness,
+            0.5,
+            2.0,
+            1.0,
+        );
 
         // MCP
         self.mcp.port = self.mcp.port.clamp(1024, 65535);
+
+        // Debug tracing
+        self.debug.max_traces = self.debug.max_traces.clamp(1, 100);
     }
 }
 
@@ -671,11 +823,43 @@ mod tests {
                 listening_animation: false,
                 control_frame: false,
                 control_frame_opacity: 0.5,
+                overlays: OverlayLayoutConfig {
+                    chip: OverlayElementStyleConfig {
+                        x: 0.25,
+                        y: 0.2,
+                        scale: 1.25,
+                        opacity: 0.9,
+                        color: "#ffb020".into(),
+                    },
+                    listening: OverlayElementStyleConfig {
+                        x: 0.75,
+                        y: 0.8,
+                        scale: 0.85,
+                        opacity: 0.8,
+                        color: "#6366f1".into(),
+                    },
+                    confirm: OverlayElementStyleConfig {
+                        x: 0.6,
+                        y: 0.4,
+                        scale: 1.1,
+                        opacity: 0.95,
+                        color: String::new(),
+                    },
+                    control_frame: ControlFrameStyleConfig {
+                        color: "#22d3ee".into(),
+                        thickness: 1.5,
+                    },
+                },
             },
             mcp: McpConfig {
                 enabled: false,
                 port: 9001,
                 allow_drive: true,
+            },
+            debug: DebugConfig {
+                enabled: true,
+                save_screenshots: false,
+                max_traces: 12,
             },
         }
     }
@@ -1579,5 +1763,93 @@ mod tests {
         // Secret store itself still holds the values.
         assert_eq!(store.get("cloud_http_api_key").unwrap().as_deref(), Some(cloud_secret));
         assert_eq!(store.get("mcp_token").unwrap().as_deref(), Some(mcp_secret));
+    }
+
+    #[test]
+    fn overlay_defaults_avoid_chip_listening_overlap_and_customize_cleanly() {
+        let cfg = default_config();
+        let o = &cfg.appearance.overlays;
+        assert_eq!((o.chip.x, o.chip.y), (0.5, 0.70));
+        assert_eq!((o.listening.x, o.listening.y), (0.5, 0.896));
+        assert_eq!((o.confirm.x, o.confirm.y), (0.88, 0.88));
+        assert_eq!(o.chip.scale, 1.0);
+        assert_eq!(o.chip.opacity, 1.0);
+        assert_eq!(o.chip.color, "");
+        assert_eq!(o.control_frame.thickness, 1.0);
+        assert_eq!(o.control_frame.color, "");
+
+        let mut parsed: PilotConfig = serde_json::from_str(
+            r##"{"appearance":{"theme":"light","overlays":{"chip":{"x":0.1,"y":0.2,"scale":1.4,"opacity":0.7,"color":"#AABBCC"}}}}"##,
+        )
+        .unwrap();
+        parsed.validate();
+        assert_eq!(parsed.appearance.overlays.chip.color, "#aabbcc");
+        assert_eq!(parsed.appearance.overlays.chip.scale, 1.4);
+        // Unspecified elements fall back to defaults.
+        assert_eq!(
+            parsed.appearance.overlays.listening,
+            OverlayLayoutConfig::default().listening
+        );
+
+        // Old JSON without `overlays` keeps loading with defaults.
+        let old: PilotConfig = serde_json::from_str(
+            r#"{"appearance":{"theme":"dark","accent":"amber","chip_position":"bottom","control_frame_opacity":0.5}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.appearance.overlays, OverlayLayoutConfig::default());
+    }
+
+    #[test]
+    fn overlay_validation_clamps_ranges_and_sanitizes_colors() {
+        let mut cfg = default_config();
+        cfg.appearance.overlays.chip.x = 5.0;
+        cfg.appearance.overlays.chip.y = -2.0;
+        cfg.appearance.overlays.chip.scale = 9.0;
+        cfg.appearance.overlays.chip.opacity = 0.01;
+        cfg.appearance.overlays.chip.color = " #FF00aa ".into();
+        cfg.appearance.overlays.listening.x = f32::NAN;
+        cfg.appearance.overlays.listening.y = f32::INFINITY;
+        cfg.appearance.overlays.listening.scale = 0.1;
+        cfg.appearance.overlays.listening.opacity = 2.0;
+        cfg.appearance.overlays.listening.color = "red".into();
+        cfg.appearance.overlays.control_frame.color = "#12345".into();
+        cfg.appearance.overlays.control_frame.thickness = 10.0;
+        cfg.validate();
+        let o = &cfg.appearance.overlays;
+        assert_eq!((o.chip.x, o.chip.y), (1.0, 0.0));
+        assert_eq!(o.chip.scale, 1.6);
+        assert_eq!(o.chip.opacity, 0.35);
+        assert_eq!(o.chip.color, "#ff00aa");
+        assert_eq!((o.listening.x, o.listening.y), (0.5, 0.896));
+        assert_eq!(o.listening.scale, 0.6);
+        assert_eq!(o.listening.opacity, 1.0);
+        assert_eq!(o.listening.color, "");
+        assert_eq!(o.control_frame.color, "");
+        assert_eq!(o.control_frame.thickness, 2.0);
+    }
+
+    #[test]
+    fn debug_config_defaults_serde_and_clamp() {
+        let cfg = default_config();
+        assert!(!cfg.debug.enabled);
+        assert!(cfg.debug.save_screenshots);
+        assert_eq!(cfg.debug.max_traces, 20);
+
+        let parsed: PilotConfig = serde_json::from_str(
+            r#"{"debug":{"enabled":true,"save_screenshots":false,"max_traces":500}}"#,
+        )
+        .unwrap();
+        assert!(parsed.debug.enabled);
+        assert!(!parsed.debug.save_screenshots);
+        let mut cfg = parsed;
+        cfg.validate();
+        assert_eq!(cfg.debug.max_traces, 100);
+        cfg.debug.max_traces = 0;
+        cfg.validate();
+        assert_eq!(cfg.debug.max_traces, 1);
+
+        // Old JSON without `debug` falls back to defaults.
+        let old: PilotConfig = serde_json::from_str(r#"{"general":{"language":"cs"}}"#).unwrap();
+        assert_eq!(old.debug, DebugConfig::default());
     }
 }

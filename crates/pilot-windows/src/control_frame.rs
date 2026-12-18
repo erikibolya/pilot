@@ -67,6 +67,39 @@ pub fn state_palette(state: ControlFrameState) -> FramePalette {
     }
 }
 
+/// Palette for `state`, overridden by `style.color` when set: the custom
+/// colour becomes primary and secondary is mixed with white 25 %.
+#[allow(dead_code)]
+pub(crate) fn palette_for_style(
+    state: ControlFrameState,
+    style: crate::overlay::ControlFrameStyle,
+) -> FramePalette {
+    use crate::overlay::{mix_rgb, sanitize_control_frame_style};
+    let style = sanitize_control_frame_style(style);
+    match style.color {
+        Some(color) => FramePalette {
+            primary: color,
+            secondary: mix_rgb(color, [255, 255, 255], 0.25),
+        },
+        None => state_palette(state),
+    }
+}
+
+/// Thickness of the frame glow in device pixels: `FRAME_THICKNESS` multiplied
+/// by the sanitised style thickness, rounded, scaled for DPI and clamped to at
+/// least 1 px.
+#[allow(dead_code)]
+pub(crate) fn frame_thickness_px(
+    style: crate::overlay::ControlFrameStyle,
+    scale: f32,
+) -> i32 {
+    use crate::helpers::scale_px;
+    use crate::overlay::sanitize_control_frame_style;
+    let style = sanitize_control_frame_style(style);
+    let logical = (FRAME_THICKNESS as f32 * style.thickness).round() as i32;
+    scale_px(logical, scale).max(1)
+}
+
 /// Short status label shown bottom-centre while the frame is visible.
 pub fn label_for(state: ControlFrameState) -> &'static str {
     match state {
@@ -297,6 +330,100 @@ mod tests {
         assert_eq!(edge_color(guide, f32::NAN), edge_color(guide, 0.0));
         assert_eq!(edge_color(guide, 2.0), edge_color(guide, 1.0));
         assert_eq!(edge_color(guide, -1.0), edge_color(guide, 0.0));
+    }
+
+    #[test]
+    fn style_overrides_palette_and_thickness() {
+        use crate::overlay::{mix_rgb, ControlFrameStyle};
+        for state in [
+            ControlFrameState::Acting,
+            ControlFrameState::WaitingConfirmation,
+            ControlFrameState::Guide,
+        ] {
+            // Default style keeps the state palette.
+            assert_eq!(
+                palette_for_style(state, ControlFrameStyle::default()),
+                state_palette(state)
+            );
+        }
+        let custom = ControlFrameStyle {
+            color: Some([10, 120, 240]),
+            thickness: 1.0,
+        };
+        let pal = palette_for_style(ControlFrameState::WaitingConfirmation, custom);
+        assert_eq!(pal.primary, [10, 120, 240]);
+        assert_eq!(pal.secondary, mix_rgb([10, 120, 240], [255, 255, 255], 0.25));
+        assert_eq!(pal.secondary, [71, 154, 244]);
+        assert_ne!(pal, state_palette(ControlFrameState::WaitingConfirmation));
+
+        // Non-finite colour-less style falls back to the state palette.
+        let nan = ControlFrameStyle {
+            color: None,
+            thickness: f32::NAN,
+        };
+        assert_eq!(
+            palette_for_style(ControlFrameState::Guide, nan),
+            state_palette(ControlFrameState::Guide)
+        );
+
+        // Thickness multiplier scales FRAME_THICKNESS and clamps 0.5..=2.0.
+        let default = ControlFrameStyle::default();
+        assert_eq!(frame_thickness_px(default, 1.0), FRAME_THICKNESS);
+        assert_eq!(frame_thickness_px(default, 1.5), 24);
+        assert_eq!(
+            frame_thickness_px(
+                ControlFrameStyle {
+                    thickness: 2.0,
+                    ..default
+                },
+                1.0
+            ),
+            32
+        );
+        assert_eq!(
+            frame_thickness_px(
+                ControlFrameStyle {
+                    thickness: 0.5,
+                    ..default
+                },
+                1.0
+            ),
+            8
+        );
+        assert_eq!(
+            frame_thickness_px(
+                ControlFrameStyle {
+                    thickness: 99.0,
+                    ..default
+                },
+                1.0
+            ),
+            32
+        );
+        assert_eq!(
+            frame_thickness_px(
+                ControlFrameStyle {
+                    thickness: 0.01,
+                    ..default
+                },
+                1.0
+            ),
+            8
+        );
+        // Non-finite thickness falls back to 1.0; tiny scale stays >= 1 px.
+        assert_eq!(
+            frame_thickness_px(
+                ControlFrameStyle {
+                    thickness: f32::INFINITY,
+                    ..default
+                },
+                1.0
+            ),
+            16
+        );
+        // Invalid scales are sanitised by scale_px (minimum 0.5).
+        assert_eq!(frame_thickness_px(default, 0.01), 8);
+        assert_eq!(frame_thickness_px(default, f32::NAN), 16);
     }
 
     #[test]

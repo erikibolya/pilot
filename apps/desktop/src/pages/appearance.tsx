@@ -1,27 +1,28 @@
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
-  ChevronsDown,
-  ChevronsUp,
-  Eye,
   Layers,
   Monitor,
   Moon,
   Palette,
+  SlidersHorizontal,
   Sun,
+  TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
-import { useI18n } from "../i18n";
+import { useI18n, type TranslationKey } from "../i18n";
+import { backend, errorMessage } from "../lib/backend";
+import { createDefaultConfig, createDefaultOverlayLayout } from "../lib/defaults";
 import {
   ACCENTS,
-  THEMES,
   type AccentName,
-  type ChipPosition,
+  type OverlayElementStyle,
   type ThemePreference,
 } from "../lib/types";
 import { cn } from "../lib/cn";
 import {
-  Badge,
-  Segmented,
+  Button,
+  Notice,
   SelectedMark,
   SettingsCard,
   Slider,
@@ -34,6 +35,37 @@ const THEME_ICONS: Record<ThemePreference, LucideIcon> = {
   light: Sun,
   system: Monitor,
 };
+
+type EditorTab = "chip" | "listening" | "confirm" | "frame";
+type OverlayElementKey = Exclude<EditorTab, "frame">;
+
+const EDITOR_TABS: EditorTab[] = ["chip", "listening", "confirm", "frame"];
+
+const TAB_LABELS: Record<EditorTab, TranslationKey> = {
+  chip: "appearance.editor.tabs.chip",
+  listening: "appearance.editor.tabs.listening",
+  confirm: "appearance.editor.tabs.confirm",
+  frame: "appearance.editor.tabs.frame",
+};
+
+const RESET_LABELS: Record<OverlayElementKey, TranslationKey> = {
+  chip: "appearance.editor.resetChip",
+  listening: "appearance.editor.resetListening",
+  confirm: "appearance.editor.resetConfirm",
+};
+
+const COLOR_PRESETS: { labelKey: TranslationKey; value: string }[] = [
+  { labelKey: "appearance.editor.colors.amber", value: "#ffb020" },
+  { labelKey: "appearance.editor.colors.indigo", value: "#6366f1" },
+  { labelKey: "appearance.editor.colors.cyan", value: "#22d3ee" },
+  { labelKey: "appearance.editor.colors.violet", value: "#9a76ff" },
+  { labelKey: "appearance.editor.colors.green", value: "#48c78e" },
+  { labelKey: "appearance.editor.colors.red", value: "#ff5640" },
+];
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
 
 function ThemeThumb({
   variant,
@@ -78,16 +110,377 @@ function ThemeThumb({
   );
 }
 
+function EditorSlider({
+  id,
+  label,
+  value,
+  min,
+  max,
+  step,
+  display,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  display: string;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <label htmlFor={id} className="text-[13px] font-medium text-secondary">
+          {label}
+        </label>
+        <span className="rounded-full border border-line-strong bg-raised px-2.5 py-0.5 font-mono text-xs text-secondary">
+          {display}
+        </span>
+      </div>
+      <div className="mt-2 max-w-md">
+        <Slider
+          id={id}
+          aria-label={label}
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          onChange={onChange}
+        />
+      </div>
+    </div>
+  );
+}
+
+function AccentPicker({
+  color,
+  onChange,
+}: {
+  color: string;
+  onChange: (color: string) => void;
+}) {
+  const { t } = useI18n();
+  const normalized = color.toLowerCase();
+  const inputValue = /^#[0-9a-f]{6}$/i.test(normalized) ? normalized : "#ffb020";
+  return (
+    <div>
+      <span className="text-[13px] font-medium text-secondary">
+        {t("appearance.editor.accent")}
+      </span>
+      <div
+        role="group"
+        aria-label={t("appearance.editor.accent")}
+        className="mt-2 flex flex-wrap items-center gap-2"
+      >
+        <button
+          type="button"
+          aria-pressed={color === ""}
+          data-color=""
+          onClick={() => onChange("")}
+          className={cn(
+            "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-surface",
+            color === ""
+              ? "border-accent-border bg-accent-soft text-accent ring-2 ring-accent ring-offset-2 ring-offset-surface"
+              : "border-line-strong bg-raised text-secondary hover:bg-hover hover:text-primary",
+          )}
+        >
+          <span
+            aria-hidden="true"
+            className="size-3.5 rounded-full border border-line-strong"
+            style={{ backgroundColor: "var(--pilot-accent)" }}
+          />
+          {t("appearance.editor.themeDefault")}
+        </button>
+        {COLOR_PRESETS.map((preset) => {
+          const selected = normalized === preset.value;
+          const label = t(preset.labelKey);
+          return (
+            <button
+              key={preset.value}
+              type="button"
+              aria-label={label}
+              title={label}
+              aria-pressed={selected}
+              data-color={preset.value}
+              onClick={() => onChange(preset.value)}
+              className={cn(
+                "grid size-8 place-items-center rounded-full border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-surface",
+                selected
+                  ? "border-accent-border ring-2 ring-accent ring-offset-2 ring-offset-surface"
+                  : "border-line-strong hover:border-line-bright",
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className="size-4 rounded-full"
+                style={{ backgroundColor: preset.value }}
+              />
+            </button>
+          );
+        })}
+        <label className="inline-flex items-center gap-2 rounded-full border border-line-strong bg-raised px-2 py-1 text-xs text-secondary">
+          <input
+            type="color"
+            aria-label={t("appearance.editor.customColor")}
+            value={inputValue}
+            onChange={(event) => onChange(event.target.value.toLowerCase())}
+            className="size-5 cursor-pointer rounded border-0 bg-transparent p-0"
+          />
+          <span className="font-mono text-[11px] text-muted">{inputValue}</span>
+        </label>
+      </div>
+    </div>
+  );
+}
+
 export function AppearancePage({ config, update }: PageProps) {
   const { t } = useI18n();
   const appearance = config.appearance;
-  const opacityPercent = Math.round(appearance.control_frame_opacity * 100);
-  const chipBottom = appearance.chip_position === "bottom";
 
-  const chipPositionOptions: { value: ChipPosition; label: string; icon: LucideIcon }[] = [
-    { value: "bottom", label: t("appearance.chipPosition.bottom"), icon: ChevronsDown },
-    { value: "top", label: t("appearance.chipPosition.top"), icon: ChevronsUp },
-  ];
+  const configRef = useRef(config);
+  configRef.current = config;
+
+  const [editorActive, setEditorActive] = useState(false);
+  const editorActiveRef = useRef(false);
+  const [editorBusy, setEditorBusy] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorTab, setEditorTab] = useState<EditorTab>("chip");
+  const lastPreviewRef = useRef<typeof appearance | null>(null);
+
+  const applyEditorActive = (active: boolean) => {
+    editorActiveRef.current = active;
+    setEditorActive(active);
+  };
+
+  // Pick up an editor session that is already running (for example after
+  // navigating away and back to Appearance).
+  useEffect(() => {
+    let cancelled = false;
+    backend
+      .getOverlayEditor()
+      .then((active) => {
+        if (!cancelled) {
+          editorActiveRef.current = active;
+          setEditorActive(active);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Keep the real desktop overlays in sync while the editor is open.
+  useEffect(() => {
+    if (!editorActive) {
+      lastPreviewRef.current = null;
+      return;
+    }
+    if (lastPreviewRef.current === config.appearance) return;
+    lastPreviewRef.current = config.appearance;
+    void backend.updateOverlayPreview(config.appearance).catch(() => undefined);
+  }, [editorActive, config.appearance]);
+
+  // Closing the editor on unmount is best-effort; the runtime owns the windows.
+  useEffect(
+    () => () => {
+      if (editorActiveRef.current) {
+        void backend.stopOverlayEditor().catch(() => undefined);
+      }
+    },
+    [],
+  );
+
+  const handleOpenEditor = async () => {
+    setEditorBusy(true);
+    setEditorError(null);
+    try {
+      await backend.startOverlayEditor();
+      const nextPreview = configRef.current.appearance;
+      lastPreviewRef.current = nextPreview;
+      applyEditorActive(true);
+      await backend.updateOverlayPreview(nextPreview);
+    } catch (error) {
+      setEditorError(errorMessage(error));
+    } finally {
+      setEditorBusy(false);
+    }
+  };
+
+  const handleCloseEditor = async () => {
+    setEditorBusy(true);
+    setEditorError(null);
+    try {
+      await backend.stopOverlayEditor();
+      applyEditorActive(false);
+    } catch (error) {
+      setEditorError(errorMessage(error));
+    } finally {
+      setEditorBusy(false);
+    }
+  };
+
+  const updateElement = (
+    key: OverlayElementKey,
+    mutator: (style: OverlayElementStyle) => void,
+  ) => {
+    update((draft) => {
+      mutator(draft.appearance.overlays[key]);
+    });
+  };
+
+  const resetElement = (key: OverlayElementKey) => {
+    const defaults = createDefaultOverlayLayout();
+    update((draft) => {
+      draft.appearance.overlays[key] = { ...defaults[key] };
+    });
+  };
+
+  const resetControlFrame = () => {
+    const defaults = createDefaultConfig().appearance;
+    update((draft) => {
+      draft.appearance.overlays.control_frame = { ...defaults.overlays.control_frame };
+      draft.appearance.control_frame_opacity = defaults.control_frame_opacity;
+    });
+  };
+
+  const percent = (value: number) => Math.round(value * 100);
+
+  const renderElementControls = (key: OverlayElementKey) => {
+    const style = appearance.overlays[key];
+    const idPrefix = `overlay-editor-${key}`;
+    return (
+      <div className="space-y-4">
+        <EditorSlider
+          id={`${idPrefix}-x`}
+          label={t("appearance.editor.x")}
+          value={style.x}
+          min={0}
+          max={1}
+          step={0.01}
+          display={t("appearance.editor.values.percent", { value: percent(style.x) })}
+          onChange={(next) =>
+            updateElement(key, (draft) => {
+              draft.x = round2(next);
+            })
+          }
+        />
+        <EditorSlider
+          id={`${idPrefix}-y`}
+          label={t("appearance.editor.y")}
+          value={style.y}
+          min={0}
+          max={1}
+          step={0.01}
+          display={t("appearance.editor.values.percent", { value: percent(style.y) })}
+          onChange={(next) =>
+            updateElement(key, (draft) => {
+              draft.y = round2(next);
+            })
+          }
+        />
+        <EditorSlider
+          id={`${idPrefix}-scale`}
+          label={t("appearance.editor.scale")}
+          value={style.scale}
+          min={0.6}
+          max={1.6}
+          step={0.05}
+          display={t("appearance.editor.values.percent", { value: percent(style.scale) })}
+          onChange={(next) =>
+            updateElement(key, (draft) => {
+              draft.scale = round2(next);
+            })
+          }
+        />
+        <EditorSlider
+          id={`${idPrefix}-opacity`}
+          label={t("appearance.editor.opacity")}
+          value={style.opacity}
+          min={0.35}
+          max={1}
+          step={0.05}
+          display={t("appearance.editor.values.percent", { value: percent(style.opacity) })}
+          onChange={(next) =>
+            updateElement(key, (draft) => {
+              draft.opacity = round2(next);
+            })
+          }
+        />
+        {key === "confirm" ? (
+          <p className="text-[13px] leading-relaxed text-muted">
+            {t("appearance.editor.confirmColorNote")}
+          </p>
+        ) : (
+          <AccentPicker
+            color={style.color}
+            onChange={(color) =>
+              updateElement(key, (draft) => {
+                draft.color = color;
+              })
+            }
+          />
+        )}
+        <div className="pt-1">
+          <Button variant="secondary" size="sm" onClick={() => resetElement(key)}>
+            {t(RESET_LABELS[key])}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderFrameControls = () => (
+    <div className="space-y-4">
+      <EditorSlider
+        id="overlay-editor-frame-opacity"
+        label={t("appearance.controlFrameOpacity.title")}
+        value={appearance.control_frame_opacity}
+        min={0.2}
+        max={1}
+        step={0.05}
+        display={t("appearance.controlFrameOpacity.value", {
+          value: percent(appearance.control_frame_opacity),
+        })}
+        onChange={(next) =>
+          update((draft) => {
+            draft.appearance.control_frame_opacity = round2(next);
+          })
+        }
+      />
+      <EditorSlider
+        id="overlay-editor-frame-thickness"
+        label={t("appearance.editor.thickness")}
+        value={appearance.overlays.control_frame.thickness}
+        min={0.5}
+        max={2}
+        step={0.05}
+        display={t("appearance.editor.values.percent", {
+          value: percent(appearance.overlays.control_frame.thickness),
+        })}
+        onChange={(next) =>
+          update((draft) => {
+            draft.appearance.overlays.control_frame.thickness = round2(next);
+          })
+        }
+      />
+      <AccentPicker
+        color={appearance.overlays.control_frame.color}
+        onChange={(color) =>
+          update((draft) => {
+            draft.appearance.overlays.control_frame.color = color;
+          })
+        }
+      />
+      <div className="pt-1">
+        <Button variant="secondary" size="sm" onClick={resetControlFrame}>
+          {t("appearance.editor.resetFrame")}
+        </Button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-5">
@@ -101,7 +494,7 @@ export function AppearancePage({ config, update }: PageProps) {
           aria-label={t("appearance.theme.title")}
           className="grid gap-3 sm:grid-cols-3"
         >
-          {THEMES.map((theme) => {
+          {(["dark", "light", "system"] as const).map((theme) => {
             const Icon = THEME_ICONS[theme];
             const selected = appearance.theme === theme;
             const label =
@@ -241,210 +634,101 @@ export function AppearancePage({ config, update }: PageProps) {
               })
             }
           />
-          <div className="py-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <label
-                htmlFor="appearance-frame-opacity"
-                className={cn(
-                  "text-sm font-medium",
-                  appearance.control_frame ? "text-primary" : "text-muted",
-                )}
-              >
-                {t("appearance.controlFrameOpacity.title")}
-              </label>
-              <span className="rounded-full border border-line-strong bg-raised px-2.5 py-0.5 font-mono text-xs text-secondary">
-                {t("appearance.controlFrameOpacity.value", { value: opacityPercent })}
-              </span>
-            </div>
-            <p className="mt-1 max-w-[58ch] text-[13px] leading-relaxed text-muted">
-              {t("appearance.controlFrameOpacity.description")}
+          <div className="flex flex-col gap-3 pt-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <p className="max-w-[58ch] text-[13px] leading-relaxed text-muted">
+              {t("appearance.overlays.hint")}
             </p>
-            <div className="mt-2.5 max-w-md">
-              <Slider
-                id="appearance-frame-opacity"
-                aria-label={t("appearance.controlFrameOpacity.title")}
-                min={0.2}
-                max={1}
-                step={0.05}
-                value={appearance.control_frame_opacity}
-                disabled={!appearance.control_frame}
-                onChange={(next) =>
-                  update((draft) => {
-                    draft.appearance.control_frame_opacity = Math.round(next * 100) / 100;
-                  })
-                }
-              />
-              <div className="mt-0.5 flex justify-between font-mono text-[11px] text-faint">
-                <span>20%</span>
-                <span>100%</span>
-              </div>
-            </div>
-          </div>
-          <div className="flex flex-col gap-2.5 py-3.5 last:pb-0">
-            <div>
-              <span className="text-sm font-medium text-primary">
-                {t("appearance.chipPosition.title")}
-              </span>
-              <p className="mt-1 max-w-[58ch] text-[13px] leading-relaxed text-muted">
-                {t("appearance.chipPosition.description")}
-              </p>
-            </div>
-            <Segmented
-              ariaLabel={t("appearance.chipPosition.title")}
-              value={appearance.chip_position}
-              onChange={(value) =>
-                update((draft) => {
-                  draft.appearance.chip_position = value;
-                })
-              }
-              options={chipPositionOptions}
-            />
-          </div>
-        </div>
-      </SettingsCard>
-
-      <SettingsCard
-        icon={Eye}
-        title={t("appearance.preview.title")}
-        description={t("appearance.preview.description")}
-      >
-        <div
-          role="group"
-          aria-label={t("appearance.preview.desktop")}
-          className="pilot-wallpaper relative h-[360px] overflow-hidden rounded-2xl border border-line-strong"
-        >
-          {/* Faint mock windows to suggest a desktop */}
-          <div aria-hidden="true" className="absolute inset-0 opacity-70">
-            <div className="pilot-glass absolute left-[7%] top-[22%] h-[46%] w-[40%] rounded-xl opacity-50" />
-            <div className="pilot-glass absolute right-[8%] top-[30%] h-[40%] w-[32%] rounded-xl opacity-40" />
-          </div>
-
-          {/* Control frame glow */}
-          {appearance.control_frame ? (
-            <div
-              data-testid="preview-control-frame"
-              data-opacity={appearance.control_frame_opacity}
-              aria-hidden="true"
-              className="pilot-anim-glow pointer-events-none absolute inset-0 rounded-2xl"
-              style={{
-                boxShadow: `inset 0 0 0 2px rgb(var(--pilot-accent-rgb) / ${appearance.control_frame_opacity}), inset 0 0 46px rgb(var(--pilot-accent-rgb) / ${appearance.control_frame_opacity * 0.38})`,
+            <Button
+              variant={editorActive ? "danger-soft" : "primary"}
+              disabled={editorBusy}
+              onClick={() => {
+                void (editorActive ? handleCloseEditor() : handleOpenEditor());
               }}
-            />
-          ) : null}
-          {appearance.control_frame ? (
-            <div className="pilot-glass absolute left-1/2 top-3 flex max-w-[90%] -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1.5 text-[11px] font-medium text-primary shadow-[var(--pilot-shadow-pop)]">
-              <span
-                aria-hidden="true"
-                className="pilot-anim-dot size-2 shrink-0 rounded-full bg-accent shadow-[0_0_10px_var(--pilot-accent-glow)]"
-              />
-              <span className="truncate">{t("appearance.preview.controlFrame")}</span>
-            </div>
-          ) : null}
-
-          {/* Response chip */}
-          <div
-            data-testid="preview-chip"
-            data-position={appearance.chip_position}
-            className={cn(
-              "pilot-glass absolute left-1/2 w-[min(82%,440px)] -translate-x-1/2 rounded-2xl px-4 py-3 shadow-[var(--pilot-shadow-pop)] transition-all duration-300",
-              chipBottom ? "bottom-[74px]" : "top-14",
-            )}
-            style={{ backgroundColor: "var(--pilot-preview-chip-bg)" }}
-          >
-            <div className="flex items-center gap-2">
-              <span
-                aria-hidden="true"
-                className="grid size-6 place-items-center rounded-lg bg-accent text-on-accent"
-              >
-                <svg viewBox="0 0 24 24" className="size-3.5" fill="none" aria-hidden="true">
-                  <path
-                    d="M12 3 4.5 20l7.5-4 7.5 4L12 3Z"
-                    fill="currentColor"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </span>
-              <span className="text-[13px] font-semibold text-primary">
-                {t("appearance.preview.chipTitle")}
-              </span>
-              <Badge variant="accent" className="ml-auto">
-                {chipBottom ? (
-                  <ChevronsDown className="size-3" aria-hidden="true" />
-                ) : (
-                  <ChevronsUp className="size-3" aria-hidden="true" />
-                )}
-                {chipBottom
-                  ? t("appearance.chipPosition.bottom")
-                  : t("appearance.chipPosition.top")}
-              </Badge>
-            </div>
-            <p className="mt-2 text-[13px] leading-relaxed text-secondary">
-              {t("appearance.preview.chipMessage")}
-            </p>
-          </div>
-
-          {/* Listening pill */}
-          {appearance.listening_animation ? (
-            <div
-              data-testid="preview-listening"
-              className="pilot-glass absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-full py-2.5 pl-3.5 pr-5 shadow-[var(--pilot-shadow-pop)]"
             >
-              <span aria-hidden="true" className="relative grid size-8 shrink-0 place-items-center">
-                <span className="pilot-anim-ring absolute inset-0 rounded-full bg-accent/35" />
-                <span className="pilot-anim-orb absolute inset-0 rounded-full bg-accent shadow-[0_0_22px_var(--pilot-accent-glow)]" />
-                <span className="relative size-2.5 rounded-full bg-on-accent/85" />
-              </span>
-              <span aria-hidden="true" className="flex h-5 items-center gap-[3px]">
-                {[0, 1, 2, 3, 4].map((bar) => (
-                  <span
-                    key={bar}
-                    className="pilot-anim-bar block w-[3px] rounded-full bg-accent"
-                    style={{
-                      height: `${[10, 18, 14, 20, 11][bar]}px`,
-                      animationDelay: `${bar * 0.12}s`,
-                    }}
-                  />
-                ))}
-              </span>
-              <span className="min-w-0">
-                <span className="block text-[13px] font-semibold leading-tight text-primary">
-                  {t("appearance.preview.listening")}
-                </span>
-                <span className="block max-w-[230px] truncate text-xs leading-tight text-muted">
-                  {t("appearance.preview.transcript")}
-                </span>
-              </span>
-            </div>
-          ) : null}
+              {editorActive ? (
+                <Check aria-hidden="true" />
+              ) : (
+                <SlidersHorizontal aria-hidden="true" />
+              )}
+              {editorActive ? t("appearance.editor.close") : t("appearance.editor.open")}
+            </Button>
+          </div>
         </div>
-
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <Badge variant="neutral">
-            {appearance.theme === "dark"
-              ? t("appearance.theme.dark")
-              : appearance.theme === "light"
-                ? t("appearance.theme.light")
-                : t("appearance.theme.system")}
-          </Badge>
-          <Badge variant="accent">{t(`appearance.accents.${appearance.accent}`)}</Badge>
-          {appearance.listening_animation ? (
-            <Badge variant="outline">{t("appearance.listeningAnimation.title")}</Badge>
-          ) : null}
-          {appearance.control_frame ? (
-            <Badge variant="outline">
-              {t("appearance.controlFrame.title")} · {opacityPercent}%
-            </Badge>
-          ) : null}
-          <Badge variant="outline">
-            {t("appearance.chipPosition.title")}:{" "}
-            {appearance.chip_position === "bottom"
-              ? t("appearance.chipPosition.bottom")
-              : t("appearance.chipPosition.top")}
-          </Badge>
-        </div>
+        {editorError ? (
+          <Notice
+            tone="danger"
+            icon={TriangleAlert}
+            title={t("appearance.editor.errorTitle")}
+            className="mt-4"
+          >
+            {editorError}
+          </Notice>
+        ) : null}
       </SettingsCard>
+
+      {editorActive ? (
+        <SettingsCard
+          icon={SlidersHorizontal}
+          title={t("appearance.editor.title")}
+          description={t("appearance.editor.description")}
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={editorBusy}
+              onClick={() => {
+                void handleCloseEditor();
+              }}
+            >
+              {t("appearance.editor.done")}
+            </Button>
+          }
+        >
+          <div className="space-y-4">
+            <Notice tone="info" icon={Monitor}>
+              {t("appearance.editor.notice")}
+            </Notice>
+            <div
+              role="tablist"
+              aria-label={t("appearance.editor.tabsLabel")}
+              className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-line bg-input p-1"
+            >
+              {EDITOR_TABS.map((tab) => {
+                const active = editorTab === tab;
+                return (
+                  <button
+                    key={tab}
+                    type="button"
+                    role="tab"
+                    id={`overlay-editor-tab-${tab}`}
+                    aria-selected={active}
+                    aria-controls="overlay-editor-panel"
+                    onClick={() => setEditorTab(tab)}
+                    className={cn(
+                      "inline-flex h-8 items-center rounded-lg px-3 text-[13px] font-medium transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
+                      active
+                        ? "bg-accent-soft text-accent shadow-[inset_0_0_0_1px_var(--pilot-accent-border)]"
+                        : "text-muted hover:bg-hover hover:text-primary",
+                    )}
+                  >
+                    {t(TAB_LABELS[tab])}
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              role="tabpanel"
+              id="overlay-editor-panel"
+              aria-labelledby={`overlay-editor-tab-${editorTab}`}
+              className="space-y-4"
+            >
+              {editorTab === "frame"
+                ? renderFrameControls()
+                : renderElementControls(editorTab)}
+            </div>
+          </div>
+        </SettingsCard>
+      ) : null}
     </div>
   );
 }

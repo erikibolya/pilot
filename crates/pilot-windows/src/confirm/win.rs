@@ -34,21 +34,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::{
-    clamp_timeout_ms, confirm_hit, confirm_layout, progress_fraction, remaining_ms, risk_color,
-    risk_label, ConfirmDecision, ConfirmHit, ConfirmLayout, ConfirmRect, CONFIRM_CARD_WIDTH,
-    CONFIRM_TICK_MS,
+    clamp_timeout_ms, confirm_hit, confirm_layout_styled, progress_fraction, remaining_ms,
+    risk_color, risk_label, ConfirmDecision, ConfirmHit, ConfirmLayout, ConfirmRect,
+    CONFIRM_CARD_WIDTH, CONFIRM_TICK_MS,
 };
-use crate::display::monitor_at_cursor_or_primary;
+use crate::display::{cursor_screen_pos, monitor_at_cursor_or_primary};
 use crate::helpers::{scale_px, to_wide_nul};
+use crate::overlay::{
+    default_confirm_style, drag_style_position, effective_overlay_scale, sanitize_overlay_style,
+    OverlayDrag, OverlayDragSender, OverlayStyle, OverlayTarget,
+};
 use crate::render::{
     ease_out_cubic, mix, present_layered, render_line, render_wrapped, Canvas, MsgSender,
     TextAlign, TextMask, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
@@ -76,7 +79,10 @@ const INDIGO: [u8; 3] = [99, 102, 241];
 
 enum ConfirmMsg {
     Ask(AskRequest),
+    ShowPreview(PreviewRequest),
     Cancel,
+    SetStyle(OverlayStyle),
+    SetEditor(Option<OverlayDragSender>),
     Quit,
 }
 
@@ -86,6 +92,19 @@ struct AskRequest {
     risk: RiskLevel,
     total_ms: u64,
     reply: oneshot::Sender<ConfirmDecision>,
+}
+
+struct PreviewRequest {
+    summary: String,
+    detail: Option<String>,
+    risk: RiskLevel,
+}
+
+/// Drag gesture state owned by the UI thread.
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    start_cursor: (i32, i32),
+    start_centre: (f32, f32),
 }
 
 struct Pending {
@@ -126,6 +145,10 @@ struct ConfirmUi {
     pending: Option<Pending>,
     static_text: Option<StaticText>,
     request_text: Option<RequestText>,
+    style: OverlayStyle,
+    preview: bool,
+    editor: Option<OverlayDragSender>,
+    drag: Option<DragState>,
 }
 
 /// A handle to the confirmation bar overlay thread.
@@ -190,9 +213,43 @@ impl ConfirmBar {
         Ok(reply_rx)
     }
 
-    /// Cancel the pending request (resolves it as `Deny`); no-op when idle.
+    /// Cancel the pending request (resolves it as `Deny`) or hide a preview;
+    /// no-op when idle.
     pub fn cancel(&self) {
         if self.tx.send(ConfirmMsg::Cancel) {
+            self.wake();
+        }
+    }
+
+    /// Show a sticky preview of the confirmation card with sample content:
+    /// no timeout, no hotkeys registered and no real decision is ever sent.
+    /// `cancel()`, `ask()` or a new preview hides/replaces it.
+    pub fn show_preview(&self, summary: &str, detail: Option<&str>, risk: RiskLevel) {
+        let request = PreviewRequest {
+            summary: summary.to_string(),
+            detail: detail.map(str::to_string),
+            risk,
+        };
+        if self.tx.send(ConfirmMsg::ShowPreview(request)) {
+            self.wake();
+        }
+    }
+
+    /// Set the overlay style (position, scale, opacity). The confirmation
+    /// card intentionally ignores accent overrides: risk colours stay fixed.
+    pub fn set_style(&self, style: OverlayStyle) {
+        if self
+            .tx
+            .send(ConfirmMsg::SetStyle(sanitize_overlay_style(style)))
+        {
+            self.wake();
+        }
+    }
+
+    /// Enable editor drag mode (the whole overlay accepts mouse drags and
+    /// Allow/Deny clicks are ignored) or disable it with `None`.
+    pub fn set_editor(&self, sender: Option<OverlayDragSender>) {
+        if self.tx.send(ConfirmMsg::SetEditor(sender)) {
             self.wake();
         }
     }
@@ -237,13 +294,17 @@ fn confirm_thread(rx: Receiver<ConfirmMsg>, ready_tx: Sender<Result<isize, Strin
         rx,
         hwnd,
         canvas: None,
-        layout: confirm_layout((0, 0, 1, 1), 1.0),
+        layout: confirm_layout_styled((0, 0, 1, 1), 1.0, default_confirm_style()),
         scale: 1.0,
         visible: false,
         hotkeys: false,
         pending: None,
         static_text: None,
         request_text: None,
+        style: default_confirm_style(),
+        preview: false,
+        editor: None,
+        drag: None,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -353,7 +414,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_HOTKEY => {
-            if !state.is_null() && (*state).pending.is_some() {
+            if !state.is_null() && (*state).pending.is_some() && !(*state).preview {
                 let id = wparam as i32;
                 if id == HOTKEY_ALLOW_ID {
                     (*state).resolve(ConfirmDecision::Allow);
@@ -394,37 +455,45 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SETCURSOR => {
-            if !state.is_null()
-                && (*state)
+            if !state.is_null() && (*state).visible {
+                if (*state).editor.is_some() {
+                    // SAFETY: IDC_SIZEALL is a shared system cursor.
+                    SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                    return 1;
+                }
+                if (*state)
                     .pending
                     .as_ref()
                     .map(|p| p.hover.is_some())
                     .unwrap_or(false)
-            {
-                // SAFETY: IDC_HAND is a shared system cursor.
-                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                1
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-        }
-        // Only the card body is clickable; the shadow/glow margin and the
-        // window while idle are click-through to whatever is underneath.
-        WM_NCHITTEST => {
-            if !state.is_null() && (*state).visible && (*state).pending.is_some() {
-                let screen_x = (lparam & 0xFFFF) as i16 as i32;
-                let screen_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let layout = (*state).layout;
-                let lx = screen_x - layout.window_x;
-                let ly = screen_y - layout.window_y;
-                if layout.card.contains(lx, ly) {
-                    HTCLIENT as LRESULT
-                } else {
-                    HTTRANSPARENT as LRESULT
+                {
+                    // SAFETY: IDC_HAND is a shared system cursor.
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
                 }
-            } else {
-                HTTRANSPARENT as LRESULT
             }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // Normally only the card body is clickable; the shadow/glow margin
+        // and the window while idle are click-through. In editor mode the
+        // whole overlay accepts drags.
+        WM_NCHITTEST => {
+            if !state.is_null() && (*state).visible {
+                if (*state).editor.is_some() {
+                    return HTCLIENT as LRESULT;
+                }
+                if (*state).pending.is_some() {
+                    let screen_x = (lparam & 0xFFFF) as i16 as i32;
+                    let screen_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    let layout = (*state).layout;
+                    let lx = screen_x - layout.window_x;
+                    let ly = screen_y - layout.window_y;
+                    if layout.card.contains(lx, ly) {
+                        return HTCLIENT as LRESULT;
+                    }
+                }
+            }
+            HTTRANSPARENT as LRESULT
         }
         // Clicking must never activate the card or steal focus.
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -458,6 +527,7 @@ unsafe fn process_messages(state: &mut ConfirmUi) {
     for msg in messages {
         match msg {
             ConfirmMsg::Quit => {
+                state.end_drag(false);
                 if state.pending.is_some() {
                     state.resolve(ConfirmDecision::Deny);
                 }
@@ -471,6 +541,9 @@ unsafe fn process_messages(state: &mut ConfirmUi) {
                 }
             }
             ConfirmMsg::Ask(request) => state.ask_now(request),
+            ConfirmMsg::ShowPreview(request) => state.show_preview_now(request),
+            ConfirmMsg::SetStyle(style) => state.set_style(style),
+            ConfirmMsg::SetEditor(sender) => state.set_editor(sender),
         }
     }
 }
@@ -478,8 +551,9 @@ unsafe fn process_messages(state: &mut ConfirmUi) {
 impl ConfirmUi {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn ensure_layout(&mut self) {
-        let (work, scale) = monitor_at_cursor_or_primary();
-        let layout = confirm_layout(work, scale);
+        let (work, dpi_scale) = monitor_at_cursor_or_primary();
+        let layout = confirm_layout_styled(work, dpi_scale, self.style);
+        let scale = effective_overlay_scale(dpi_scale, self.style.scale);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
                 canvas.width() != layout.window_width || canvas.height() != layout.window_height
@@ -494,6 +568,39 @@ impl ConfirmUi {
         self.layout = layout;
         if recreate || self.canvas.is_none() {
             self.canvas = Canvas::new(layout.window_width, layout.window_height).ok();
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_style(&mut self, style: OverlayStyle) {
+        let style = sanitize_overlay_style(style);
+        if self.style != style {
+            self.style = style;
+            if self.visible {
+                relayout(self);
+            }
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_editor(&mut self, sender: Option<OverlayDragSender>) {
+        if sender.is_none() && self.drag.is_some() {
+            self.end_drag(true);
+        }
+        self.editor = sender;
+        if self.editor.is_some() {
+            let had_pressed = if let Some(pending) = self.pending.as_mut() {
+                pending.hover = None;
+                pending.pressed.take().is_some()
+            } else {
+                false
+            };
+            if had_pressed {
+                self.release_capture();
+            }
+            if self.visible {
+                self.render_frame();
+            }
         }
     }
 
@@ -630,9 +737,13 @@ impl ConfirmUi {
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn ask_now(&mut self, request: AskRequest) {
-        // A new ask cancels any previous pending request as Deny.
+        // A new ask cancels any previous pending request or preview as Deny.
         if self.pending.is_some() {
             self.resolve(ConfirmDecision::Deny);
+        }
+        self.preview = false;
+        if self.drag.is_some() {
+            self.end_drag(true);
         }
         self.ensure_layout();
         if self.canvas.is_none() {
@@ -672,10 +783,54 @@ impl ConfirmUi {
     }
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn show_preview_now(&mut self, request: PreviewRequest) {
+        // A new preview replaces any previous pending ask or preview.
+        if self.pending.is_some() {
+            self.resolve(ConfirmDecision::Deny);
+        }
+        if self.drag.is_some() {
+            self.end_drag(true);
+        }
+        self.ensure_layout();
+        if self.canvas.is_none() {
+            return;
+        }
+        self.unregister_hotkeys();
+        self.preview = true;
+        self.pending = Some(Pending {
+            reply: None,
+            summary: request.summary,
+            detail: request.detail,
+            risk: request.risk,
+            total_ms: 0,
+            started_at: Instant::now(),
+            hover: None,
+            pressed: None,
+            tracking_leave: false,
+        });
+        self.request_text = None;
+        self.visible = true;
+        self.render_frame();
+        SetWindowPos(
+            self.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(self.hwnd, TIMER_TICK, CONFIRM_TICK_MS, None);
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn resolve(&mut self, decision: ConfirmDecision) {
         let Some(mut pending) = self.pending.take() else {
             return;
         };
+        self.end_drag(true);
+        self.preview = false;
         KillTimer(self.hwnd, TIMER_TICK);
         self.unregister_hotkeys();
         self.release_capture();
@@ -691,12 +846,30 @@ impl ConfirmUi {
 
     // SAFETY: called from the UI thread timer for a live window.
     unsafe fn on_tick(&mut self) {
-        let Some(pending) = self.pending.as_ref() else {
+        if self.pending.is_none() {
             KillTimer(self.hwnd, TIMER_TICK);
             return;
-        };
-        let elapsed = pending.started_at.elapsed().as_millis() as u64;
-        let total_ms = pending.total_ms;
+        }
+        if self.preview {
+            // Previews never time out; only drive the fade-in briefly and
+            // then stop the timer.
+            let elapsed = self
+                .pending
+                .as_ref()
+                .map(|p| p.started_at.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            self.render_frame();
+            if elapsed >= FADE_IN_MS as u64 {
+                KillTimer(self.hwnd, TIMER_TICK);
+            }
+            return;
+        }
+        let elapsed = self
+            .pending
+            .as_ref()
+            .map(|p| p.started_at.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let total_ms = self.pending.as_ref().map(|p| p.total_ms).unwrap_or(0);
         if elapsed >= total_ms {
             self.resolve(ConfirmDecision::Timeout);
             return;
@@ -704,8 +877,94 @@ impl ConfirmUi {
         self.render_frame();
     }
 
+    fn release_capture_window(&self) {
+        self.release_capture();
+    }
+
+    fn send_drag_done(&self) {
+        if let Some(tx) = self.editor.as_ref() {
+            let _ = tx.send(OverlayDrag {
+                target: OverlayTarget::Confirm,
+                x: self.style.x,
+                y: self.style.y,
+                done: true,
+            });
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn end_drag(&mut self, send_done: bool) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        self.release_capture_window();
+        if send_done {
+            self.send_drag_done();
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn start_drag(&mut self) {
+        if self.drag.is_some() {
+            return;
+        }
+        let Some(cursor) = cursor_screen_pos() else {
+            return;
+        };
+        let layout = self.layout;
+        let centre = (
+            layout.window_x as f32 + (layout.card.left + layout.card.right) as f32 * 0.5,
+            layout.window_y as f32 + (layout.card.top + layout.card.bottom) as f32 * 0.5,
+        );
+        if let Some(pending) = self.pending.as_mut() {
+            pending.hover = None;
+            pending.pressed = None;
+            pending.tracking_leave = false;
+        }
+        self.drag = Some(DragState {
+            start_cursor: cursor,
+            start_centre: centre,
+        });
+        SetCapture(self.hwnd);
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn update_drag(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let Some(cursor) = cursor_screen_pos() else {
+            return;
+        };
+        let (work, _dpi) = monitor_at_cursor_or_primary();
+        let (nx, ny) = drag_style_position(drag.start_centre, drag.start_cursor, cursor, work);
+        if (self.style.x - nx).abs() > 1e-6 || (self.style.y - ny).abs() > 1e-6 {
+            self.style.x = nx;
+            self.style.y = ny;
+            relayout(self);
+            if let Some(tx) = self.editor.as_ref() {
+                let _ = tx.send(OverlayDrag {
+                    target: OverlayTarget::Confirm,
+                    x: nx,
+                    y: ny,
+                    done: false,
+                });
+            }
+        }
+    }
+
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_move(&mut self, (x, y): (i32, i32)) {
+        if self.editor.is_some() {
+            self.update_drag();
+            return;
+        }
+        if self.preview {
+            return;
+        }
         let layout = self.layout;
         let Some(pending) = self.pending.as_mut() else {
             return;
@@ -731,6 +990,9 @@ impl ConfirmUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_leave(&mut self) {
+        if self.editor.is_some() {
+            return;
+        }
         if let Some(pending) = self.pending.as_mut() {
             pending.tracking_leave = false;
             if pending.hover.is_some() {
@@ -742,6 +1004,19 @@ impl ConfirmUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_down(&mut self, (x, y): (i32, i32)) {
+        if !self.visible {
+            return;
+        }
+        if self.editor.is_some() {
+            // Editor mode: any mouse-down starts a drag; buttons ignore
+            // clicks.
+            self.start_drag();
+            return;
+        }
+        if self.preview {
+            // Preview buttons never act as clicks.
+            return;
+        }
         let layout = self.layout;
         let hwnd = self.hwnd;
         let Some(pending) = self.pending.as_mut() else {
@@ -757,6 +1032,13 @@ impl ConfirmUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_up(&mut self, (x, y): (i32, i32)) {
+        if self.drag.is_some() || self.editor.is_some() {
+            self.end_drag(true);
+            return;
+        }
+        if self.preview {
+            return;
+        }
         let layout = self.layout;
         let hit = confirm_hit(&layout, x, y);
         let Some(pending) = self.pending.as_mut() else {
@@ -778,6 +1060,10 @@ impl ConfirmUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_capture_lost(&mut self) {
+        if self.drag.take().is_some() {
+            self.send_drag_done();
+            return;
+        }
         let Some(pending) = self.pending.as_mut() else {
             return;
         };
@@ -806,8 +1092,13 @@ impl ConfirmUi {
         let layout = self.layout;
         let rc = risk_color(pending.risk);
         let elapsed = pending.started_at.elapsed().as_millis() as u64;
-        let remaining = remaining_ms(elapsed, pending.total_ms);
-        let fraction = progress_fraction(remaining, pending.total_ms);
+        // Previews keep a full, static progress bar and never time out.
+        let fraction = if self.preview {
+            1.0
+        } else {
+            let remaining = remaining_ms(elapsed, pending.total_ms);
+            progress_fraction(remaining, pending.total_ms)
+        };
 
         // Card geometry.
         let l = layout.card.left as f32;
@@ -977,11 +1268,12 @@ impl ConfirmUi {
             canvas.fill_rounded_rect(tl, tt, fill_r, tb, th * 0.5, rc, 0.96);
         }
 
-        // ---- Fade-in --------------------------------------------------------
+        // ---- Fade-in + style opacity ----------------------------------------
         let fade = (elapsed as f32 / FADE_IN_MS as f32).clamp(0.0, 1.0);
         let eased = ease_out_cubic(fade);
-        if eased < 1.0 {
-            canvas.scale_alpha(eased);
+        let alpha = self.style.opacity * eased;
+        if alpha < 1.0 {
+            canvas.scale_alpha(alpha);
         }
 
         present_layered(self.hwnd, canvas, layout.window_x, layout.window_y);

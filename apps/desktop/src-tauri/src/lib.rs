@@ -15,6 +15,7 @@
 
 pub mod commands;
 pub mod state;
+pub mod trace;
 pub mod tray;
 pub mod voice_runtime;
 
@@ -64,6 +65,13 @@ pub fn run() {
             commands::get_stt_test,
             commands::start_stt_test,
             commands::stop_stt_test,
+            commands::get_overlay_editor,
+            commands::start_overlay_editor,
+            commands::stop_overlay_editor,
+            commands::update_overlay_preview,
+            commands::list_debug_traces,
+            commands::get_debug_report,
+            commands::open_debug_folder,
             commands::list_microphones,
             commands::get_app_info,
             commands::open_config_folder,
@@ -97,6 +105,9 @@ pub fn run() {
                     return;
                 }
                 if state.config().general.close_to_tray {
+                    // Leaving Settings while the overlay editor is open would
+                    // otherwise leave preview overlays on screen indefinitely.
+                    state.set_overlay_editor(false);
                     let _ = window.hide();
                     api.prevent_close();
                 } else {

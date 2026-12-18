@@ -32,11 +32,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    border_alpha, clamp_frame_opacity, edge_color, frame_intensity, label_for, label_position,
-    state_palette, ControlFrameState, FramePalette, FRAME_OPACITY_DEFAULT, FRAME_THICKNESS,
+    border_alpha, clamp_frame_opacity, edge_color, frame_intensity, frame_thickness_px, label_for,
+    label_position, palette_for_style, ControlFrameState, FramePalette, FRAME_OPACITY_DEFAULT,
     FRAME_TICK_MS,
 };
 use crate::helpers::{scale_px, to_wide_nul};
+use crate::overlay::{sanitize_control_frame_style, ControlFrameStyle};
 use crate::render::{
     mix, present_layered, primary_screen_size, render_line, screen_scale, virtual_screen_rect,
     Canvas, MsgSender, TextAlign, TextMask, WEIGHT_MEDIUM,
@@ -53,6 +54,7 @@ enum FrameMsg {
     Show(ControlFrameState),
     Hide,
     Refresh,
+    SetStyle(ControlFrameStyle),
     Quit,
 }
 
@@ -73,6 +75,7 @@ struct FrameUi {
     mode_at: Instant,
     label: Option<LabelCache>,
     opacity: Arc<AtomicU32>,
+    style: ControlFrameStyle,
 }
 
 /// A handle to the control frame overlay thread.
@@ -142,6 +145,16 @@ impl ControlFrame {
         }
     }
 
+    /// Set the control-frame style (optional colour override and glow
+    /// thickness multiplier, clamped to `0.5..=2.0`). Thread-safe; a visible
+    /// frame is re-rendered immediately.
+    pub fn set_style(&self, style: ControlFrameStyle) {
+        let style = sanitize_control_frame_style(style);
+        if self.tx.send(FrameMsg::SetStyle(style)) {
+            self.wake();
+        }
+    }
+
     fn wake(&self) {
         // SAFETY: `hwnd` is the overlay window owned by the UI thread; it stays
         // valid until `Drop` sends `Quit` and joins the thread. Posting to a
@@ -195,6 +208,7 @@ fn frame_thread(
         mode_at: Instant::now(),
         label: None,
         opacity,
+        style: ControlFrameStyle::default(),
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -339,6 +353,7 @@ unsafe fn process_messages(state: &mut FrameUi) {
                     state.render_frame();
                 }
             }
+            FrameMsg::SetStyle(style) => state.set_style(style),
         }
     }
 }
@@ -422,6 +437,17 @@ impl FrameUi {
         }
     }
 
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_style(&mut self, style: ControlFrameStyle) {
+        let style = sanitize_control_frame_style(style);
+        if self.style != style {
+            self.style = style;
+            if self.visible && self.canvas.is_some() {
+                self.render_frame();
+            }
+        }
+    }
+
     // SAFETY: `self.hwnd` is a live layered window owned by the current thread.
     unsafe fn render_frame(&mut self) {
         self.ensure_label();
@@ -433,10 +459,13 @@ impl FrameUi {
         canvas.clear();
         let (vx, vy, vw, vh) = self.virtual_rect;
         let s = self.scale;
-        let palette = state_palette(self.state);
+        let palette = palette_for_style(self.state, self.style);
         let elapsed = self.mode_at.elapsed().as_millis() as u64;
         let intensity = frame_intensity(self.state, elapsed);
-        let thickness = scale_px(FRAME_THICKNESS, s).min(vw / 2).min(vh / 2).max(1);
+        let thickness = frame_thickness_px(self.style, s)
+            .min(vw / 2)
+            .min(vh / 2)
+            .max(1);
         draw_border(canvas, vw, vh, thickness, palette, intensity);
 
         if let Some(label) = self.label.as_ref() {

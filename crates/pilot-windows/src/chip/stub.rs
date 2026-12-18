@@ -1,6 +1,7 @@
 //! Non-Windows stub for the chip overlay.
 
 use super::ChipPosition;
+use crate::overlay::{OverlayDragSender, OverlayStyle};
 
 const UNAVAILABLE: &str = "Pilot Windows overlay je dostupný jen na Windows";
 
@@ -23,6 +24,15 @@ impl Chip {
 
     /// Set the vertical placement; no-op on non-Windows.
     pub fn set_position(&self, _position: ChipPosition) {}
+
+    /// Set the overlay style; no-op on non-Windows.
+    pub fn set_style(&self, _style: OverlayStyle) {}
+
+    /// Show a sticky preview; no-op on non-Windows.
+    pub fn show_preview(&self, _text: &str) {}
+
+    /// Enable or disable editor drag mode; no-op on non-Windows.
+    pub fn set_editor(&self, _sender: Option<OverlayDragSender>) {}
 
     /// Close the overlay and wait for its thread to exit.
     pub fn close(self) {}

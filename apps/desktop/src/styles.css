@@ -55,16 +55,6 @@
   --pilot-knob: #f8fafc;
   --pilot-switch-off: #262d3c;
   --pilot-code-bg: #090b10;
-  --pilot-preview-wallpaper: radial-gradient(
-      120% 90% at 12% 8%,
-      rgba(99, 102, 241, 0.35) 0%,
-      transparent 55%
-    ),
-    radial-gradient(90% 80% at 88% 92%, rgba(245, 165, 36, 0.28) 0%, transparent 60%),
-    linear-gradient(140deg, #10131c 0%, #1a1f2e 52%, #0d1018 100%);
-  --pilot-preview-glass: rgba(13, 16, 23, 0.78);
-  --pilot-preview-glass-border: rgba(255, 255, 255, 0.12);
-  --pilot-preview-chip-bg: rgba(18, 21, 30, 0.92);
 }
 
 [data-theme="light"] {
@@ -114,16 +104,6 @@
   --pilot-knob: #ffffff;
   --pilot-switch-off: #cdd4e0;
   --pilot-code-bg: #f1f3f8;
-  --pilot-preview-wallpaper: radial-gradient(
-      120% 90% at 12% 8%,
-      rgba(99, 102, 241, 0.28) 0%,
-      transparent 55%
-    ),
-    radial-gradient(90% 80% at 88% 92%, rgba(245, 165, 36, 0.32) 0%, transparent 60%),
-    linear-gradient(140deg, #e8ecf7 0%, #f5f6fb 52%, #dfe5f3 100%);
-  --pilot-preview-glass: rgba(255, 255, 255, 0.84);
-  --pilot-preview-glass-border: rgba(15, 23, 42, 0.12);
-  --pilot-preview-chip-bg: rgba(255, 255, 255, 0.94);
 }
 
 /* Accent variants — dark (default) */
@@ -468,17 +448,6 @@
     border: 4px solid var(--pilot-accent);
   }
 
-  /* Preview wallpaper */
-  .pilot-wallpaper {
-    background-image: var(--pilot-preview-wallpaper);
-  }
-
-  .pilot-glass {
-    background-color: var(--pilot-preview-glass);
-    border: 1px solid var(--pilot-preview-glass-border);
-    backdrop-filter: blur(14px);
-  }
-
   /* First-run consent overlay: always dark glass, independent of app theme. */
   .pilot-onboarding-backdrop {
     background-color: rgba(5, 7, 11, 0.76);
@@ -510,26 +479,15 @@
     animation: pilot-orb 2.2s ease-in-out infinite;
   }
 
-  .pilot-anim-ring {
-    animation: pilot-ring 2.4s ease-out infinite;
-  }
-
   .pilot-anim-spin {
     animation: pilot-spin 900ms linear infinite;
-  }
-
-  .pilot-anim-bar {
-    animation: pilot-bar 1.1s ease-in-out infinite;
   }
 
   .pilot-anim-dot {
     animation: pilot-dot 1.6s ease-in-out infinite;
   }
-
-  .pilot-anim-glow {
-    animation: pilot-glow 2.8s ease-in-out infinite;
-  }
 }
+
 
 @keyframes pilot-fade-up {
   from {
@@ -554,30 +512,9 @@
   }
 }
 
-@keyframes pilot-ring {
-  0% {
-    transform: scale(0.8);
-    opacity: 0.7;
-  }
-  100% {
-    transform: scale(1.9);
-    opacity: 0;
-  }
-}
-
 @keyframes pilot-spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@keyframes pilot-bar {
-  0%,
-  100% {
-    transform: scaleY(0.35);
-  }
-  50% {
-    transform: scaleY(1);
   }
 }
 
@@ -590,15 +527,5 @@
   50% {
     opacity: 0.55;
     transform: scale(0.82);
-  }
-}
-
-@keyframes pilot-glow {
-  0%,
-  100% {
-    opacity: 0.75;
-  }
-  50% {
-    opacity: 1;
   }
 }

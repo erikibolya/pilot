@@ -1,5 +1,6 @@
 import {
   BrainCircuit,
+  Bug,
   Info,
   Mic,
   Palette,
@@ -23,6 +24,7 @@ export type SectionId =
   | "mcp"
   | "autonomy"
   | "appearance"
+  | "debug"
   | "about";
 
 export const SECTION_IDS: SectionId[] = [
@@ -32,6 +34,7 @@ export const SECTION_IDS: SectionId[] = [
   "mcp",
   "autonomy",
   "appearance",
+  "debug",
   "about",
 ];
 
@@ -56,6 +59,7 @@ const NAV_GROUPS: { labelKey: TranslationKey; items: NavItem[] }[] = [
     items: [
       { id: "autonomy", icon: ShieldCheck, labelKey: "nav.autonomy" },
       { id: "appearance", icon: Palette, labelKey: "nav.appearance" },
+      { id: "debug", icon: Bug, labelKey: "nav.debug" },
       { id: "about", icon: Info, labelKey: "nav.about" },
     ],
   },

@@ -17,7 +17,10 @@ import {
   STT_ENGINES,
   cloneConfig,
   isValidSecretKey,
+  type AppearanceConfig,
   type AppInfo,
+  type DebugTraceInfo,
+  type OverlayLayoutConfig,
   type PilotConfig,
   type StatusSnapshot,
   type SttTestSnapshot,
@@ -32,6 +35,7 @@ export const EVENTS = {
   toggleListening: "pilot://toggle-listening",
   checkUpdates: "pilot://check-updates",
   sttTest: "pilot://stt-test",
+  overlayLayout: "pilot://overlay-layout",
 } as const;
 
 export interface ToggleListeningPayload {
@@ -59,10 +63,18 @@ export interface PilotBackend {
   openUrl(url: string): Promise<void>;
   diagnostics(): Promise<string[]>;
   getAuditLog(): Promise<string[]>;
+  listDebugTraces(): Promise<DebugTraceInfo[]>;
+  getDebugReport(traceId: string | null, note: string): Promise<string>;
+  openDebugFolder(): Promise<string>;
+  getOverlayEditor(): Promise<boolean>;
+  startOverlayEditor(): Promise<void>;
+  stopOverlayEditor(): Promise<void>;
+  updateOverlayPreview(appearance: AppearanceConfig): Promise<void>;
   onStatus(handler: (snapshot: StatusSnapshot) => void): Promise<UnlistenFn>;
   onToggleListening(handler: (payload: ToggleListeningPayload) => void): Promise<UnlistenFn>;
   onCheckUpdates(handler: () => void): Promise<UnlistenFn>;
   onSttTest(handler: (snapshot: SttTestSnapshot) => void): Promise<UnlistenFn>;
+  onOverlayLayout(handler: (layout: OverlayLayoutConfig) => void): Promise<UnlistenFn>;
 }
 
 export function isTauriRuntime(): boolean {
@@ -154,6 +166,34 @@ export class TauriBackend implements PilotBackend {
     return invoke<string[]>("get_audit_log");
   }
 
+  listDebugTraces(): Promise<DebugTraceInfo[]> {
+    return invoke<DebugTraceInfo[]>("list_debug_traces");
+  }
+
+  getDebugReport(traceId: string | null, note: string): Promise<string> {
+    return invoke<string>("get_debug_report", { traceId, note });
+  }
+
+  openDebugFolder(): Promise<string> {
+    return invoke<string>("open_debug_folder");
+  }
+
+  getOverlayEditor(): Promise<boolean> {
+    return invoke<boolean>("get_overlay_editor");
+  }
+
+  startOverlayEditor(): Promise<void> {
+    return invoke<void>("start_overlay_editor");
+  }
+
+  stopOverlayEditor(): Promise<void> {
+    return invoke<void>("stop_overlay_editor");
+  }
+
+  updateOverlayPreview(appearance: AppearanceConfig): Promise<void> {
+    return invoke<void>("update_overlay_preview", { appearance });
+  }
+
   onStatus(handler: (snapshot: StatusSnapshot) => void): Promise<UnlistenFn> {
     return listen<StatusSnapshot>(EVENTS.status, (event) => handler(event.payload));
   }
@@ -170,6 +210,10 @@ export class TauriBackend implements PilotBackend {
 
   onSttTest(handler: (snapshot: SttTestSnapshot) => void): Promise<UnlistenFn> {
     return listen<SttTestSnapshot>(EVENTS.sttTest, (event) => handler(event.payload));
+  }
+
+  onOverlayLayout(handler: (layout: OverlayLayoutConfig) => void): Promise<UnlistenFn> {
+    return listen<OverlayLayoutConfig>(EVENTS.overlayLayout, (event) => handler(event.payload));
   }
 }
 
@@ -211,10 +255,14 @@ export class MockBackend implements PilotBackend {
   private lastTranscript = "";
   private lastReply = "";
   private sttTest: SttTestSnapshot = createIdleSttTest();
+  overlayEditor = false;
+  previewAppearance: AppearanceConfig | null = null;
+  private debugTraces: DebugTraceInfo[] = [];
   private readonly statusHandlers = new Set<(snapshot: StatusSnapshot) => void>();
   private readonly toggleHandlers = new Set<(payload: ToggleListeningPayload) => void>();
   private readonly checkUpdatesHandlers = new Set<() => void>();
   private readonly sttTestHandlers = new Set<(snapshot: SttTestSnapshot) => void>();
+  private readonly overlayLayoutHandlers = new Set<(layout: OverlayLayoutConfig) => void>();
 
   constructor() {
     this.config = createDefaultConfig();
@@ -234,6 +282,9 @@ export class MockBackend implements PilotBackend {
     this.lastTranscript = "";
     this.lastReply = "";
     this.sttTest = createIdleSttTest();
+    this.overlayEditor = false;
+    this.previewAppearance = null;
+    this.debugTraces = [];
   }
 
   private restore(): void {
@@ -447,6 +498,60 @@ export class MockBackend implements PilotBackend {
     return [];
   }
 
+  /** Test helper: seeds a fake recorded trace for the Debug & Logs page. */
+  seedDebugTrace(info: DebugTraceInfo): void {
+    this.debugTraces = [info, ...this.debugTraces.filter((trace) => trace.id !== info.id)];
+  }
+
+  async listDebugTraces(): Promise<DebugTraceInfo[]> {
+    return this.debugTraces.map((trace) => ({
+      ...trace,
+      screenshots: [...trace.screenshots],
+    }));
+  }
+
+  async getDebugReport(traceId: string | null, note: string): Promise<string> {
+    const trace = traceId
+      ? this.debugTraces.find((item) => item.id === traceId)
+      : this.debugTraces[0];
+    if (!trace) {
+      throw new Error("No debug trace found.");
+    }
+    const lines = [
+      "# Pilot debug report (browser preview mock)",
+      `- Trace: ${trace.id}`,
+      `- Instruction: ${trace.instruction}`,
+      `- Outcome: ${trace.outcome}`,
+      `- Events: ${trace.event_count}`,
+    ];
+    if (note.trim()) lines.push(`- User note (what went wrong): ${note.trim()}`);
+    if (trace.screenshots.length > 0) {
+      lines.push(`- Screenshots: ${trace.screenshots.join(", ")}`);
+    }
+    lines.push("", "## Full event timeline", "", "Mock trace events are only available in the desktop app.");
+    return lines.join("\n");
+  }
+
+  async openDebugFolder(): Promise<string> {
+    return "%APPDATA%\\Pilot\\traces";
+  }
+
+  async getOverlayEditor(): Promise<boolean> {
+    return this.overlayEditor;
+  }
+
+  async startOverlayEditor(): Promise<void> {
+    this.overlayEditor = true;
+  }
+
+  async stopOverlayEditor(): Promise<void> {
+    this.overlayEditor = false;
+  }
+
+  async updateOverlayPreview(appearance: AppearanceConfig): Promise<void> {
+    this.previewAppearance = structuredClone(appearance);
+  }
+
   async onStatus(handler: (snapshot: StatusSnapshot) => void): Promise<UnlistenFn> {
     this.statusHandlers.add(handler);
     return () => {
@@ -475,9 +580,21 @@ export class MockBackend implements PilotBackend {
     };
   }
 
+  async onOverlayLayout(handler: (layout: OverlayLayoutConfig) => void): Promise<UnlistenFn> {
+    this.overlayLayoutHandlers.add(handler);
+    return () => {
+      this.overlayLayoutHandlers.delete(handler);
+    };
+  }
+
   /** Test helper: simulates the tray "Check for Updates" menu item. */
   emitCheckUpdates(): void {
     for (const handler of this.checkUpdatesHandlers) handler();
+  }
+
+  /** Test helper: simulates the runtime overlay editor reporting a dragged layout. */
+  emitOverlayLayout(layout: OverlayLayoutConfig): void {
+    for (const handler of this.overlayLayoutHandlers) handler(layout);
   }
 }
 
@@ -525,10 +642,18 @@ export const backend: PilotBackend = {
   openUrl: (url) => getBackend().openUrl(url),
   diagnostics: () => getBackend().diagnostics(),
   getAuditLog: () => getBackend().getAuditLog(),
+  listDebugTraces: () => getBackend().listDebugTraces(),
+  getDebugReport: (traceId, note) => getBackend().getDebugReport(traceId, note),
+  openDebugFolder: () => getBackend().openDebugFolder(),
+  getOverlayEditor: () => getBackend().getOverlayEditor(),
+  startOverlayEditor: () => getBackend().startOverlayEditor(),
+  stopOverlayEditor: () => getBackend().stopOverlayEditor(),
+  updateOverlayPreview: (appearance) => getBackend().updateOverlayPreview(appearance),
   onStatus: (handler) => getBackend().onStatus(handler),
   onToggleListening: (handler) => getBackend().onToggleListening(handler),
   onCheckUpdates: (handler) => getBackend().onCheckUpdates(handler),
   onSttTest: (handler) => getBackend().onSttTest(handler),
+  onOverlayLayout: (handler) => getBackend().onOverlayLayout(handler),
 };
 
 /** Error message extraction for rejected invoke()/mock calls. */

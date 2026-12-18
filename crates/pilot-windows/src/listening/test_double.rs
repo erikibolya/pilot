@@ -4,9 +4,9 @@
 //! Cargo tests must never create desktop windows, so the unit-test build
 //! selects this handle instead of the real layered window. Integration builds
 //! and the real binary link `listening/win.rs`. The double mirrors the real
-//! overlay's visibility/mode/partial state machine and uses a real
-//! `tokio::sync::mpsc::unbounded_channel` for user actions, so tests exercise
-//! the same receiver path without creating any window.
+//! overlay's visibility/mode/partial/style/editor state machine and uses a
+//! real `tokio::sync::mpsc::unbounded_channel` for user actions, so tests
+//! exercise the same receiver path without creating any window.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -15,11 +15,16 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use super::{
     truncate_partial, ListeningAction, ListeningControl, ListeningMode, ListeningState,
 };
+use crate::overlay::{
+    default_listening_style, sanitize_overlay_style, OverlayDragSender, OverlayStyle,
+};
 
 struct TestState {
     visible: bool,
     mode: ListeningMode,
     partial: String,
+    style: OverlayStyle,
+    editor: Option<OverlayDragSender>,
 }
 
 /// A handle to the listening overlay (test double, no real window).
@@ -39,6 +44,8 @@ impl ListeningOverlay {
                 visible: false,
                 mode: ListeningMode::Listening,
                 partial: String::new(),
+                style: default_listening_style(),
+                editor: None,
             }),
         })
     }
@@ -86,6 +93,16 @@ impl ListeningOverlay {
         self.lock_rx().take()
     }
 
+    /// Set and record the sanitised overlay style (persists across hide/show).
+    pub fn set_style(&self, style: OverlayStyle) {
+        self.lock_state().style = sanitize_overlay_style(style);
+    }
+
+    /// Enable (or disable) editor drag mode.
+    pub fn set_editor(&self, sender: Option<OverlayDragSender>) {
+        self.lock_state().editor = sender;
+    }
+
     fn show(&self, mode: ListeningMode) {
         let mut state = self.lock_state();
         state.visible = true;
@@ -109,11 +126,11 @@ impl ListeningOverlay {
     }
 
     /// Test hook: simulate clicking `control`. Emits its action only while the
-    /// overlay is visible and the current mode shows controls; returns whether
-    /// the click was delivered.
+    /// overlay is visible, the current mode shows controls and editor drag
+    /// mode is not active; returns whether the click was delivered.
     pub(crate) fn click_control(&self, control: ListeningControl) -> bool {
         let state = self.lock_state();
-        if !state.visible || !state.mode.has_controls() {
+        if !state.visible || !state.mode.has_controls() || state.editor.is_some() {
             return false;
         }
         let _ = self.actions_tx.send(control.action());
@@ -130,5 +147,87 @@ impl ListeningOverlay {
 
     pub(crate) fn partial(&self) -> String {
         self.lock_state().partial.clone()
+    }
+
+    pub(crate) fn style(&self) -> OverlayStyle {
+        self.lock_state().style
+    }
+
+    pub(crate) fn editor_active(&self) -> bool {
+        self.lock_state().editor.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::OverlayDrag;
+
+    #[test]
+    fn test_double_records_style_with_clamp_and_persists_across_hide_show() {
+        let overlay = ListeningOverlay::spawn().expect("test double spawn");
+        assert_eq!(overlay.style(), default_listening_style());
+
+        overlay.set_style(OverlayStyle {
+            x: -2.0,
+            y: 4.0,
+            scale: 0.1,
+            opacity: 9.0,
+            accent: Some([10, 20, 30]),
+        });
+        let clean = overlay.style();
+        assert_eq!(clean.x, 0.0);
+        assert_eq!(clean.y, 1.0);
+        assert_eq!(clean.scale, 0.6);
+        assert_eq!(clean.opacity, 1.0);
+        assert_eq!(clean.accent, Some([10, 20, 30]));
+
+        let valid = OverlayStyle {
+            x: 0.25,
+            y: 0.75,
+            scale: 1.3,
+            opacity: 0.55,
+            accent: Some([200, 100, 50]),
+        };
+        overlay.set_style(valid);
+        overlay.show_listening();
+        overlay.hide();
+        overlay.show_acting();
+        assert_eq!(overlay.style(), valid);
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Acting);
+    }
+
+    #[test]
+    fn test_double_editor_mode_disables_controls_and_is_recorded() {
+        let overlay = ListeningOverlay::spawn().expect("test double spawn");
+        let mut rx = overlay
+            .take_action_receiver()
+            .expect("first take returns receiver");
+        assert!(!overlay.editor_active());
+
+        let (tx, mut drag_rx) = tokio::sync::mpsc::unbounded_channel::<OverlayDrag>();
+        overlay.set_editor(Some(tx));
+        assert!(overlay.editor_active());
+        overlay.show_listening();
+        // Button clicks do nothing while editor drag mode is active.
+        assert!(!overlay.click_control(ListeningControl::Stop));
+        assert!(!overlay.click_control(ListeningControl::TogglePause));
+        assert!(rx.try_recv().is_err());
+        assert!(drag_rx.try_recv().is_err());
+
+        // Editor mode survives hide/show.
+        overlay.hide();
+        assert!(overlay.editor_active());
+        overlay.show_paused();
+        assert!(overlay.editor_active());
+        assert!(!overlay.click_control(ListeningControl::Stop));
+
+        // Leaving editor mode restores normal control clicks.
+        overlay.set_editor(None);
+        assert!(!overlay.editor_active());
+        assert!(overlay.click_control(ListeningControl::Stop));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
+        drop(drag_rx);
     }
 }

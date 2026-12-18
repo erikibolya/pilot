@@ -28,6 +28,7 @@ fn fake_config() -> BrainConfig {
             "pilot-brain-test-missing-opencode-{}.json",
             std::process::id()
         )),
+        debug_trace: false,
     }
 }
 

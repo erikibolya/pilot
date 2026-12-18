@@ -38,6 +38,9 @@ pub struct BrainConfig {
     pub confirm_timeout: Duration,
     pub opencode_url: String,
     pub opencode_password_file: PathBuf,
+    /// Emit structured `level="trace"` log messages for Settings → Debug & Logs.
+    /// Off by default so normal sessions, UIs and tests see no extra traffic.
+    pub debug_trace: bool,
 }
 
 impl Default for BrainConfig {
@@ -50,6 +53,7 @@ impl Default for BrainConfig {
             confirm_timeout: Duration::from_secs(30),
             opencode_url: "http://127.0.0.1:28894".to_string(),
             opencode_password_file: home.join(".config").join("opencode").join("service.json"),
+            debug_trace: false,
         }
     }
 }

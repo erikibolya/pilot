@@ -87,6 +87,23 @@ pub(crate) fn monitor_work_area_at_cursor() -> Option<(i32, i32, i32, i32, f32)>
     }
 }
 
+/// Current cursor position in virtual-screen coordinates, or `None` when the
+/// query fails.
+#[cfg(windows)]
+pub(crate) fn cursor_screen_pos() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    // SAFETY: `GetCursorPos` writes into a live stack local.
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 {
+            None
+        } else {
+            Some((pt.x, pt.y))
+        }
+    }
+}
+
 /// Non-Windows stub: there is no desktop monitor to query.
 #[cfg(not(windows))]
 pub(crate) fn monitor_work_area_at_cursor() -> Option<(i32, i32, i32, i32, f32)> {

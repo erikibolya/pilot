@@ -13,13 +13,26 @@ import {
   type AutonomyLevel,
   type BrainConfig,
   type ChipPosition,
+  type ControlFrameStyle,
   type LocalDevice,
   type LocalModel,
+  type OverlayElementStyle,
+  type OverlayLayoutConfig,
   type PilotConfig,
   type SttEngineKind,
   type SttTestSnapshot,
   type ThemePreference,
 } from "./types";
+
+/** Mirror of `pilot_settings::OverlayLayoutConfig::default()`. */
+export function createDefaultOverlayLayout(): OverlayLayoutConfig {
+  return {
+    chip: { x: 0.5, y: 0.7, scale: 1, opacity: 1, color: "" },
+    listening: { x: 0.5, y: 0.896, scale: 1, opacity: 1, color: "" },
+    confirm: { x: 0.88, y: 0.88, scale: 1, opacity: 1, color: "" },
+    control_frame: { color: "", thickness: 1 },
+  };
+}
 
 /** Idle snapshot matching `pilot_desktop_lib::state::SttTestSnapshot::default()`. */
 export function createIdleSttTest(): SttTestSnapshot {
@@ -95,11 +108,17 @@ export function createDefaultConfig(): PilotConfig {
       listening_animation: true,
       control_frame: true,
       control_frame_opacity: 0.85,
+      overlays: createDefaultOverlayLayout(),
     },
     mcp: {
       enabled: true,
       port: 8766,
       allow_drive: false,
+    },
+    debug: {
+      enabled: false,
+      save_screenshots: true,
+      max_traces: 20,
     },
   };
 }
@@ -133,6 +152,37 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback
   return typeof value === "string" && (allowed as readonly string[]).includes(value)
     ? (value as T)
     : fallback;
+}
+
+const OVERLAY_HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+/** Empty (theme default) or lowercase `#rrggbb`; anything else resets to "". */
+function normalizeOverlayColor(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return OVERLAY_HEX_COLOR.test(trimmed) ? trimmed.toLowerCase() : "";
+}
+
+function normalizeOverlayElement(
+  value: unknown,
+  fallback: OverlayElementStyle,
+): OverlayElementStyle {
+  const record = asRecord(value);
+  return {
+    x: num(record.x, fallback.x, 0, 1),
+    y: num(record.y, fallback.y, 0, 1),
+    scale: num(record.scale, fallback.scale, 0.6, 1.6),
+    opacity: num(record.opacity, fallback.opacity, 0.35, 1),
+    color: normalizeOverlayColor(record.color),
+  };
+}
+
+function normalizeControlFrame(value: unknown, fallback: ControlFrameStyle): ControlFrameStyle {
+  const record = asRecord(value);
+  return {
+    color: normalizeOverlayColor(record.color),
+    thickness: num(record.thickness, fallback.thickness, 0.5, 2),
+  };
 }
 
 function clampLanguage(value: unknown, fallback: AppLanguage): AppLanguage {
@@ -172,7 +222,9 @@ export function normalizeConfig(raw: unknown): PilotConfig {
   const brain = asRecord(root.brain);
   const autonomy = asRecord(root.autonomy);
   const appearance = asRecord(root.appearance);
+  const overlays = asRecord(appearance.overlays);
   const mcp = asRecord(root.mcp);
+  const debug = asRecord(root.debug);
 
   const rawLevel = autonomy.level;
   const level: AutonomyLevel =
@@ -269,11 +321,28 @@ export function normalizeConfig(raw: unknown): PilotConfig {
         0,
         1,
       ),
+      overlays: {
+        chip: normalizeOverlayElement(overlays.chip, defaults.appearance.overlays.chip),
+        listening: normalizeOverlayElement(
+          overlays.listening,
+          defaults.appearance.overlays.listening,
+        ),
+        confirm: normalizeOverlayElement(overlays.confirm, defaults.appearance.overlays.confirm),
+        control_frame: normalizeControlFrame(
+          overlays.control_frame,
+          defaults.appearance.overlays.control_frame,
+        ),
+      },
     },
     mcp: {
       enabled: bool(mcp.enabled, defaults.mcp.enabled),
       port: Math.round(num(mcp.port, defaults.mcp.port, 1024, 65535)),
       allow_drive: bool(mcp.allow_drive, defaults.mcp.allow_drive),
+    },
+    debug: {
+      enabled: bool(debug.enabled, defaults.debug.enabled),
+      save_screenshots: bool(debug.save_screenshots, defaults.debug.save_screenshots),
+      max_traces: Math.round(num(debug.max_traces, defaults.debug.max_traces, 1, 100)),
     },
   };
 }

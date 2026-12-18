@@ -5,6 +5,7 @@
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::ListeningAction;
+use crate::overlay::{OverlayDragSender, OverlayStyle};
 
 const UNAVAILABLE: &str = "Pilot Windows backend je dostupný jen na Windows";
 
@@ -36,4 +37,10 @@ impl ListeningOverlay {
     pub fn take_action_receiver(&self) -> Option<UnboundedReceiver<ListeningAction>> {
         None
     }
+
+    /// Set the overlay style; no-op on non-Windows.
+    pub fn set_style(&self, _style: OverlayStyle) {}
+
+    /// Enable or disable editor drag mode; no-op on non-Windows.
+    pub fn set_editor(&self, _sender: Option<OverlayDragSender>) {}
 }

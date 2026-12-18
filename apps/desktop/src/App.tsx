@@ -23,6 +23,7 @@ import { BrainPage } from "./pages/brain";
 import { McpPage } from "./pages/mcp";
 import { AutonomyPage } from "./pages/autonomy";
 import { AppearancePage } from "./pages/appearance";
+import { DebugPage } from "./pages/debug";
 import { AboutPage } from "./pages/about";
 
 const SAVE_DEBOUNCE_MS = 200;
@@ -36,6 +37,7 @@ const HEADER_KEYS: Record<SectionId, { title: TranslationKey; subtitle: Translat
   mcp: { title: "header.mcp.title", subtitle: "header.mcp.subtitle" },
   autonomy: { title: "header.autonomy.title", subtitle: "header.autonomy.subtitle" },
   appearance: { title: "header.appearance.title", subtitle: "header.appearance.subtitle" },
+  debug: { title: "header.debug.title", subtitle: "header.debug.subtitle" },
   about: { title: "header.about.title", subtitle: "header.about.subtitle" },
 };
 
@@ -329,6 +331,17 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
         setPendingCheckId(checkCounter.current);
       }),
     );
+    register(
+      backend.onOverlayLayout((layout) => {
+        if (cancelled) return;
+        // The runtime already persisted the dragged layout; update local state
+        // without scheduling another save_config.
+        const next = cloneConfig(configRef.current);
+        next.appearance.overlays = layout;
+        configRef.current = next;
+        setConfig(next);
+      }),
+    );
     return () => {
       cancelled = true;
       for (const unlisten of unsubscribers) unlisten();
@@ -475,6 +488,7 @@ function MainArea({
             {section === "mcp" ? <McpPage config={config} update={update} /> : null}
             {section === "autonomy" ? <AutonomyPage config={config} update={update} /> : null}
             {section === "appearance" ? <AppearancePage config={config} update={update} /> : null}
+            {section === "debug" ? <DebugPage config={config} update={update} /> : null}
             {section === "about" ? (
               <AboutPage
                 config={config}

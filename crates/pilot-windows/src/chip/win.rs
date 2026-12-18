@@ -25,21 +25,26 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
-use super::{chip_card_top, chip_window_x, ChipPosition};
-use crate::display::monitor_at_cursor_or_primary;
-use crate::helpers::{
-    chip_duration_ms, chip_duration_secs, sanitize_scale, scale_px, to_wide_nul,
+use super::{chip_style_for_position, chip_window_pos_styled, ChipPosition};
+use crate::display::{cursor_screen_pos, monitor_at_cursor_or_primary};
+use crate::helpers::{chip_duration_ms, chip_duration_secs, scale_px, to_wide_nul};
+use crate::overlay::{
+    accent_bar_gradient, default_chip_style, drag_style_position, effective_overlay_scale,
+    sanitize_overlay_style, OverlayDrag, OverlayDragSender, OverlayStyle, OverlayTarget,
 };
 use crate::render::{
     ease_out_cubic, measure_wrapped, present_layered, render_wrapped_exact, Canvas, MsgSender,
@@ -93,9 +98,19 @@ const ACCENT_COLOR: [u8; 3] = [255, 176, 32];
 /// Commands from the public handle to the UI thread.
 enum ChipMsg {
     Show(String),
+    ShowPreview(String),
     Hide,
     SetPosition(ChipPosition),
+    SetStyle(OverlayStyle),
+    SetEditor(Option<OverlayDragSender>),
     Quit,
+}
+
+/// Drag gesture state owned by the UI thread.
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    start_cursor: (i32, i32),
+    start_centre: (f32, f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,7 +150,10 @@ struct UiState {
     alpha: f32,
     fading: Fade,
     fade_started: Instant,
-    position: ChipPosition,
+    style: OverlayStyle,
+    preview: bool,
+    editor: Option<OverlayDragSender>,
+    drag: Option<DragState>,
 }
 
 /// A handle to the speech chip overlay thread.
@@ -195,6 +213,34 @@ impl Chip {
     /// default). Thread-safe; the UI thread repositions a visible chip.
     pub fn set_position(&self, position: ChipPosition) {
         if self.tx.send(ChipMsg::SetPosition(position)) {
+            self.wake();
+        }
+    }
+
+    /// Set the overlay style (position, scale, opacity, accent). Thread-safe;
+    /// a visible chip or preview is relaid out and re-rendered immediately.
+    pub fn set_style(&self, style: OverlayStyle) {
+        if self
+            .tx
+            .send(ChipMsg::SetStyle(sanitize_overlay_style(style)))
+        {
+            self.wake();
+        }
+    }
+
+    /// Show a sticky preview of `text`: no auto-hide timer and no fade-out.
+    /// Empty or whitespace-only text hides the chip. `hide()` and `show_text()`
+    /// leave preview mode.
+    pub fn show_preview(&self, text: &str) {
+        if self.tx.send(ChipMsg::ShowPreview(text.to_string())) {
+            self.wake();
+        }
+    }
+
+    /// Enable editor drag mode (removes click-through and lets the user drag
+    /// the chip) or restore normal click-through behaviour with `None`.
+    pub fn set_editor(&self, sender: Option<OverlayDragSender>) {
+        if self.tx.send(ChipMsg::SetEditor(sender)) {
             self.wake();
         }
     }
@@ -272,7 +318,10 @@ fn chip_thread(rx: Receiver<ChipMsg>, ready_tx: Sender<Result<isize, String>>) {
         alpha: 0.0,
         fading: Fade::None,
         fade_started: Instant::now(),
-        position: ChipPosition::Bottom,
+        style: default_chip_style(),
+        preview: false,
+        editor: None,
+        drag: None,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -374,7 +423,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TIMER if wparam == TIMER_ID => {
-            if !state.is_null() {
+            if !state.is_null() && !(*state).preview {
                 (*state).begin_fade_out();
             }
             0
@@ -395,8 +444,49 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_ERASEBKGND => 1,
-        // Click-through even if the layered style were ignored.
-        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        // Editor mode: the window accepts mouse input so the user can drag
+        // the chip; otherwise it stays click-through even if the layered
+        // style were ignored.
+        WM_NCHITTEST => {
+            if !state.is_null() && (*state).visible && (*state).editor.is_some() {
+                HTCLIENT as LRESULT
+            } else {
+                HTTRANSPARENT as LRESULT
+            }
+        }
+        WM_SETCURSOR => {
+            if !state.is_null() && (*state).visible && (*state).editor.is_some() {
+                // SAFETY: IDC_SIZEALL is a shared system cursor.
+                SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            if !state.is_null() {
+                (*state).on_mouse_down();
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !state.is_null() {
+                (*state).on_mouse_move();
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if !state.is_null() {
+                (*state).on_mouse_up();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if !state.is_null() {
+                (*state).on_capture_lost();
+            }
+            0
+        }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             if !state.is_null() {
@@ -419,25 +509,51 @@ unsafe fn process_messages(state: &mut UiState) {
     for msg in messages {
         match msg {
             ChipMsg::Quit => {
+                state.end_drag(true);
                 KillTimer(state.hwnd, TIMER_ID);
                 KillTimer(state.hwnd, TIMER_ANIM);
                 DestroyWindow(state.hwnd);
                 break;
             }
-            ChipMsg::Hide => state.begin_fade_out(),
+            ChipMsg::Hide => {
+                state.preview = false;
+                state.begin_fade_out();
+            }
             ChipMsg::Show(text) => {
+                state.preview = false;
                 if text.trim().is_empty() {
                     state.begin_fade_out();
                 } else {
-                    state.show_text_now(&text);
+                    state.show_text_now(&text, false);
+                }
+            }
+            ChipMsg::ShowPreview(text) => {
+                if text.trim().is_empty() {
+                    state.preview = false;
+                    state.begin_fade_out();
+                } else {
+                    state.show_text_now(&text, true);
                 }
             }
             ChipMsg::SetPosition(position) => {
-                if state.position != position {
-                    state.position = position;
-                    relayout(&mut *state);
+                let style = sanitize_overlay_style(chip_style_for_position(position));
+                if state.style != style {
+                    state.style = style;
+                    if state.visible {
+                        relayout(&mut *state);
+                    }
                 }
             }
+            ChipMsg::SetStyle(style) => {
+                let style = sanitize_overlay_style(style);
+                if state.style != style {
+                    state.style = style;
+                    if state.visible {
+                        relayout(&mut *state);
+                    }
+                }
+            }
+            ChipMsg::SetEditor(sender) => state.set_editor(sender),
         }
     }
 }
@@ -447,13 +563,18 @@ unsafe fn process_messages(state: &mut UiState) {
 // ---------------------------------------------------------------------------
 
 /// Measure `text` and compute the visual layout for the monitor under the
-/// cursor (work area + DPI scale), falling back to the primary monitor.
+/// cursor (work area + DPI scale) using the overlay `style` anchor, falling
+/// back to the primary monitor. Effective scale = DPI scale * `style.scale`.
 /// Returns the layout plus the cached text coverage mask.
 // SAFETY: queries monitor metrics and rasterises a GDI text mask.
-unsafe fn build_visual(text: &str, position: ChipPosition) -> (ChipVisual, Option<TextMask>) {
+unsafe fn build_visual_styled(
+    text: &str,
+    style: OverlayStyle,
+) -> (ChipVisual, Option<TextMask>) {
     let trimmed = text.trim();
-    let (work, scale) = monitor_at_cursor_or_primary();
-    let scale = sanitize_scale(scale);
+    let style = sanitize_overlay_style(style);
+    let (work, dpi_scale) = monitor_at_cursor_or_primary();
+    let scale = effective_overlay_scale(dpi_scale, style.scale);
     let font_px = scale_px(TEXT_PX, scale);
     let (work_l, _, work_r, _) = work;
     let work_w = (work_r - work_l).max(1);
@@ -473,9 +594,10 @@ unsafe fn build_visual(text: &str, position: ChipPosition) -> (ChipVisual, Optio
     let window_w = card_w + 2 * glow;
     let window_h = card_h + 2 * glow;
 
-    let window_x = chip_window_x(work, window_w);
-    let card_y_abs = chip_card_top(work, card_h, scale, position);
-    let window_y = card_y_abs - glow;
+    // The card is centred inside the window (symmetrical glow margins), so
+    // anchoring the window centre to the normalised style anchor anchors the
+    // card centre.
+    let (window_x, window_y) = chip_window_pos_styled(work, window_w, window_h, style);
 
     let mask = render_wrapped_exact(
         trimmed,
@@ -510,8 +632,8 @@ unsafe fn build_visual(text: &str, position: ChipPosition) -> (ChipVisual, Optio
 
 impl UiState {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
-    unsafe fn show_text_now(&mut self, text: &str) {
-        let (visual, mask) = build_visual(text, self.position);
+    unsafe fn show_text_now(&mut self, text: &str, preview: bool) {
+        let (visual, mask) = build_visual_styled(text, self.style);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
                 canvas.width() != visual.window_width || canvas.height() != visual.window_height
@@ -527,10 +649,14 @@ impl UiState {
         self.text = text.trim().to_string();
         self.layout = Some(visual);
         self.mask = mask;
+        self.preview = preview;
 
-        // Auto-hide timing is unchanged: chip_duration_ms from the last show.
+        // Auto-hide timing is unchanged for normal shows; previews are sticky
+        // and never arm the auto-hide timer.
         KillTimer(self.hwnd, TIMER_ID);
-        SetTimer(self.hwnd, TIMER_ID, chip_duration_ms(&self.text), None);
+        if !preview {
+            SetTimer(self.hwnd, TIMER_ID, chip_duration_ms(&self.text), None);
+        }
 
         if !self.visible {
             self.visible = true;
@@ -570,6 +696,7 @@ impl UiState {
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn begin_fade_out(&mut self) {
+        self.end_drag(true);
         KillTimer(self.hwnd, TIMER_ID);
         if !self.visible {
             return;
@@ -598,6 +725,7 @@ impl UiState {
         self.fading = Fade::None;
         self.text.clear();
         self.mask = None;
+        self.preview = false;
     }
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
@@ -633,6 +761,117 @@ impl UiState {
         }
     }
 
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_editor(&mut self, sender: Option<OverlayDragSender>) {
+        let enabled = sender.is_some();
+        if !enabled && self.drag.is_some() {
+            self.end_drag(true);
+        }
+        self.editor = sender;
+        // Toggle click-through: editor mode removes WS_EX_TRANSPARENT so the
+        // chip receives mouse input; normal mode restores it.
+        let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT as isize;
+        let new_ex = if enabled { ex & !flag } else { ex | flag };
+        if new_ex != ex {
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+        }
+    }
+
+    fn release_capture(&self) {
+        // SAFETY: only releases mouse capture held by this window.
+        unsafe {
+            if GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+        }
+    }
+
+    fn send_drag_done(&self) {
+        if let Some(tx) = self.editor.as_ref() {
+            let _ = tx.send(OverlayDrag {
+                target: OverlayTarget::Chip,
+                x: self.style.x,
+                y: self.style.y,
+                done: true,
+            });
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn end_drag(&mut self, send_done: bool) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        self.release_capture();
+        if send_done {
+            self.send_drag_done();
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_down(&mut self) {
+        if !self.visible || self.editor.is_none() || self.drag.is_some() {
+            return;
+        }
+        let Some(cursor) = cursor_screen_pos() else {
+            return;
+        };
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
+        // Card centre == window centre (symmetrical glow margins).
+        let centre = (
+            layout.window_x as f32 + layout.window_width as f32 * 0.5,
+            layout.window_y as f32 + layout.window_height as f32 * 0.5,
+        );
+        self.drag = Some(DragState {
+            start_cursor: cursor,
+            start_centre: centre,
+        });
+        SetCapture(self.hwnd);
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_move(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let Some(cursor) = cursor_screen_pos() else {
+            return;
+        };
+        let (work, _dpi) = monitor_at_cursor_or_primary();
+        let (nx, ny) = drag_style_position(drag.start_centre, drag.start_cursor, cursor, work);
+        if (self.style.x - nx).abs() > 1e-6 || (self.style.y - ny).abs() > 1e-6 {
+            self.style.x = nx;
+            self.style.y = ny;
+            relayout(self);
+            if let Some(tx) = self.editor.as_ref() {
+                let _ = tx.send(OverlayDrag {
+                    target: OverlayTarget::Chip,
+                    x: nx,
+                    y: ny,
+                    done: false,
+                });
+            }
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_up(&mut self) {
+        self.end_drag(true);
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_capture_lost(&mut self) {
+        if self.drag.take().is_some() {
+            self.send_drag_done();
+        }
+    }
+
     // SAFETY: `self.hwnd` is a live layered window owned by the current thread.
     unsafe fn render_frame(&mut self) {
         let (Some(canvas), Some(layout)) = (self.canvas.as_mut(), self.layout.as_ref()) else {
@@ -648,8 +887,9 @@ impl UiState {
         let radius = (scale_px(RADIUS, s) as f32)
             .min((b - t) * 0.5)
             .min((r - l) * 0.5);
+        let accent = self.style.accent.unwrap_or(ACCENT_COLOR);
 
-        // Soft drop shadow + subtle amber glow around the glass card.
+        // Soft drop shadow + subtle accent glow around the glass card.
         canvas.glow_rounded_rect(
             l,
             t,
@@ -661,7 +901,7 @@ impl UiState {
             0.38,
             2.0,
         );
-        canvas.glow_rounded_rect(l, t, r, b, radius, 15.0 * s, ACCENT_COLOR, 0.10, 2.0);
+        canvas.glow_rounded_rect(l, t, r, b, radius, 15.0 * s, accent, 0.10, 2.0);
 
         // Dark glass surface with a vertical gradient and hairline border.
         canvas.fill_rounded_rect_v(
@@ -686,7 +926,7 @@ impl UiState {
         );
         canvas.stroke_rounded_rect(l, t, r, b, radius, 1.25 * s, BORDER_COLOR, 0.95);
 
-        // Amber accent bar on the left with a soft glow.
+        // Accent bar on the left with a soft glow.
         let bar_w = (ACCENT_WIDTH as f32 * s).max(2.0);
         let bar_h = ((b - t) * 0.56).clamp(22.0 * s, 54.0 * s);
         let bar_x = l + ACCENT_LEFT as f32 * s;
@@ -698,18 +938,19 @@ impl UiState {
             bar_y + bar_h,
             bar_w * 0.5,
             7.0 * s,
-            ACCENT_COLOR,
+            accent,
             0.42,
             2.0,
         );
+        let (bar_top, bar_bottom) = accent_bar_gradient(accent);
         canvas.fill_rounded_rect_v(
             bar_x,
             bar_y,
             bar_x + bar_w,
             bar_y + bar_h,
             bar_w * 0.5,
-            [255, 204, 102],
-            [244, 146, 24],
+            bar_top,
+            bar_bottom,
             1.0,
         );
 
@@ -718,8 +959,9 @@ impl UiState {
             canvas.composite_mask(layout.text_x, layout.text_y, mask, TEXT_COLOR, 0.98);
         }
 
-        if self.alpha < 1.0 {
-            canvas.scale_alpha(self.alpha);
+        let alpha = self.style.opacity * self.alpha;
+        if alpha < 1.0 {
+            canvas.scale_alpha(alpha);
         }
         present_layered(self.hwnd, canvas, layout.window_x, layout.window_y);
     }
@@ -730,7 +972,7 @@ unsafe fn relayout(state: &mut UiState) {
     if !state.visible || state.text.is_empty() {
         return;
     }
-    let (visual, mask) = build_visual(&state.text, state.position);
+    let (visual, mask) = build_visual_styled(&state.text, state.style);
     let recreate = match state.canvas.as_ref() {
         Some(canvas) => {
             canvas.width() != visual.window_width || canvas.height() != visual.window_height

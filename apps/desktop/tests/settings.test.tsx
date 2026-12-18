@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 import App from "../src/App";
 import { backend, mockBackend } from "../src/lib/backend";
-import { createDefaultConfig } from "../src/lib/defaults";
+import { createDefaultConfig, createDefaultOverlayLayout } from "../src/lib/defaults";
 import { README_URL, type PilotConfig } from "../src/lib/types";
 import { clipboardWrites } from "./helpers";
 
@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.3").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.4").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -87,6 +87,7 @@ describe("Pilot Settings shell", () => {
       ["MCP & Tools", "MCP server"],
       ["Autonomy & Safety", "Autonomy level"],
       ["Appearance", "Theme"],
+      ["Debug & Logs", "Debug tracing"],
       ["About & Diagnostics", "Diagnostics"],
       ["General", "Language"],
     ];
@@ -502,7 +503,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByTestId("mcp-snippet")).toHaveTextContent("claude mcp add pilot -- pilot mcp");
   });
 
-  it("updates theme, accent and overlay preview attributes immediately", async () => {
+  it("updates theme, accent and overlay toggles immediately", async () => {
     const saveSpy = vi.spyOn(backend, "saveConfig");
     await renderApp();
     navigate("Appearance");
@@ -551,44 +552,386 @@ describe("Pilot Settings shell", () => {
       expect(lastSaved(saveSpy)?.appearance.accent).toBe("indigo");
     });
 
-    // Chip position moves the preview chip.
-    const chip = screen.getByTestId("preview-chip");
-    expect(chip).toHaveAttribute("data-position", "bottom");
-    fireEvent.click(
-      within(screen.getByRole("radiogroup", { name: "Response chip position" })).getByRole(
-        "radio",
-        { name: "Top" },
-      ),
-    );
-    expect(chip).toHaveAttribute("data-position", "top");
-    await waitFor(() => {
-      expect(lastSaved(saveSpy)?.appearance.chip_position).toBe("top");
-    });
-
-    // Listening animation toggle hides the preview pill.
-    expect(screen.getByTestId("preview-listening")).toBeInTheDocument();
+    // Overlay toggles still live in the On-screen overlays card and save.
     fireEvent.click(screen.getByRole("switch", { name: "Listening animation" }));
-    expect(screen.queryByTestId("preview-listening")).not.toBeInTheDocument();
-
-    // Control frame opacity slider updates the preview glow.
-    const frame = screen.getByTestId("preview-control-frame");
-    expect(frame).toHaveAttribute("data-opacity", "0.85");
-    const opacitySlider = screen.getByRole("slider", { name: "Control frame opacity" });
-    fireEvent.change(opacitySlider, { target: { value: "0.5" } });
-    expect(screen.getByTestId("preview-control-frame")).toHaveAttribute("data-opacity", "0.5");
-    await waitFor(() => {
-      expect(lastSaved(saveSpy)?.appearance.control_frame_opacity).toBe(0.5);
-    });
-
-    // Turning the frame off removes it and disables the opacity slider.
     fireEvent.click(screen.getByRole("switch", { name: "Control frame" }));
-    expect(screen.queryByTestId("preview-control-frame")).not.toBeInTheDocument();
-    expect(screen.getByRole("slider", { name: "Control frame opacity" })).toBeDisabled();
     await waitFor(() => {
       const saved = lastSaved(saveSpy)?.appearance;
-      expect(saved?.control_frame).toBe(false);
       expect(saved?.listening_animation).toBe(false);
+      expect(saved?.control_frame).toBe(false);
     });
+
+    // The old fake live preview and chip-position control are gone.
+    expect(screen.queryByTestId("preview-chip")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("preview-listening")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("preview-control-frame")).not.toBeInTheDocument();
+    expect(screen.queryByText("Live preview")).not.toBeInTheDocument();
+    expect(screen.queryByText("Response chip position")).not.toBeInTheDocument();
+  });
+
+  it("opens the on-screen overlay editor, previews fine-tuning and saves it", async () => {
+    const saveSpy = vi.spyOn(backend, "saveConfig");
+    const startSpy = vi.spyOn(backend, "startOverlayEditor");
+    const stopSpy = vi.spyOn(backend, "stopOverlayEditor");
+    const previewSpy = vi.spyOn(backend, "updateOverlayPreview");
+    await renderApp();
+    navigate("Appearance");
+
+    expect(screen.queryByRole("tablist", { name: "Overlay element" })).not.toBeInTheDocument();
+    const openButton = screen.getByRole("button", { name: "Configure overlays on screen" });
+    expect(openButton).toBeEnabled();
+    fireEvent.click(openButton);
+
+    expect(await screen.findByRole("tablist", { name: "Overlay element" })).toBeInTheDocument();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(previewSpy).toHaveBeenCalledWith(createDefaultConfig().appearance);
+    expect(mockBackend.overlayEditor).toBe(true);
+    expect(screen.getByRole("heading", { name: "Overlay editor" })).toBeInTheDocument();
+
+    const activeCloseButton = screen.getByRole("button", { name: "Done — close editor" });
+    expect(activeCloseButton).toHaveClass("text-danger");
+
+    const tabs = within(screen.getByRole("tablist", { name: "Overlay element" })).getAllByRole(
+      "tab",
+    );
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      "Chip",
+      "Listening pill",
+      "Confirm bar",
+      "Control frame",
+    ]);
+    expect(screen.getByRole("tab", { name: "Chip" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Confirm bar" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+
+    // Chip sliders and accent swatches update the preview and save.
+    fireEvent.change(screen.getByRole("slider", { name: "Horizontal position" }), {
+      target: { value: "0.25" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Vertical position" }), {
+      target: { value: "0.4" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Size" }), {
+      target: { value: "1.2" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Opacity" }), {
+      target: { value: "0.8" },
+    });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.chip).toEqual({
+        x: 0.25,
+        y: 0.4,
+        scale: 1.2,
+        opacity: 0.8,
+        color: "",
+      });
+    });
+    await waitFor(() => {
+      expect(mockBackend.previewAppearance?.overlays.chip.x).toBe(0.25);
+      expect(mockBackend.previewAppearance?.overlays.chip.scale).toBe(1.2);
+    });
+
+    const accentGroup = screen.getByRole("group", { name: "Accent colour" });
+    const cyan = within(accentGroup).getByRole("button", { name: "Cyan" });
+    expect(cyan).toHaveAttribute("aria-pressed", "false");
+    expect(within(accentGroup).getByRole("button", { name: "Theme default" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(cyan);
+    expect(cyan).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.chip.color).toBe("#22d3ee");
+    });
+
+    const customColor = screen.getByLabelText("Custom accent colour");
+    fireEvent.change(customColor, { target: { value: "#AABBCC" } });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.chip.color).toBe("#aabbcc");
+    });
+
+    // Control frame tab: opacity, border thickness and accent colour.
+    fireEvent.click(screen.getByRole("tab", { name: "Control frame" }));
+    expect(screen.getByRole("tab", { name: "Control frame" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const frameOpacity = screen.getByRole("slider", { name: "Control frame opacity" });
+    expect((frameOpacity as HTMLInputElement).value).toBe("0.85");
+    fireEvent.change(frameOpacity, { target: { value: "0.5" } });
+    fireEvent.change(screen.getByRole("slider", { name: "Border thickness" }), {
+      target: { value: "1.5" },
+    });
+    const frameAccentGroup = screen.getByRole("group", { name: "Accent colour" });
+    const green = within(frameAccentGroup).getByRole("button", { name: "Green" });
+    expect(green).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(green);
+    expect(green).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => {
+      const saved = lastSaved(saveSpy)?.appearance;
+      expect(saved?.control_frame_opacity).toBe(0.5);
+      expect(saved?.overlays.control_frame).toEqual({ color: "#48c78e", thickness: 1.5 });
+    });
+
+    fireEvent.change(screen.getByLabelText("Custom accent colour"), {
+      target: { value: "#123456" },
+    });
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.control_frame.color).toBe("#123456");
+    });
+
+    // Done closes the editor from the panel header and stops the runtime.
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(mockBackend.overlayEditor).toBe(false);
+    await waitFor(() => {
+      expect(screen.queryByRole("tablist", { name: "Overlay element" })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Configure overlays on screen" })).toBeEnabled();
+  });
+
+  it("shows element-specific controls on each overlay editor tab", async () => {
+    await renderApp();
+    navigate("Appearance");
+    fireEvent.click(screen.getByRole("button", { name: "Configure overlays on screen" }));
+    await screen.findByRole("tablist", { name: "Overlay element" });
+
+    // Chip (default tab): accent swatches and no risk note.
+    expect(screen.getByRole("group", { name: "Accent colour" })).toBeInTheDocument();
+    expect(
+      screen.queryByText("Risk colours are fixed for confirmations."),
+    ).not.toBeInTheDocument();
+    expect((screen.getByRole("slider", { name: "Horizontal position" }) as HTMLInputElement).value).toBe(
+      "0.5",
+    );
+
+    // Listening pill keeps its own defaults.
+    fireEvent.click(screen.getByRole("tab", { name: "Listening pill" }));
+    expect(screen.getByRole("tab", { name: "Listening pill" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      Number((screen.getByRole("slider", { name: "Vertical position" }) as HTMLInputElement).value),
+    ).toBeCloseTo(0.896, 3);
+    expect(screen.getByRole("group", { name: "Accent colour" })).toBeInTheDocument();
+
+    // Confirm bar hides the accent picker and explains the fixed risk colours.
+    fireEvent.click(screen.getByRole("tab", { name: "Confirm bar" }));
+    expect(screen.queryByRole("group", { name: "Accent colour" })).not.toBeInTheDocument();
+    expect(screen.getByText("Risk colours are fixed for confirmations.")).toBeInTheDocument();
+    expect(
+      (screen.getByRole("slider", { name: "Horizontal position" }) as HTMLInputElement).value,
+    ).toBe("0.88");
+    expect(screen.getByRole("button", { name: "Reset confirm bar to defaults" })).toBeInTheDocument();
+
+    // Control frame shows opacity + border thickness instead of position/size.
+    fireEvent.click(screen.getByRole("tab", { name: "Control frame" }));
+    expect(
+      (screen.getByRole("slider", { name: "Control frame opacity" }) as HTMLInputElement).value,
+    ).toBe("0.85");
+    expect(
+      (screen.getByRole("slider", { name: "Border thickness" }) as HTMLInputElement).value,
+    ).toBe("1");
+    expect(screen.queryByRole("slider", { name: "Horizontal position" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("slider", { name: "Size" })).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Accent colour" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Reset control frame to defaults" }),
+    ).toBeInTheDocument();
+  });
+
+  it("resets overlay elements and the control frame to defaults and saves", async () => {
+    const saveSpy = vi.spyOn(backend, "saveConfig");
+    await renderApp();
+    navigate("Appearance");
+    fireEvent.click(screen.getByRole("button", { name: "Configure overlays on screen" }));
+    await screen.findByRole("tablist", { name: "Overlay element" });
+
+    fireEvent.change(screen.getByRole("slider", { name: "Horizontal position" }), {
+      target: { value: "0.2" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Vertical position" }), {
+      target: { value: "0.3" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Size" }), {
+      target: { value: "1.4" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Opacity" }), {
+      target: { value: "0.6" },
+    });
+    fireEvent.click(within(screen.getByRole("group", { name: "Accent colour" })).getByRole("button", { name: "Cyan" }));
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.chip).toEqual({
+        x: 0.2,
+        y: 0.3,
+        scale: 1.4,
+        opacity: 0.6,
+        color: "#22d3ee",
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset chip to defaults" }));
+    expect(
+      (screen.getByRole("slider", { name: "Horizontal position" }) as HTMLInputElement).value,
+    ).toBe("0.5");
+    expect(
+      (screen.getByRole("slider", { name: "Vertical position" }) as HTMLInputElement).value,
+    ).toBe("0.7");
+    expect(screen.getByRole("button", { name: "Theme default" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.chip).toEqual({
+        x: 0.5,
+        y: 0.7,
+        scale: 1,
+        opacity: 1,
+        color: "",
+      });
+    });
+
+    // Listening pill reset.
+    fireEvent.click(screen.getByRole("tab", { name: "Listening pill" }));
+    fireEvent.change(screen.getByRole("slider", { name: "Horizontal position" }), {
+      target: { value: "0.1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Reset listening pill to defaults" }));
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.listening).toEqual(
+        createDefaultOverlayLayout().listening,
+      );
+    });
+
+    // Confirm bar reset.
+    fireEvent.click(screen.getByRole("tab", { name: "Confirm bar" }));
+    fireEvent.change(screen.getByRole("slider", { name: "Vertical position" }), {
+      target: { value: "0.4" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Reset confirm bar to defaults" }));
+    expect(
+      (screen.getByRole("slider", { name: "Vertical position" }) as HTMLInputElement).value,
+    ).toBe("0.88");
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.appearance.overlays.confirm).toEqual(
+        createDefaultOverlayLayout().confirm,
+      );
+    });
+
+    // Control frame reset restores colour, thickness and opacity.
+    fireEvent.click(screen.getByRole("tab", { name: "Control frame" }));
+    fireEvent.change(screen.getByRole("slider", { name: "Control frame opacity" }), {
+      target: { value: "0.4" },
+    });
+    fireEvent.change(screen.getByRole("slider", { name: "Border thickness" }), {
+      target: { value: "1.8" },
+    });
+    fireEvent.click(within(screen.getByRole("group", { name: "Accent colour" })).getByRole("button", { name: "Violet" }));
+    await waitFor(() => {
+      const saved = lastSaved(saveSpy)?.appearance;
+      expect(saved?.control_frame_opacity).toBe(0.4);
+      expect(saved?.overlays.control_frame).toEqual({ color: "#9a76ff", thickness: 1.8 });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset control frame to defaults" }));
+    expect(
+      (screen.getByRole("slider", { name: "Control frame opacity" }) as HTMLInputElement).value,
+    ).toBe("0.85");
+    expect(
+      (screen.getByRole("slider", { name: "Border thickness" }) as HTMLInputElement).value,
+    ).toBe("1");
+    expect(screen.getByRole("button", { name: "Theme default" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() => {
+      const saved = lastSaved(saveSpy)?.appearance;
+      expect(saved?.control_frame_opacity).toBe(0.85);
+      expect(saved?.overlays.control_frame).toEqual({ color: "", thickness: 1 });
+    });
+  });
+
+  it("applies dragged overlay layouts from the runtime without saving", async () => {
+    const saveSpy = vi.spyOn(backend, "saveConfig");
+    await renderApp();
+    navigate("Appearance");
+    fireEvent.click(screen.getByRole("button", { name: "Configure overlays on screen" }));
+    await screen.findByRole("tablist", { name: "Overlay element" });
+    saveSpy.mockClear();
+
+    const layout = createDefaultOverlayLayout();
+    layout.chip = { ...layout.chip, x: 0.2, y: 0.35, color: "#123456" };
+    layout.control_frame = { color: "#ff5640", thickness: 1.5 };
+
+    act(() => {
+      mockBackend.emitOverlayLayout(layout);
+    });
+
+    expect(
+      (screen.getByRole("slider", { name: "Horizontal position" }) as HTMLInputElement).value,
+    ).toBe("0.2");
+    expect(
+      (screen.getByRole("slider", { name: "Vertical position" }) as HTMLInputElement).value,
+    ).toBe("0.35");
+    expect((screen.getByLabelText("Custom accent colour") as HTMLInputElement).value).toBe(
+      "#123456",
+    );
+    expect(screen.getByText("20 %")).toBeInTheDocument();
+
+    // The editor still pushes the dragged layout to the runtime preview.
+    await waitFor(() => {
+      expect(mockBackend.previewAppearance?.overlays.chip.x).toBe(0.2);
+      expect(mockBackend.previewAppearance?.overlays.control_frame.thickness).toBe(1.5);
+    });
+
+    // Give the debounced save a chance: drag events must not trigger save_config.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Control frame" }));
+    expect(
+      (screen.getByRole("slider", { name: "Border thickness" }) as HTMLInputElement).value,
+    ).toBe("1.5");
+    expect(screen.getByRole("button", { name: "Red" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("stops the overlay editor when leaving Appearance", async () => {
+    const stopSpy = vi.spyOn(backend, "stopOverlayEditor");
+    await renderApp();
+    navigate("Appearance");
+    fireEvent.click(screen.getByRole("button", { name: "Configure overlays on screen" }));
+    await screen.findByRole("tablist", { name: "Overlay element" });
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    navigate("General");
+    expect(await screen.findByRole("heading", { level: 1, name: "General" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(mockBackend.overlayEditor).toBe(false);
+    expect(screen.queryByRole("tablist", { name: "Overlay element" })).not.toBeInTheDocument();
+  });
+
+  it("shows an inline danger notice when the overlay editor fails to start", async () => {
+    const startSpy = vi
+      .spyOn(backend, "startOverlayEditor")
+      .mockRejectedValueOnce(new Error("Overlay host unavailable"));
+    await renderApp();
+    navigate("Appearance");
+    fireEvent.click(screen.getByRole("button", { name: "Configure overlays on screen" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Overlay host unavailable");
+    expect(screen.queryByRole("tablist", { name: "Overlay element" })).not.toBeInTheDocument();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Configure overlays on screen" })).toBeEnabled();
   });
 
   it("checks for updates and runs the install flow", async () => {

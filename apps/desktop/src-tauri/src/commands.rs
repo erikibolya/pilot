@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pilot_settings::{PilotConfig, SecretStore};
+use pilot_settings::{AppearanceConfig, PilotConfig, SecretStore};
 use pilot_update::{UpdateClient, UpdateStatus};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -377,6 +377,83 @@ pub fn start_stt_test(
 #[tauri::command]
 pub fn stop_stt_test(state: State<'_, AppState>) -> SttTestSnapshot {
     state.stop_stt_test()
+}
+
+// ---------------------------------------------------------------------------
+// Debug & Logs (task traces)
+// ---------------------------------------------------------------------------
+
+/// Lists recorded task traces, newest first.
+#[tauri::command]
+pub fn list_debug_traces(state: State<'_, AppState>) -> Vec<crate::trace::DebugTraceInfo> {
+    state.tracer().list_traces()
+}
+
+/// Builds an annotated Markdown debug report for one trace (latest when
+/// `trace_id` is None), optionally including the user's bug note.
+#[tauri::command]
+pub fn get_debug_report(
+    state: State<'_, AppState>,
+    trace_id: Option<String>,
+    note: Option<String>,
+) -> Result<String, String> {
+    state
+        .tracer()
+        .build_report(trace_id.as_deref(), note.as_deref(), env!("CARGO_PKG_VERSION"))
+}
+
+/// Opens the trace folder in Explorer (creating it when needed) and returns
+/// its path.
+#[tauri::command]
+pub fn open_debug_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let root = state.tracer().trace_root();
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("Could not create the debug folder: {error}"))?;
+    open::that_detached(&root)
+        .map_err(|error| format!("Could not open the debug folder: {error}"))?;
+    Ok(root.display().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// On-screen overlay editor (Settings → Appearance)
+// ---------------------------------------------------------------------------
+
+/// Returns whether the live overlay editor is currently active.
+#[tauri::command]
+pub fn get_overlay_editor(state: State<'_, AppState>) -> bool {
+    state.overlay_editor_active()
+}
+
+/// Enters live overlay editing: the runtime pauses normal listening and shows
+/// all overlay elements on the real screen so they can be dragged/styles.
+#[tauri::command]
+pub fn start_overlay_editor(state: State<'_, AppState>) -> Result<(), String> {
+    if !state.overlay_editor_active() {
+        state.set_overlay_preview(Some(state.config().appearance));
+        state.set_overlay_editor(true);
+    }
+    Ok(())
+}
+
+/// Leaves live overlay editing and clears the preview override.
+#[tauri::command]
+pub fn stop_overlay_editor(state: State<'_, AppState>) -> Result<(), String> {
+    state.set_overlay_editor(false);
+    Ok(())
+}
+
+/// Updates the unsaved appearance used by the live overlay preview (called on
+/// every slider/colour change before the 200 ms config autosave fires).
+#[tauri::command]
+pub fn update_overlay_preview(
+    state: State<'_, AppState>,
+    appearance: AppearanceConfig,
+) -> Result<(), String> {
+    let mut config = state.config();
+    config.appearance = appearance;
+    config.validate();
+    state.set_overlay_preview(Some(config.appearance));
+    Ok(())
 }
 
 /// `pilot-voice` currently captures the system default device (`WAVE_MAPPER`)

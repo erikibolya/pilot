@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -45,13 +45,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    frame_phase, hit_listening_control, listening_controls, listening_layout, staggered_phase,
-    truncate_partial, waveform_bar, ListeningAction, ListeningControl, ListeningLayout,
-    ListeningMode, ListeningRect, ListeningState, LISTENING_ACCENT_AMBER, LISTENING_ACCENT_INDIGO,
-    LISTENING_BORDER, LISTENING_MUTED_TEXT, LISTENING_TEXT, LISTENING_TICK_MS,
+    frame_phase, hit_listening_control, listening_controls, listening_layout_styled,
+    staggered_phase, truncate_partial, waveform_bar, ListeningAction, ListeningControl,
+    ListeningLayout, ListeningMode, ListeningRect, ListeningState, LISTENING_ACCENT_AMBER,
+    LISTENING_ACCENT_INDIGO, LISTENING_BORDER, LISTENING_MUTED_TEXT, LISTENING_TEXT,
+    LISTENING_TICK_MS,
 };
-use crate::display::monitor_at_cursor_or_primary;
+use crate::display::{cursor_screen_pos, monitor_at_cursor_or_primary};
 use crate::helpers::{scale_px, to_wide_nul};
+use crate::overlay::{
+    default_listening_style, drag_style_position, effective_overlay_scale, sanitize_overlay_style,
+    OverlayDrag, OverlayDragSender, OverlayStyle, OverlayTarget,
+};
 use crate::render::{
     ease_out_cubic, mix, present_layered, render_line, render_wrapped, Canvas, MsgSender,
     TextAlign, TextMask, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
@@ -75,7 +80,16 @@ enum ListeningMsg {
     ShowPaused,
     Partial(String),
     Hide,
+    SetStyle(OverlayStyle),
+    SetEditor(Option<OverlayDragSender>),
     Quit,
+}
+
+/// Drag gesture state owned by the UI thread.
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    start_cursor: (i32, i32),
+    start_centre: (f32, f32),
 }
 
 struct CachedCaption {
@@ -102,6 +116,9 @@ struct ListeningUi {
     hover: Option<ListeningControl>,
     pressed: Option<ListeningControl>,
     tracking_leave: bool,
+    style: OverlayStyle,
+    editor: Option<OverlayDragSender>,
+    drag: Option<DragState>,
 }
 
 /// A handle to the listening overlay thread.
@@ -189,6 +206,18 @@ impl ListeningOverlay {
         self.actions.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
+    /// Set the overlay style (position, scale, opacity, accent). Thread-safe;
+    /// a visible overlay is relaid out and re-rendered immediately.
+    pub fn set_style(&self, style: OverlayStyle) {
+        self.post(ListeningMsg::SetStyle(sanitize_overlay_style(style)));
+    }
+
+    /// Enable editor drag mode (the whole overlay accepts mouse drags and
+    /// control buttons ignore clicks) or disable it with `None`.
+    pub fn set_editor(&self, sender: Option<OverlayDragSender>) {
+        self.post(ListeningMsg::SetEditor(sender));
+    }
+
     fn post(&self, msg: ListeningMsg) {
         if self.tx.send(msg) {
             self.wake();
@@ -240,7 +269,7 @@ fn listening_thread(
         rx,
         hwnd,
         canvas: None,
-        layout: listening_layout((0, 0, 1, 1), 1.0),
+        layout: listening_layout_styled((0, 0, 1, 1), 1.0, default_listening_style()),
         scale: 1.0,
         visible: false,
         mode: ListeningMode::Listening,
@@ -255,6 +284,9 @@ fn listening_thread(
         hover: None,
         pressed: None,
         tracking_leave: false,
+        style: default_listening_style(),
+        editor: None,
+        drag: None,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -400,19 +432,28 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SETCURSOR => {
-            if !state.is_null() && (*state).visible && (*state).hover.is_some() {
-                // SAFETY: IDC_HAND is a shared system cursor.
-                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                1
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+            if !state.is_null() && (*state).visible {
+                if (*state).editor.is_some() {
+                    // SAFETY: IDC_SIZEALL is a shared system cursor.
+                    SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                    return 1;
+                }
+                if (*state).hover.is_some() {
+                    // SAFETY: IDC_HAND is a shared system cursor.
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
+                }
             }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        // Only the visible control buttons grab the mouse; the pill body,
-        // glow margins, caption bubble and modes without controls stay
-        // click-through to whatever is underneath.
+        // Normally only the visible control buttons grab the mouse; the pill
+        // body, glow margins, caption bubble and modes without controls stay
+        // click-through. In editor mode the whole overlay accepts drags.
         WM_NCHITTEST => {
             if !state.is_null() && (*state).visible {
+                if (*state).editor.is_some() {
+                    return HTCLIENT as LRESULT;
+                }
                 let (screen_x, screen_y) = mouse_pos(lparam);
                 let lx = screen_x - (*state).layout.window_x;
                 let ly = screen_y - (*state).layout.window_y;
@@ -456,6 +497,7 @@ unsafe fn process_messages(state: &mut ListeningUi) {
     for msg in messages {
         match msg {
             ListeningMsg::Quit => {
+                state.end_drag(false);
                 KillTimer(state.hwnd, TIMER_TICK);
                 DestroyWindow(state.hwnd);
                 break;
@@ -464,6 +506,8 @@ unsafe fn process_messages(state: &mut ListeningUi) {
             ListeningMsg::Partial(text) => state.set_partial_now(&text),
             ListeningMsg::Show(mode) => state.show_mode(mode.into()),
             ListeningMsg::ShowPaused => state.show_mode(ListeningMode::Paused),
+            ListeningMsg::SetStyle(style) => state.set_style(style),
+            ListeningMsg::SetEditor(sender) => state.set_editor(sender),
         }
     }
 }
@@ -471,8 +515,9 @@ unsafe fn process_messages(state: &mut ListeningUi) {
 impl ListeningUi {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn ensure_layout(&mut self) {
-        let (work, scale) = monitor_at_cursor_or_primary();
-        let layout = listening_layout(work, scale);
+        let (work, dpi_scale) = monitor_at_cursor_or_primary();
+        let layout = listening_layout_styled(work, dpi_scale, self.style);
+        let scale = effective_overlay_scale(dpi_scale, self.style.scale);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
                 canvas.width() != layout.window_width || canvas.height() != layout.window_height
@@ -488,6 +533,35 @@ impl ListeningUi {
         self.layout = layout;
         if recreate || self.canvas.is_none() {
             self.canvas = Canvas::new(layout.window_width, layout.window_height).ok();
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_style(&mut self, style: OverlayStyle) {
+        let style = sanitize_overlay_style(style);
+        if self.style != style {
+            self.style = style;
+            if self.visible {
+                relayout(self);
+            }
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_editor(&mut self, sender: Option<OverlayDragSender>) {
+        if sender.is_none() && self.drag.is_some() {
+            self.end_drag(true);
+        }
+        self.editor = sender;
+        if self.editor.is_some() {
+            self.hover = None;
+            self.tracking_leave = false;
+            if self.pressed.take().is_some() {
+                self.release_capture();
+            }
+            if self.visible {
+                self.render_frame();
+            }
         }
     }
 
@@ -584,6 +658,7 @@ impl ListeningUi {
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn hide_now(&mut self) {
+        self.end_drag(true);
         KillTimer(self.hwnd, TIMER_TICK);
         self.hover = None;
         self.tracking_leave = false;
@@ -615,9 +690,90 @@ impl ListeningUi {
         hit_listening_control(&self.layout, self.scale, self.mode, x, y)
     }
 
+    fn send_drag_done(&self) {
+        if let Some(tx) = self.editor.as_ref() {
+            let _ = tx.send(OverlayDrag {
+                target: OverlayTarget::Listening,
+                x: self.style.x,
+                y: self.style.y,
+                done: true,
+            });
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn end_drag(&mut self, send_done: bool) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        self.release_capture();
+        if send_done {
+            self.send_drag_done();
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn start_drag(&mut self) {
+        if self.drag.is_some() {
+            return;
+        }
+        let Some(cursor) = cursor_screen_pos() else {
+            return;
+        };
+        let layout = self.layout;
+        let centre = (
+            layout.window_x as f32
+                + layout.pill_left as f32
+                + layout.pill_width as f32 * 0.5,
+            layout.window_y as f32
+                + layout.pill_top as f32
+                + layout.pill_height as f32 * 0.5,
+        );
+        self.pressed = None;
+        self.hover = None;
+        self.tracking_leave = false;
+        self.drag = Some(DragState {
+            start_cursor: cursor,
+            start_centre: centre,
+        });
+        SetCapture(self.hwnd);
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn update_drag(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let Some(cursor) = cursor_screen_pos() else {
+            return;
+        };
+        let (work, _dpi) = monitor_at_cursor_or_primary();
+        let (nx, ny) = drag_style_position(drag.start_centre, drag.start_cursor, cursor, work);
+        if (self.style.x - nx).abs() > 1e-6 || (self.style.y - ny).abs() > 1e-6 {
+            self.style.x = nx;
+            self.style.y = ny;
+            relayout(self);
+            if let Some(tx) = self.editor.as_ref() {
+                let _ = tx.send(OverlayDrag {
+                    target: OverlayTarget::Listening,
+                    x: nx,
+                    y: ny,
+                    done: false,
+                });
+            }
+        }
+    }
+
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_move(&mut self, (x, y): (i32, i32)) {
         if !self.visible {
+            return;
+        }
+        if self.editor.is_some() {
+            self.update_drag();
             return;
         }
         let hit = self.hit_test(x, y);
@@ -642,6 +798,9 @@ impl ListeningUi {
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_leave(&mut self) {
         self.tracking_leave = false;
+        if self.editor.is_some() {
+            return;
+        }
         if self.hover.take().is_some() && self.visible {
             self.render_frame();
         }
@@ -649,6 +808,15 @@ impl ListeningUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_down(&mut self, (x, y): (i32, i32)) {
+        if !self.visible {
+            return;
+        }
+        if self.editor.is_some() {
+            // Editor mode: any mouse-down simply starts a drag; control
+            // buttons never receive clicks.
+            self.start_drag();
+            return;
+        }
         let Some(control) = self.hit_test(x, y) else {
             return;
         };
@@ -660,6 +828,10 @@ impl ListeningUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_mouse_up(&mut self, (x, y): (i32, i32)) {
+        if self.drag.is_some() || self.editor.is_some() {
+            self.end_drag(true);
+            return;
+        }
         let hit = self.hit_test(x, y);
         let pressed = self.pressed.take();
         self.release_capture();
@@ -676,6 +848,10 @@ impl ListeningUi {
 
     // SAFETY: called from the UI thread for a live window.
     unsafe fn on_capture_lost(&mut self) {
+        if self.drag.take().is_some() {
+            self.send_drag_done();
+            return;
+        }
         if self.pressed.take().is_some() && self.visible {
             self.render_frame();
         }
@@ -700,10 +876,8 @@ impl ListeningUi {
         let radius = h * 0.5;
 
         let elapsed_ms = self.mode_at.elapsed().as_millis() as u64;
-        let accent = match self.mode {
-            ListeningMode::Acting => LISTENING_ACCENT_AMBER,
-            _ => LISTENING_ACCENT_INDIGO,
-        };
+        let palette = ListeningPalette::from_style(self.style);
+        let accent = palette.mode_accent(self.mode);
         let breathe = 0.5 - 0.5 * (frame_phase(elapsed_ms, 1800) * TAU).cos();
         let breathe_amp = if self.mode == ListeningMode::Paused {
             0.35
@@ -754,31 +928,31 @@ impl ListeningUi {
         match self.mode {
             ListeningMode::Listening => {
                 let phase = frame_phase(elapsed_ms, 900);
-                draw_listening_icon(canvas, ix, iy, s, phase);
+                draw_listening_icon(canvas, ix, iy, s, phase, &palette);
                 // Keep the waveform between the text block and the controls.
                 if let Some(controls) = controls.as_ref() {
                     let toggle_left = controls[0].1.left as f32;
-                    draw_listening_bars(canvas, toggle_left - 18.0 * s, iy, s, phase);
+                    draw_listening_bars(canvas, toggle_left - 18.0 * s, iy, s, phase, &palette);
                 }
             }
             ListeningMode::Paused => {
-                draw_paused_icon(canvas, ix, iy, s);
+                draw_paused_icon(canvas, ix, iy, s, &palette);
             }
             ListeningMode::Transcribing => {
                 let phase = frame_phase(elapsed_ms, 1200);
-                draw_transcribing_icon(canvas, ix, iy, s, phase);
-                draw_dots(canvas, r, iy, s, phase, true);
+                draw_transcribing_icon(canvas, ix, iy, s, phase, &palette);
+                draw_dots(canvas, r, iy, s, phase, true, &palette);
             }
             ListeningMode::Thinking => {
                 let phase = frame_phase(elapsed_ms, 1100);
-                draw_thinking_icon(canvas, ix, iy, s, phase);
-                draw_dots(canvas, r, iy, s, phase, false);
+                draw_thinking_icon(canvas, ix, iy, s, phase, &palette);
+                draw_dots(canvas, r, iy, s, phase, false, &palette);
             }
             ListeningMode::Acting => {
                 let phase = frame_phase(elapsed_ms, 900);
                 let fast = frame_phase(elapsed_ms, 700);
-                draw_acting_icon(canvas, ix, iy, s, phase, fast);
-                draw_acting_progress(canvas, r, iy, s, fast);
+                draw_acting_icon(canvas, ix, iy, s, phase, fast, &palette);
+                draw_acting_progress(canvas, r, iy, s, fast, &palette);
             }
         }
 
@@ -840,11 +1014,13 @@ impl ListeningUi {
             canvas.composite_mask(tx, ty, &cap.mask, LISTENING_TEXT, 0.96);
         }
 
-        // Short fade-in so the overlay appears smoothly.
+        // Short fade-in so the overlay appears smoothly; the style opacity
+        // multiplies the eased fade alpha.
         let fade = (self.shown_at.elapsed().as_millis() as f32 / FADE_IN_MS as f32).clamp(0.0, 1.0);
         let eased = ease_out_cubic(fade);
-        if eased < 1.0 {
-            canvas.scale_alpha(eased);
+        let alpha = self.style.opacity * eased;
+        if alpha < 1.0 {
+            canvas.scale_alpha(alpha);
         }
 
         present_layered(self.hwnd, canvas, layout.window_x, layout.window_y);
@@ -870,24 +1046,105 @@ unsafe fn relayout(state: &mut ListeningUi) {
     }
 }
 
-fn draw_listening_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32) {
+/// Accent palette of the listening overlay. With default styling it is the
+/// amber/indigo pair; with a custom accent override the custom colour becomes
+/// primary and secondary is derived from it (mixed with indigo 35 %).
+#[derive(Debug, Clone, Copy)]
+struct ListeningPalette {
+    primary: [u8; 3],
+    secondary: [u8; 3],
+    custom: bool,
+}
+
+impl ListeningPalette {
+    fn from_style(style: OverlayStyle) -> Self {
+        match style.accent {
+            Some(c) => Self {
+                primary: c,
+                secondary: mix(c, LISTENING_ACCENT_INDIGO, 0.35),
+                custom: true,
+            },
+            None => Self {
+                primary: LISTENING_ACCENT_AMBER,
+                secondary: LISTENING_ACCENT_INDIGO,
+                custom: false,
+            },
+        }
+    }
+
+    fn mode_accent(&self, mode: ListeningMode) -> [u8; 3] {
+        if self.custom || mode == ListeningMode::Acting {
+            self.primary
+        } else {
+            self.secondary
+        }
+    }
+
+    fn orb_hi(&self) -> [u8; 3] {
+        if self.custom {
+            mix(self.primary, [255, 255, 255], 0.42)
+        } else {
+            [255, 222, 150]
+        }
+    }
+
+    fn orb_lo(&self) -> [u8; 3] {
+        if self.custom {
+            self.primary
+        } else {
+            [244, 146, 24]
+        }
+    }
+
+    fn acting_hi(&self) -> [u8; 3] {
+        if self.custom {
+            mix(self.primary, [255, 255, 255], 0.42)
+        } else {
+            [255, 224, 150]
+        }
+    }
+
+    fn acting_lo(&self) -> [u8; 3] {
+        if self.custom {
+            self.primary
+        } else {
+            [245, 142, 20]
+        }
+    }
+}
+
+fn draw_listening_icon(
+    canvas: &mut Canvas,
+    ix: f32,
+    iy: f32,
+    s: f32,
+    phase: f32,
+    palette: &ListeningPalette,
+) {
     let pulse = 0.5 + 0.5 * (phase * TAU).sin();
-    canvas.radial_glow(ix, iy, 42.0 * s, LISTENING_ACCENT_AMBER, 0.20 + 0.12 * pulse, 2.0);
+    canvas.radial_glow(ix, iy, 42.0 * s, palette.primary, 0.20 + 0.12 * pulse, 2.0);
     for k in 0..2 {
         let p = (phase + k as f32 * 0.5).rem_euclid(1.0);
         let radius = (17.0 + 15.0 * p) * s;
         let alpha = (1.0 - p) * 0.55;
-        let color = mix(LISTENING_ACCENT_AMBER, LISTENING_ACCENT_INDIGO, p);
+        let color = mix(palette.primary, palette.secondary, p);
         canvas.ring_circle(ix, iy, radius, 1.4 * s, color, alpha);
     }
     let core = (16.5 + 1.5 * pulse) * s;
-    canvas.ring_circle(ix, iy, core + 2.0 * s, 1.2 * s, LISTENING_ACCENT_INDIGO, 0.6);
-    canvas.fill_circle_gradient(ix, iy, core, [255, 222, 150], [244, 146, 24], 1.0);
+    canvas.ring_circle(ix, iy, core + 2.0 * s, 1.2 * s, palette.secondary, 0.6);
+    canvas.fill_circle_gradient(ix, iy, core, palette.orb_hi(), palette.orb_lo(), 1.0);
     canvas.fill_circle(ix - 5.0 * s, iy - 5.0 * s, 4.0 * s, [255, 255, 255], 0.32);
 }
 
 /// Waveform bars right-aligned so their right edge sits at `right_x`.
-fn draw_listening_bars(canvas: &mut Canvas, right_x: f32, cy: f32, s: f32, phase: f32) {
+fn draw_listening_bars(
+    canvas: &mut Canvas,
+    right_x: f32,
+    cy: f32,
+    s: f32,
+    phase: f32,
+    palette: &ListeningPalette,
+) {
     let bar_count = 5usize;
     let bar_w = 5.5 * s;
     let gap = 6.5 * s;
@@ -901,8 +1158,8 @@ fn draw_listening_bars(canvas: &mut Canvas, right_x: f32, cy: f32, s: f32, phase
         let bh = min_h + (max_h - min_h) * shaped;
         let x = start_x + i as f32 * (bar_w + gap);
         let color = mix(
-            LISTENING_ACCENT_AMBER,
-            LISTENING_ACCENT_INDIGO,
+            palette.primary,
+            palette.secondary,
             i as f32 / (bar_count - 1) as f32,
         );
         canvas.fill_rounded_rect(
@@ -926,7 +1183,14 @@ fn draw_listening_bars(canvas: &mut Canvas, right_x: f32, cy: f32, s: f32, phase
     }
 }
 
-fn draw_transcribing_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32) {
+fn draw_transcribing_icon(
+    canvas: &mut Canvas,
+    ix: f32,
+    iy: f32,
+    s: f32,
+    phase: f32,
+    palette: &ListeningPalette,
+) {
     let line_h = 4.5 * s;
     let gap = 5.5 * s;
     let total = 3.0 * line_h + 2.0 * gap;
@@ -937,7 +1201,7 @@ fn draw_transcribing_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: 
         let sp = staggered_phase(phase, i, 3);
         let wave = 0.5 - 0.5 * (sp * TAU).cos();
         let y0 = top + i as f32 * (line_h + gap);
-        let color = mix(LISTENING_ACCENT_INDIGO, LISTENING_ACCENT_AMBER, wave);
+        let color = mix(palette.secondary, palette.primary, wave);
         canvas.fill_rounded_rect(
             x0,
             y0,
@@ -960,13 +1224,20 @@ fn draw_transcribing_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: 
     }
 }
 
-fn draw_thinking_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32) {
+fn draw_thinking_icon(
+    canvas: &mut Canvas,
+    ix: f32,
+    iy: f32,
+    s: f32,
+    phase: f32,
+    palette: &ListeningPalette,
+) {
     let pulse = 0.5 + 0.5 * (phase * TAU).sin();
-    canvas.radial_glow(ix, iy, 36.0 * s, LISTENING_ACCENT_INDIGO, 0.16 + 0.08 * pulse, 2.0);
+    canvas.radial_glow(ix, iy, 36.0 * s, palette.secondary, 0.16 + 0.08 * pulse, 2.0);
     let radius = 19.0 * s;
-    canvas.ring_circle(ix, iy, radius, 2.6 * s, LISTENING_ACCENT_INDIGO, 0.18);
+    canvas.ring_circle(ix, iy, radius, 2.6 * s, palette.secondary, 0.18);
     let start = phase * TAU;
-    canvas.arc(ix, iy, radius, 2.6 * s, start, 1.9, LISTENING_ACCENT_INDIGO, 0.95);
+    canvas.arc(ix, iy, radius, 2.6 * s, start, 1.9, palette.secondary, 0.95);
     canvas.arc(
         ix,
         iy,
@@ -974,7 +1245,7 @@ fn draw_thinking_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32)
         2.6 * s,
         start + 1.9,
         0.8,
-        LISTENING_ACCENT_AMBER,
+        palette.primary,
         0.95,
     );
     canvas.arc(
@@ -984,13 +1255,21 @@ fn draw_thinking_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32)
         1.2 * s,
         -start * 1.5,
         1.3,
-        mix(LISTENING_ACCENT_INDIGO, LISTENING_ACCENT_AMBER, 0.5),
+        mix(palette.secondary, palette.primary, 0.5),
         0.55,
     );
     canvas.fill_circle(ix, iy, (3.2 + 0.8 * pulse) * s, LISTENING_TEXT, 0.9);
 }
 
-fn draw_dots(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, phase: f32, bounce: bool) {
+fn draw_dots(
+    canvas: &mut Canvas,
+    pill_right: f32,
+    cy: f32,
+    s: f32,
+    phase: f32,
+    bounce: bool,
+    palette: &ListeningPalette,
+) {
     let spacing = 12.0 * s;
     let start_x = pill_right - 36.0 * s - 2.0 * spacing;
     for i in 0..3 {
@@ -1002,7 +1281,7 @@ fn draw_dots(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, phase: f32, 
         };
         let cx = start_x + i as f32 * spacing;
         let dy = if bounce { -5.0 * s * wave } else { 0.0 };
-        let color = mix(LISTENING_ACCENT_INDIGO, LISTENING_ACCENT_AMBER, wave * 0.85);
+        let color = mix(palette.secondary, palette.primary, wave * 0.85);
         canvas.radial_glow(cx, cy + dy, 10.0 * s, color, 0.08 + 0.22 * wave, 2.0);
         let radius = if bounce {
             (3.0 + 0.9 * wave) * s
@@ -1013,20 +1292,35 @@ fn draw_dots(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, phase: f32, 
     }
 }
 
-fn draw_acting_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32, fast: f32) {
+fn draw_acting_icon(
+    canvas: &mut Canvas,
+    ix: f32,
+    iy: f32,
+    s: f32,
+    phase: f32,
+    fast: f32,
+    palette: &ListeningPalette,
+) {
     let pulse = 0.5 + 0.5 * (phase * TAU).sin();
-    canvas.radial_glow(ix, iy, 42.0 * s, LISTENING_ACCENT_AMBER, 0.22 + 0.12 * pulse, 2.0);
+    canvas.radial_glow(ix, iy, 42.0 * s, palette.primary, 0.22 + 0.12 * pulse, 2.0);
     for k in 0..2 {
         let p = (fast + k as f32 * 0.5).rem_euclid(1.0);
         let radius = (15.0 + 16.0 * p) * s;
-        canvas.ring_circle(ix, iy, radius, 1.5 * s, LISTENING_ACCENT_AMBER, (1.0 - p) * 0.6);
+        canvas.ring_circle(ix, iy, radius, 1.5 * s, palette.primary, (1.0 - p) * 0.6);
     }
     let core = (14.5 + 1.5 * pulse) * s;
-    canvas.fill_circle_gradient(ix, iy, core, [255, 224, 150], [245, 142, 20], 1.0);
+    canvas.fill_circle_gradient(ix, iy, core, palette.acting_hi(), palette.acting_lo(), 1.0);
     canvas.fill_circle(ix - 4.5 * s, iy - 4.5 * s, 3.5 * s, [255, 255, 255], 0.34);
 }
 
-fn draw_acting_progress(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, fast: f32) {
+fn draw_acting_progress(
+    canvas: &mut Canvas,
+    pill_right: f32,
+    cy: f32,
+    s: f32,
+    fast: f32,
+    palette: &ListeningPalette,
+) {
     let track_w = 62.0 * s;
     let track_h = 4.5 * s;
     let track_x = pill_right - 36.0 * s - track_w;
@@ -1042,14 +1336,14 @@ fn draw_acting_progress(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, f
     );
     let seg_w = 28.0 * s;
     let seg_x = track_x + fast * (track_w - seg_w);
-    canvas.radial_glow(seg_x + seg_w * 0.5, cy, 22.0 * s, LISTENING_ACCENT_AMBER, 0.22, 2.0);
+    canvas.radial_glow(seg_x + seg_w * 0.5, cy, 22.0 * s, palette.primary, 0.22, 2.0);
     canvas.fill_rounded_rect(
         seg_x,
         track_y,
         seg_x + seg_w,
         track_y + track_h,
         track_h * 0.5,
-        LISTENING_ACCENT_AMBER,
+        palette.primary,
         0.96,
     );
 }
@@ -1060,18 +1354,24 @@ fn draw_acting_progress(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, f
 
 /// Calm paused indicator on the left of the pill: a dim indigo orb containing
 /// two pause bars, in place of the animated listening orb.
-fn draw_paused_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32) {
-    canvas.radial_glow(ix, iy, 38.0 * s, LISTENING_ACCENT_INDIGO, 0.16, 2.0);
+fn draw_paused_icon(
+    canvas: &mut Canvas,
+    ix: f32,
+    iy: f32,
+    s: f32,
+    palette: &ListeningPalette,
+) {
+    canvas.radial_glow(ix, iy, 38.0 * s, palette.secondary, 0.16, 2.0);
     let radius = 17.0 * s;
-    canvas.ring_circle(ix, iy, radius, 2.0 * s, LISTENING_ACCENT_INDIGO, 0.55);
-    canvas.fill_circle(ix, iy, 12.5 * s, LISTENING_ACCENT_INDIGO, 0.20);
+    canvas.ring_circle(ix, iy, radius, 2.0 * s, palette.secondary, 0.55);
+    canvas.fill_circle(ix, iy, 12.5 * s, palette.secondary, 0.20);
     let bar_w = 4.4 * s;
     let bar_h = 13.0 * s;
     let gap = 4.0 * s;
     let total = 2.0 * bar_w + gap;
     let left = ix - total * 0.5;
     let top = iy - bar_h * 0.5;
-    let color = mix(LISTENING_ACCENT_INDIGO, LISTENING_ACCENT_AMBER, 0.35);
+    let color = mix(palette.secondary, palette.primary, 0.35);
     canvas.fill_rounded_rect(
         left,
         top,

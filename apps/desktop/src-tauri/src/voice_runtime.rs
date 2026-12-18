@@ -16,15 +16,20 @@ use pilot_mcp::HttpMcpConfig;
 use pilot_protocol::{
     AppNoteEntry, AutonomySettings, Mode, Platform, RiskLevel, SpeechKind, TaskStatus,
 };
-use pilot_settings::{PilotConfig, SttEngineKind};
+use pilot_settings::{
+    AppearanceConfig, ControlFrameStyleConfig, OverlayElementStyleConfig, PilotConfig,
+    SttEngineKind,
+};
 use pilot_voice::{
     encode_wav_pcm16_mono, find_local_python, has_speech, trim_silence, CloudStreamConfig,
     DeepgramLive, DeepgramSession, EngineConfig, EngineKind, Hotkey, HotkeyEvent, LiveEvent,
     LocalSttConfig, MicRecorder, SttConfig, SttEngine, SAMPLE_RATE,
 };
 use pilot_windows::{
-    Chip, ChipPosition, ConfirmBar, ConfirmDecision, ControlFrame, ControlFrameState,
-    ListeningAction, ListeningOverlay, StopWatcher, WindowsExecutor,
+    default_chip_style, default_confirm_style, default_listening_style, Chip, ConfirmBar,
+    ConfirmDecision, ControlFrame, ControlFrameState, ControlFrameStyle, ListeningAction,
+    ListeningOverlay, OverlayDrag, OverlayDragSender, OverlayStyle, OverlayTarget, StopWatcher,
+    WindowsExecutor,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -259,12 +264,13 @@ fn runtime_keys(app: &AppHandle, config: &PilotConfig) -> (String, String) {
         secret("stt_cloud_stream_api_key")
     );
     let brain_key = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         serde_json::to_string(&config.brain).unwrap_or_default(),
         secret("brain_openai_api_key"),
         secret("brain_openrouter_api_key"),
         secret("brain_deepseek_api_key"),
-        secret("brain_openai_compatible_api_key")
+        secret("brain_openai_compatible_api_key"),
+        u8::from(config.debug.enabled)
     );
     (engine_key, brain_key)
 }
@@ -305,6 +311,7 @@ async fn start_embedded_brain(
         confirm_timeout: Duration::from_secs(config.brain.confirm_timeout_secs.clamp(5, 300)),
         opencode_url,
         opencode_password_file: password_file,
+        debug_trace: config.debug.enabled,
     };
     // Optional base URLs from Settings override the environment, with the
     // same backup/restore behaviour as API keys.
@@ -364,6 +371,7 @@ async fn transcribe_cloud_stream(
 struct RuntimePresenter {
     app: AppHandle,
     chip: Option<Arc<Chip>>,
+    tracer: Arc<crate::trace::DebugTracer>,
 }
 
 impl Presenter for RuntimePresenter {
@@ -377,6 +385,10 @@ impl Presenter for RuntimePresenter {
         };
         state::emit_status(&self.app, &snapshot);
         let kind_name = format!("{kind:?}").to_lowercase();
+        self.tracer.event(
+            "speech",
+            serde_json::json!({ "text": text, "kind": kind_name }),
+        );
         let _ = self.app.emit(
             state::EVENT_REPLY,
             serde_json::json!({ "text": text, "kind": kind_name }),
@@ -384,6 +396,26 @@ impl Presenter for RuntimePresenter {
     }
 
     fn log(&mut self, level: &str, message: &str) {
+        if level == "trace" {
+            // Structured debug trace forwarded by the brain (only emitted when
+            // config.debug.enabled is on).
+            match serde_json::from_str::<serde_json::Value>(message) {
+                Ok(value) => {
+                    let event = value
+                        .get("event")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("trace")
+                        .to_string();
+                    let data = value.get("data").cloned().unwrap_or(value);
+                    self.tracer.event(&format!("brain.{event}"), data);
+                }
+                Err(_) => {
+                    self.tracer.event("brain.trace", serde_json::json!({ "raw": message }));
+                }
+            }
+            return;
+        }
+        self.tracer.log(level, message);
         let noisy = message.starts_with("Připojeno k mozku")
             || message.starts_with("Snímek obrazovky")
             || message.starts_with("Služby, které");
@@ -399,7 +431,57 @@ impl Presenter for RuntimePresenter {
         }
     }
 
-    fn state(&mut self, _state: &str) {}
+    fn state(&mut self, state: &str) {
+        self.tracer.event("state", serde_json::json!({ "state": state }));
+    }
+
+    fn trace(&mut self, category: &str, data: serde_json::Value) {
+        self.tracer.event(category, data);
+    }
+
+    fn save_debug_screenshot(
+        &mut self,
+        label: &str,
+        jpeg: &[u8],
+        width: u32,
+        height: u32,
+        monitor: u32,
+    ) -> Option<String> {
+        self.tracer
+            .save_screenshot(label, jpeg, width, height, monitor)
+    }
+}
+
+/// Starts a trace for one voice task and guarantees it is closed even when the
+/// task path exits early.
+struct TraceGuard {
+    tracer: Arc<crate::trace::DebugTracer>,
+    active: bool,
+}
+
+impl TraceGuard {
+    fn start(app: &AppHandle, instruction: &str, meta: serde_json::Value) -> Self {
+        let tracer = app.state::<AppState>().tracer();
+        let active = tracer.begin_task(instruction, meta).is_some();
+        Self { tracer, active }
+    }
+
+    fn finish(mut self, outcome: &str, summary: &str) {
+        if self.active {
+            self.active = false;
+            self.tracer.end_task(outcome, summary);
+        }
+    }
+}
+
+impl Drop for TraceGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.tracer
+                .end_task("aborted", "task ended before reaching a terminal state");
+        }
+    }
 }
 
 struct GuiConfirmer {
@@ -936,6 +1018,272 @@ async fn run_stt_test(
     }
 }
 
+fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let trimmed = value.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let component = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
+    Some([component(0..2)?, component(2..4)?, component(4..6)?])
+}
+
+fn overlay_style_from_config(style: &OverlayElementStyleConfig, default: OverlayStyle) -> OverlayStyle {
+    OverlayStyle {
+        x: if style.x.is_finite() { style.x } else { default.x },
+        y: if style.y.is_finite() { style.y } else { default.y },
+        scale: if style.scale.is_finite() { style.scale } else { default.scale },
+        opacity: if style.opacity.is_finite() { style.opacity } else { default.opacity },
+        accent: parse_hex_color(&style.color),
+    }
+}
+
+fn control_frame_style_from_config(style: &ControlFrameStyleConfig) -> ControlFrameStyle {
+    ControlFrameStyle {
+        color: parse_hex_color(&style.color),
+        thickness: style.thickness,
+    }
+}
+
+fn apply_overlay_appearance(
+    chip: &Option<Arc<Chip>>,
+    listening_overlay: &Option<ListeningOverlay>,
+    confirm_bar: &Option<Arc<ConfirmBar>>,
+    control_frame: &Option<Arc<ControlFrame>>,
+    appearance: &AppearanceConfig,
+) {
+    if let Some(chip) = chip {
+        chip.set_style(overlay_style_from_config(
+            &appearance.overlays.chip,
+            default_chip_style(),
+        ));
+    }
+    if let Some(overlay) = listening_overlay {
+        overlay.set_style(overlay_style_from_config(
+            &appearance.overlays.listening,
+            default_listening_style(),
+        ));
+    }
+    if let Some(bar) = confirm_bar {
+        bar.set_style(overlay_style_from_config(
+            &appearance.overlays.confirm,
+            default_confirm_style(),
+        ));
+    }
+    if let Some(frame) = control_frame {
+        frame.set_style(control_frame_style_from_config(
+            &appearance.overlays.control_frame,
+        ));
+        frame.set_opacity(appearance.control_frame_opacity);
+    }
+}
+
+fn overlay_sample_texts(language: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    if language.eq_ignore_ascii_case("cs") {
+        (
+            "Shrnu jsem včerejší faktury a uložil report do Dokumentů.",
+            "Tohle je živý přepis řeči…",
+            "Odeslat připravený e-mail klientovi?",
+            "Pilot klikne na Odeslat ve vaší e-mailové aplikaci.",
+        )
+    } else {
+        (
+            "I've summarised yesterday's invoices and saved the report to Documents.",
+            "This is a live transcript preview…",
+            "Send the prepared email to the client?",
+            "Pilot will click Send in your mail app.",
+        )
+    }
+}
+
+/// Live on-screen overlay editor: shows all overlay elements on the real
+/// desktop for direct dragging and updates them from the Appearance preview
+/// override while the user moves sliders or picks colours.
+#[allow(clippy::too_many_arguments)]
+async fn run_overlay_editor(
+    app: &AppHandle,
+    config: &PilotConfig,
+    listening_overlay: &Option<ListeningOverlay>,
+    control_frame: &Option<Arc<ControlFrame>>,
+    confirm_bar: &Option<Arc<ConfirmBar>>,
+    chip: &Option<Arc<Chip>>,
+    drag_tx: &OverlayDragSender,
+    drag_rx: &mut tokio::sync::mpsc::UnboundedReceiver<OverlayDrag>,
+) {
+    while drag_rx.try_recv().is_ok() {}
+
+    if let Some(handle) = chip {
+        handle.set_editor(Some(drag_tx.clone()));
+    }
+    if let Some(overlay) = listening_overlay {
+        overlay.set_editor(Some(drag_tx.clone()));
+    }
+    if let Some(bar) = confirm_bar {
+        bar.set_editor(Some(drag_tx.clone()));
+    }
+
+    let state = app.state::<AppState>();
+    let initial_appearance = state
+        .overlay_preview_appearance()
+        .unwrap_or_else(|| config.appearance.clone());
+    apply_overlay_appearance(
+        chip,
+        listening_overlay,
+        confirm_bar,
+        control_frame,
+        &initial_appearance,
+    );
+    let mut last_applied = Some(initial_appearance);
+
+    let mut sample_language = config.general.language.clone();
+    let (mut chip_text, mut partial_text, mut confirm_summary, mut confirm_detail) =
+        overlay_sample_texts(&sample_language);
+
+    if let Some(overlay) = listening_overlay {
+        overlay.set_partial(partial_text);
+        overlay.show_listening();
+    }
+    if let Some(handle) = chip {
+        handle.show_preview(chip_text);
+    }
+    if let Some(bar) = confirm_bar {
+        bar.show_preview(
+            confirm_summary,
+            Some(confirm_detail),
+            RiskLevel::Medium,
+        );
+    }
+    if let Some(frame) = control_frame {
+        frame.show(ControlFrameState::Acting);
+    }
+
+    let mut drag_dirty = false;
+    let mut last_drag = Instant::now();
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let state = app.state::<AppState>();
+        if !state.overlay_editor_active() || state.is_exiting() {
+            break;
+        }
+
+        let base_config = state.config();
+        if base_config.general.language != sample_language {
+            sample_language = base_config.general.language.clone();
+            let texts = overlay_sample_texts(&sample_language);
+            chip_text = texts.0;
+            partial_text = texts.1;
+            confirm_summary = texts.2;
+            confirm_detail = texts.3;
+            if let Some(overlay) = listening_overlay {
+                overlay.set_partial(partial_text);
+            }
+            if let Some(handle) = chip {
+                handle.show_preview(chip_text);
+            }
+            if let Some(bar) = confirm_bar {
+                bar.show_preview(
+                    confirm_summary,
+                    Some(confirm_detail),
+                    RiskLevel::Medium,
+                );
+            }
+        }
+
+        let mut effective = state
+            .overlay_preview_appearance()
+            .unwrap_or_else(|| base_config.appearance.clone());
+        let mut layout_changed = false;
+        let mut drag_finished = false;
+        while let Ok(drag) = drag_rx.try_recv() {
+            let style = match drag.target {
+                OverlayTarget::Chip => Some(&mut effective.overlays.chip),
+                OverlayTarget::Listening => Some(&mut effective.overlays.listening),
+                OverlayTarget::Confirm => Some(&mut effective.overlays.confirm),
+            };
+            if let Some(style) = style {
+                let x = if drag.x.is_finite() {
+                    drag.x.clamp(0.0, 1.0)
+                } else {
+                    style.x
+                };
+                let y = if drag.y.is_finite() {
+                    drag.y.clamp(0.0, 1.0)
+                } else {
+                    style.y
+                };
+                if (style.x - x).abs() > f32::EPSILON || (style.y - y).abs() > f32::EPSILON {
+                    style.x = x;
+                    style.y = y;
+                    layout_changed = true;
+                }
+            }
+            if drag.done {
+                drag_finished = true;
+            }
+            last_drag = Instant::now();
+            drag_dirty = true;
+        }
+        if layout_changed {
+            let mut updated = state.config();
+            updated.appearance.overlays = effective.overlays.clone();
+            let stored = state.set_config(updated);
+            let mut preview = state
+                .overlay_preview_appearance()
+                .unwrap_or_else(|| stored.appearance.clone());
+            preview.overlays = stored.appearance.overlays.clone();
+            state.set_overlay_preview(Some(preview.clone()));
+            effective = preview;
+            state::emit_overlay_layout(app, &stored.appearance.overlays);
+            drag_dirty = true;
+        }
+
+        if drag_dirty && (drag_finished || last_drag.elapsed() >= Duration::from_millis(350)) {
+            let snapshot = state.config();
+            if let Err(error) = snapshot.save() {
+                state::append_audit(&format!(
+                    "[overlay-editor] could not save layout: {error}"
+                ));
+            }
+            drag_dirty = false;
+        }
+
+        if last_applied.as_ref() != Some(&effective) {
+            apply_overlay_appearance(
+                chip,
+                listening_overlay,
+                confirm_bar,
+                control_frame,
+                &effective,
+            );
+            last_applied = Some(effective);
+        }
+    }
+
+    if drag_dirty {
+        let snapshot = app.state::<AppState>().config();
+        let _ = snapshot.save();
+    }
+
+    if let Some(handle) = chip {
+        handle.set_editor(None);
+        handle.hide();
+    }
+    if let Some(overlay) = listening_overlay {
+        overlay.set_editor(None);
+        overlay.hide();
+    }
+    if let Some(bar) = confirm_bar {
+        bar.set_editor(None);
+        bar.cancel();
+    }
+    if let Some(frame) = control_frame {
+        frame.hide();
+    }
+    app.state::<AppState>().set_overlay_preview(None);
+    while drag_rx.try_recv().is_ok() {}
+}
+
 async fn voice_loop(app: AppHandle) {
     pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
@@ -960,6 +1308,9 @@ async fn voice_loop(app: AppHandle) {
     let mut keys_generation: u64 = u64::MAX;
     let mut next_engine_key = String::new();
     let mut next_brain_key = String::new();
+    let (overlay_drag_tx, mut overlay_drag_rx) =
+        tokio::sync::mpsc::unbounded_channel::<OverlayDrag>();
+    let mut last_overlay_appearance: Option<AppearanceConfig> = None;
 
     // Arm the voice loop on startup only after consent was given (both
     // hands-free and push-to-talk; PTT waits for its hotkey in the active branch).
@@ -984,24 +1335,25 @@ async fn voice_loop(app: AppHandle) {
             state.is_listening() && !state.is_exiting()
         };
 
-        // Overlay appearance settings (cheap setters; applied on every loop).
-        if let Some(chip_handle) = &chip {
-            chip_handle.set_position(
-                if config.appearance.chip_position.eq_ignore_ascii_case("top") {
-                    ChipPosition::Top
-                } else {
-                    ChipPosition::Bottom
-                },
+        // Overlay appearance settings (applied whenever appearance changes).
+        if last_overlay_appearance.as_ref() != Some(&config.appearance) {
+            apply_overlay_appearance(
+                &chip,
+                &listening_overlay,
+                &confirm_bar,
+                &control_frame,
+                &config.appearance,
             );
-        }
-        if let Some(frame) = &control_frame {
-            frame.set_opacity(config.appearance.control_frame_opacity);
+            last_overlay_appearance = Some(config.appearance.clone());
         }
 
         // --- Consent gate: nothing leaves the machine before consent ---------
         if !config.general.consent_given {
             {
                 let state = app.state::<AppState>();
+                if state.overlay_editor_active() {
+                    state.set_overlay_editor(false);
+                }
                 if state.stt_test_requested() {
                     let snapshot = state.finish_stt_test(|s| {
                         s.state = "cancelled".to_string();
@@ -1055,10 +1407,12 @@ async fn voice_loop(app: AppHandle) {
         }
 
         let test_requested = app.state::<AppState>().stt_test_requested();
+        let editor_active = app.state::<AppState>().overlay_editor_active();
+        let background_busy = test_requested || editor_active;
 
         // --- Embedded brain (starts even while listening is paused) ----------
-        // Skipped while a live STT test runs so a broken brain cannot block it.
-        if !test_requested && brain_key != next_brain_key {
+        // Skipped while a live STT test or overlay editor owns the overlays.
+        if !background_busy && brain_key != next_brain_key {
             if let Some(mut old) = brain.take() {
                 old.shutdown();
             }
@@ -1071,7 +1425,7 @@ async fn voice_loop(app: AppHandle) {
             }
             brain_retry_after = Instant::now();
         }
-        if !test_requested && brain.is_none() && Instant::now() >= brain_retry_after {
+        if !background_busy && brain.is_none() && Instant::now() >= brain_retry_after {
             match start_embedded_brain(&app, &config).await {
                 Ok(handle) => {
                     let resolved_provider = handle.provider.clone();
@@ -1101,13 +1455,58 @@ async fn voice_loop(app: AppHandle) {
                 }
             }
         }
-        if !test_requested {
+        if !background_busy {
             let Some(brain_handle) = brain.as_ref() else {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             };
             // --- Authenticated HTTP MCP server (enabled + token saved) --------
             ensure_mcp_runtime(&app, &config, &brain_handle.url(), &mut mcp_runtime);
+        }
+
+        // --- Settings → Appearance live overlay editor -------------------------
+        if editor_active {
+            {
+                let state = app.state::<AppState>();
+                if state.stt_test_requested() {
+                    let snapshot = state.finish_stt_test(|s| {
+                        s.state = "cancelled".to_string();
+                        s.reason = "cancelled".to_string();
+                        s.detail.clear();
+                    });
+                    state::emit_stt_test(&app, &snapshot);
+                }
+            }
+            if let Some(overlay) = &listening_overlay {
+                overlay.hide();
+            }
+            if let Some(frame) = &control_frame {
+                frame.hide();
+            }
+            if let Some(bar) = &confirm_bar {
+                bar.cancel();
+            }
+            if let Some(handle) = &chip {
+                handle.hide();
+            }
+            run_overlay_editor(
+                &app,
+                &config,
+                &listening_overlay,
+                &control_frame,
+                &confirm_bar,
+                &chip,
+                &overlay_drag_tx,
+                &mut overlay_drag_rx,
+            )
+            .await;
+            if paused_overlay {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.show_paused();
+                }
+            }
+            last_overlay_appearance = None;
+            continue 'outer;
         }
 
         if !active && !test_requested {
@@ -1266,6 +1665,7 @@ async fn voice_loop(app: AppHandle) {
                         if !state.is_listening()
                             || state.generation() != generation
                             || state.stt_test_requested()
+                            || state.overlay_editor_active()
                         {
                             break;
                         }
@@ -1364,7 +1764,10 @@ async fn voice_loop(app: AppHandle) {
                         manual_stop = true;
                     }
                 }
-                if !state.is_listening() || state.stt_test_requested() {
+                if !state.is_listening()
+                    || state.stt_test_requested()
+                    || state.overlay_editor_active()
+                {
                     manual_stop = true;
                 }
             }
@@ -1595,9 +1998,31 @@ async fn voice_loop(app: AppHandle) {
         client_cfg.capture_screens = config.brain.vision;
         client_cfg.run_timeout = Duration::from_secs(120);
 
+        let trace = TraceGuard::start(
+            &app,
+            &text,
+            serde_json::json!({
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "provider": &brain_handle.provider,
+                "brain_url": brain_handle.url(),
+                "mode": format!("{active_mode:?}"),
+                "autonomy_level": config.autonomy.level,
+                "language": &client_cfg.language,
+                "active_app": &client_cfg.active_app,
+                "app_notes": &client_cfg.app_notes,
+                "vision": client_cfg.capture_screens,
+                "stt_engine": engine_ref.describe(),
+                "debug": {
+                    "enabled": config.debug.enabled,
+                    "save_screenshots": config.debug.save_screenshots,
+                },
+            }),
+        );
+
         let mut executor = match WindowsExecutor::new(active_mode, None) {
             Ok(executor) => executor,
             Err(error) => {
+                trace.finish("error", &format!("Executor error: {error}"));
                 set_listening_detail(&app, format!("Executor error: {error}"));
                 continue 'outer;
             }
@@ -1605,6 +2030,7 @@ async fn voice_loop(app: AppHandle) {
         let mut presenter = RuntimePresenter {
             app: app.clone(),
             chip: chip.clone(),
+            tracer: app.state::<AppState>().tracer(),
         };
         let confirmer = GuiConfirmer {
             bar: confirm_bar.clone(),
@@ -1616,6 +2042,7 @@ async fn voice_loop(app: AppHandle) {
             {
                 Ok(session) => client_session = Some(session),
                 Err(error) => {
+                    trace.finish("error", &format!("Brain connection error: {error}"));
                     let snapshot = {
                         let state = app.state::<AppState>();
                         state.set_detail(format!("Brain connection error: {error}"))
@@ -1655,7 +2082,10 @@ async fn voice_loop(app: AppHandle) {
                             .is_some_and(|watcher| watcher.stop_requested());
                         {
                             let state = app.state::<AppState>();
-                            if !state.is_listening() || state.stt_test_requested() {
+                            if !state.is_listening()
+                                || state.stt_test_requested()
+                                || state.overlay_editor_active()
+                            {
                                 stop_now = true;
                             }
                         }
@@ -1680,6 +2110,7 @@ async fn voice_loop(app: AppHandle) {
 
         match finished {
             TaskFinished::Stopped => {
+                trace.finish("stopped", "Stopped");
                 // Drop the session so the brain cancels the unfinished task on
                 // disconnect; the next task starts a fresh session.
                 client_session = None;
@@ -1690,12 +2121,15 @@ async fn voice_loop(app: AppHandle) {
                 presenter.speech("Stopped", SpeechKind::Info);
             }
             TaskFinished::Outcome(Ok(outcome)) => {
+                let status_label = format!("{:?}", outcome.status).to_lowercase();
+                trace.finish(&status_label, &outcome.summary);
                 if outcome.status == TaskStatus::Cancelled {
                     client_session = None;
                     presenter.speech("Stopped", SpeechKind::Info);
                 }
             }
             TaskFinished::Outcome(Err(error)) => {
+                trace.finish("error", &error.to_string());
                 client_session = None;
                 let snapshot = {
                     let state = app.state::<AppState>();
@@ -1712,5 +2146,35 @@ async fn voice_loop(app: AppHandle) {
             overlay.hide();
         }
         drop(presenter);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_hex_colors_parse_and_reject_invalid_values() {
+        assert_eq!(parse_hex_color("#ffb020"), Some([255, 176, 32]));
+        assert_eq!(parse_hex_color("6366F1"), Some([99, 102, 241]));
+        assert_eq!(parse_hex_color(" #000000 "), Some([0, 0, 0]));
+        assert_eq!(parse_hex_color(""), None);
+        assert_eq!(parse_hex_color("#fff"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color("red"), None);
+    }
+
+    #[test]
+    fn overlay_sample_texts_switch_with_language() {
+        let cs = overlay_sample_texts("cs");
+        assert!(cs.0.contains("faktury"));
+        assert!(cs.1.contains("přepis"));
+        assert!(cs.2.contains("e-mail"));
+        let en = overlay_sample_texts("en");
+        assert!(en.0.contains("invoices"));
+        assert!(en.1.contains("transcript"));
+        assert!(en.2.contains("email"));
+        // Unknown language falls back to English samples.
+        assert_eq!(overlay_sample_texts("de"), en);
     }
 }

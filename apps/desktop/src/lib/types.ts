@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.3";
+export const APP_VERSION = "0.2.4";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -105,6 +105,29 @@ export interface AutonomyConfig {
   per_app_notes: AppNote[];
 }
 
+/** Geometry, opacity and accent colour of one floating overlay element. */
+export interface OverlayElementStyle {
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  color: string;
+}
+
+/** Accent colour and border thickness of the full-screen control frame. */
+export interface ControlFrameStyle {
+  color: string;
+  thickness: number;
+}
+
+/** Per-element layout and styling of the on-screen overlays. */
+export interface OverlayLayoutConfig {
+  chip: OverlayElementStyle;
+  listening: OverlayElementStyle;
+  confirm: OverlayElementStyle;
+  control_frame: ControlFrameStyle;
+}
+
 export interface AppearanceConfig {
   theme: ThemePreference;
   accent: AccentName;
@@ -112,12 +135,22 @@ export interface AppearanceConfig {
   listening_animation: boolean;
   control_frame: boolean;
   control_frame_opacity: number;
+  overlays: OverlayLayoutConfig;
 }
 
 export interface McpConfig {
   enabled: boolean;
   port: number;
   allow_drive: boolean;
+}
+
+export interface DebugConfig {
+  /** Record verbose task traces (prompts, planner output, commands, results, screenshots). */
+  enabled: boolean;
+  /** Save captured screenshots in the trace folder while tracing. */
+  save_screenshots: boolean;
+  /** Number of most recent traces kept on disk (1..=100). */
+  max_traces: number;
 }
 
 export interface PilotConfig {
@@ -128,6 +161,19 @@ export interface PilotConfig {
   autonomy: AutonomyConfig;
   appearance: AppearanceConfig;
   mcp: McpConfig;
+  debug: DebugConfig;
+}
+
+/** Summary of one recorded debug trace (`pilot_desktop_lib::trace::DebugTraceInfo`). */
+export interface DebugTraceInfo {
+  id: string;
+  created_at_ms: number;
+  instruction: string;
+  outcome: string;
+  summary: string;
+  event_count: number;
+  screenshots: string[];
+  dir: string;
 }
 
 export type PilotRuntimeStatus =

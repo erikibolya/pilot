@@ -66,8 +66,21 @@ async fn recv_msg(
 /// Capture frames according to the client config: test frames win so tests
 /// never touch the real desktop, otherwise `capture_screens` takes a fresh
 /// screenshot. Returns `None` when vision is off or capture failed.
-fn capture_frames(cfg: &ClientConfig, presenter: &mut dyn Presenter) -> Option<Vec<FrameImage>> {
+fn capture_frames(
+    cfg: &ClientConfig,
+    presenter: &mut dyn Presenter,
+    label: &str,
+) -> Option<Vec<FrameImage>> {
     if let Some(frames) = cfg.test_frames.clone() {
+        presenter.trace(
+            "screenshot",
+            serde_json::json!({
+                "label": label,
+                "test_frames": frames.len(),
+                "width": frames.first().map(|f| f.width),
+                "height": frames.first().map(|f| f.height),
+            }),
+        );
         return Some(frames);
     }
     if !cfg.capture_screens {
@@ -79,6 +92,25 @@ fn capture_frames(cfg: &ClientConfig, presenter: &mut dyn Presenter) -> Option<V
             presenter.log(
                 "info",
                 &format!("Snímek obrazovky: {}x{}", capture.width, capture.height),
+            );
+            let saved = presenter.save_debug_screenshot(
+                label,
+                &capture.jpeg,
+                capture.width,
+                capture.height,
+                capture.monitor,
+            );
+            presenter.trace(
+                "screenshot",
+                serde_json::json!({
+                    "label": label,
+                    "width": capture.width,
+                    "height": capture.height,
+                    "monitor": capture.monitor,
+                    "monitors": capture.monitors,
+                    "bytes": capture.jpeg.len(),
+                    "saved_path": saved,
+                }),
             );
             let data_base64 = base64::engine::general_purpose::STANDARD.encode(&capture.jpeg);
             Some(vec![FrameImage {
@@ -95,18 +127,52 @@ fn capture_frames(cfg: &ClientConfig, presenter: &mut dyn Presenter) -> Option<V
                 "warn",
                 &format!("Snímek obrazovky se nepodařilo zachytit: {error}"),
             );
+            presenter.trace(
+                "screenshot_error",
+                serde_json::json!({ "label": label, "error": error.to_string() }),
+            );
             None
         }
     }
+}
+
+fn trace_elements(presenter: &mut dyn Presenter, phase: &str, elements: &[pilot_protocol::ElementInfo], secure_focus: bool) {
+    const MAX_TRACE_ELEMENTS: usize = 120;
+    let listed: Vec<serde_json::Value> = elements
+        .iter()
+        .take(MAX_TRACE_ELEMENTS)
+        .map(|element| {
+            serde_json::json!({
+                "index": element.index,
+                "role": element.role,
+                "name": element.name,
+                "is_password": element.is_password,
+                "rect": element.rect,
+            })
+        })
+        .collect();
+    presenter.trace(
+        "ui_elements",
+        serde_json::json!({
+            "phase": phase,
+            "count": elements.len(),
+            "truncated": elements.len() > MAX_TRACE_ELEMENTS,
+            "secure_focus": secure_focus,
+            "elements": listed,
+        }),
+    );
 }
 
 async fn send_elements(
     socket: &mut Socket,
     session: &str,
     executor: &mut dyn Executor,
+    presenter: &mut dyn Presenter,
+    phase: &str,
 ) -> Result<(), ClientError> {
     let elements = executor.snapshot_elements();
     let secure_focus = executor.secure_focus();
+    trace_elements(presenter, phase, &elements, secure_focus);
     send_msg(
         socket,
         &ClientToBrain::Elements {
@@ -192,6 +258,14 @@ impl ClientSession {
                             ),
                         );
                     }
+                    presenter.trace(
+                        "client_connected",
+                        serde_json::json!({
+                            "brain": created.brain,
+                            "provider": provider,
+                            "hosted_services": created.hosted_services,
+                        }),
+                    );
                     break created.session;
                 }
                 Some(BrainToClient::Log { level, message, .. }) => {
@@ -229,9 +303,25 @@ impl ClientSession {
     ) -> Result<TaskOutcome, ClientError> {
         let session = self.session.clone();
         let socket = &mut self.socket;
+        let mut command_batch_index: u32 = 0;
+
+        presenter.trace(
+            "user_text",
+            serde_json::json!({
+                "text": text,
+                "mode": format!("{:?}", cfg.mode),
+                "private_app": cfg.private_app,
+                "language": cfg.language,
+                "active_app": cfg.active_app,
+                "app_notes": cfg.app_notes,
+                "autonomy": cfg.autonomy,
+                "vision": cfg.capture_screens,
+                "run_timeout_ms": cfg.run_timeout.as_millis() as u64,
+            }),
+        );
 
         // Optionally attach screenshot(s) for vision before the task.
-        if let Some(frames) = capture_frames(cfg, presenter) {
+        if let Some(frames) = capture_frames(cfg, presenter, "initial") {
             send_msg(
                 socket,
                 &ClientToBrain::Frames {
@@ -244,7 +334,7 @@ impl ClientSession {
 
         // Always send the (possibly empty) element table and secure-focus flag,
         // then the user text.
-        send_elements(socket, &session, executor).await?;
+        send_elements(socket, &session, executor, presenter, "initial").await?;
         send_msg(
             socket,
             &ClientToBrain::UserText {
@@ -262,11 +352,19 @@ impl ClientSession {
             let msg = match recv_msg(socket, cfg.run_timeout).await {
                 Ok(Some(msg)) => msg,
                 Ok(None) => {
+                    presenter.trace(
+                        "client_error",
+                        serde_json::json!({"kind": "transport", "message": "connection closed before task finished"}),
+                    );
                     return Err(ClientError::Transport(
                         "spojení s mozkem se uzavřelo před dokončením úkolu".into(),
                     ))
                 }
                 Err(ClientError::Timeout(_)) => {
+                    presenter.trace(
+                        "client_error",
+                        serde_json::json!({"kind": "timeout", "timeout_ms": cfg.run_timeout.as_millis() as u64}),
+                    );
                     let stop = ClientToBrain::Stop {
                         session: session.clone(),
                     };
@@ -277,7 +375,13 @@ impl ClientSession {
                     .await;
                     return Err(ClientError::Timeout(cfg.run_timeout));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    presenter.trace(
+                        "client_error",
+                        serde_json::json!({"kind": "receive", "message": err.to_string()}),
+                    );
+                    return Err(err);
+                }
             };
 
             match msg {
@@ -286,7 +390,20 @@ impl ClientSession {
                     task_id, commands, ..
                 } => {
                     let had_commands = !commands.is_empty();
+                    command_batch_index += 1;
+                    presenter.trace(
+                        "planner_commands",
+                        serde_json::json!({
+                            "batch": command_batch_index,
+                            "task_id": task_id,
+                            "commands": commands.iter().map(|line| serde_json::json!({
+                                "id": line.id,
+                                "line": line.line,
+                            })).collect::<Vec<_>>(),
+                        }),
+                    );
                     for line in commands {
+                        let started = std::time::Instant::now();
                         let (ok, outcome) = match parse_line(&line.line) {
                             Ok(command) => match executor.execute(&command, &line.line) {
                                 Ok(outcome) => {
@@ -305,6 +422,18 @@ impl ClientSession {
                                 (false, message)
                             }
                         };
+                        presenter.trace(
+                            "command_result",
+                            serde_json::json!({
+                                "batch": command_batch_index,
+                                "task_id": task_id,
+                                "cmd_id": line.id,
+                                "line": line.line,
+                                "ok": ok,
+                                "outcome": outcome,
+                                "duration_ms": started.elapsed().as_millis() as u64,
+                            }),
+                        );
                         send_msg(
                             socket,
                             &ClientToBrain::CommandResult {
@@ -320,7 +449,8 @@ impl ClientSession {
                     // After the batch, let the brain observe fresh UI when
                     // vision/frames are enabled: frames first, then elements.
                     if had_commands && (cfg.capture_screens || cfg.test_frames.is_some()) {
-                        if let Some(frames) = capture_frames(cfg, presenter) {
+                        let phase = format!("after_commands_{command_batch_index}");
+                        if let Some(frames) = capture_frames(cfg, presenter, &phase) {
                             send_msg(
                                 socket,
                                 &ClientToBrain::Frames {
@@ -330,7 +460,11 @@ impl ClientSession {
                             )
                             .await?;
                         }
-                        send_elements(socket, &session, executor).await?;
+                        send_elements(socket, &session, executor, presenter, &phase).await?;
+                        presenter.trace(
+                            "fresh_ui_sent",
+                            serde_json::json!({"batch": command_batch_index, "phase": phase}),
+                        );
                     }
                 }
                 BrainToClient::ConfirmationRequest {
@@ -339,7 +473,23 @@ impl ClientSession {
                     risk,
                     ..
                 } => {
+                    presenter.trace(
+                        "confirmation_request",
+                        serde_json::json!({
+                            "confirm_id": confirm_id,
+                            "summary": summary,
+                            "risk": format!("{risk:?}"),
+                        }),
+                    );
                     let approved = confirmer.confirm_async(&summary, risk).await;
+                    presenter.trace(
+                        "confirmation_reply",
+                        serde_json::json!({
+                            "confirm_id": confirm_id,
+                            "summary": summary,
+                            "approved": approved,
+                        }),
+                    );
                     send_msg(
                         socket,
                         &ClientToBrain::ConfirmationReply {
@@ -361,24 +511,38 @@ impl ClientSession {
                     status,
                     summary,
                     ..
-                } => match status {
-                    TaskStatus::Done | TaskStatus::Cancelled => {
-                        return Ok(TaskOutcome {
-                            task_id,
-                            status,
-                            summary,
-                        });
+                } => {
+                    presenter.trace(
+                        "task_update",
+                        serde_json::json!({
+                            "task_id": task_id,
+                            "status": format!("{status:?}"),
+                            "summary": summary,
+                        }),
+                    );
+                    match status {
+                        TaskStatus::Done | TaskStatus::Cancelled => {
+                            return Ok(TaskOutcome {
+                                task_id,
+                                status,
+                                summary,
+                            });
+                        }
+                        TaskStatus::Failed => return Err(ClientError::TaskFailed(summary)),
+                        TaskStatus::Running => presenter.state("running"),
+                        TaskStatus::WaitingConfirmation => {
+                            presenter.state("waiting_confirmation")
+                        }
                     }
-                    TaskStatus::Failed => return Err(ClientError::TaskFailed(summary)),
-                    TaskStatus::Running => presenter.state("running"),
-                    TaskStatus::WaitingConfirmation => {
-                        presenter.state("waiting_confirmation")
-                    }
-                },
+                }
                 BrainToClient::State { state, .. } => presenter.state(&state),
                 BrainToClient::Log { level, message, .. } => presenter.log(&level, &message),
                 BrainToClient::Error { code, message, .. } => {
-                    return Err(ClientError::Brain { code, message })
+                    presenter.trace(
+                        "brain_error",
+                        serde_json::json!({"code": code, "message": message}),
+                    );
+                    return Err(ClientError::Brain { code, message });
                 }
                 BrainToClient::SessionCreated(_) => {}
             }
@@ -497,11 +661,29 @@ mod tests {
         speech: Arc<Mutex<Vec<(String, SpeechKind)>>>,
         logs: Arc<Mutex<Vec<(String, String)>>>,
         states: Arc<Mutex<Vec<String>>>,
+        traces: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     }
 
     impl Recorder {
         fn speeches(&self) -> Vec<(String, SpeechKind)> {
             self.speech.lock().unwrap().clone()
+        }
+
+        fn has_trace(&self, category: &str, needle: &str) -> bool {
+            self.traces
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(c, data)| c == category && data.to_string().contains(needle))
+        }
+
+        fn trace_categories(&self) -> Vec<String> {
+            self.traces
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(category, _)| category.clone())
+                .collect()
         }
 
         fn states(&self) -> Vec<String> {
@@ -540,6 +722,13 @@ mod tests {
 
         fn state(&mut self, state: &str) {
             self.states.lock().unwrap().push(state.to_string());
+        }
+
+        fn trace(&mut self, category: &str, data: serde_json::Value) {
+            self.traces
+                .lock()
+                .unwrap()
+                .push((category.to_string(), data));
         }
     }
 
@@ -831,6 +1020,24 @@ mod tests {
         assert!(presenter.has_log("info", "[dry-run] click 10 20"));
         assert!(presenter.has_log("info", "Připojeno k mozku pilot-brain/test (neuvedeno)"));
         assert!(!presenter.has_log("info", "Služby, které uvidí data"));
+        // Structured debug trace hooks fire along the user-visible path.
+        let categories = presenter.trace_categories();
+        for expected in [
+            "client_connected",
+            "user_text",
+            "ui_elements",
+            "planner_commands",
+            "command_result",
+            "task_update",
+        ] {
+            assert!(
+                categories.iter().any(|category| category == expected),
+                "missing trace category {expected} in {categories:?}"
+            );
+        }
+        assert!(presenter.has_trace("user_text", "klikni"));
+        assert!(presenter.has_trace("command_result", "\"ok\":true"));
+        assert!(presenter.has_trace("command_result", "click 10 20"));
 
         mock.finish().await;
     }

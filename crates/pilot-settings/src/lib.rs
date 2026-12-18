@@ -17,7 +17,8 @@ mod secrets;
 
 pub use autonomy::{AppNote, AutonomyConfig, AutonomyLevel, AutonomyPolicy};
 pub use config::{
-    default_config, AppearanceConfig, BrainConfig, GeneralConfig, McpConfig, PilotConfig,
+    default_config, AppearanceConfig, BrainConfig, ControlFrameStyleConfig, DebugConfig,
+    GeneralConfig, McpConfig, OverlayElementStyleConfig, OverlayLayoutConfig, PilotConfig,
     SttEngineKind, VoiceConfig, CONFIG_VERSION,
 };
 pub use error::SettingsError;

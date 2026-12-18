@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use super::ControlFrameState;
+use crate::overlay::ControlFrameStyle;
 
 const UNAVAILABLE: &str = "Pilot Windows backend je dostupný jen na Windows";
 
@@ -20,4 +21,7 @@ impl ControlFrame {
 
     /// Set the opacity multiplier; no-op on non-Windows.
     pub fn set_opacity(&self, _opacity: f32) {}
+
+    /// Set the frame style (colour override + thickness); no-op on non-Windows.
+    pub fn set_style(&self, _style: ControlFrameStyle) {}
 }

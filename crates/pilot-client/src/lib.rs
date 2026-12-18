@@ -113,6 +113,23 @@ pub trait Presenter: Send {
     fn speech(&mut self, _text: &str, _kind: SpeechKind) {}
     fn log(&mut self, _level: &str, _message: &str) {}
     fn state(&mut self, _state: &str) {}
+
+    /// Structured debug trace hook (Settings → Debug & Logs). The default is a
+    /// no-op so normal UIs and tests carry zero overhead.
+    fn trace(&mut self, _category: &str, _data: serde_json::Value) {}
+
+    /// Persist a captured screenshot for debug traces; returns a short saved
+    /// path/label when handling is enabled. Default is a no-op.
+    fn save_debug_screenshot(
+        &mut self,
+        _label: &str,
+        _jpeg: &[u8],
+        _width: u32,
+        _height: u32,
+        _monitor: u32,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Answers a confirmation request from the brain.

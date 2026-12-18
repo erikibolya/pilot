@@ -12,15 +12,18 @@
 //! - `pilot://toggle-listening` — `{ "enabled": bool }` emitted when listening is toggled
 //! - `pilot://check-updates` — asks the Settings window to run an update check
 //! - `pilot://stt-test` — [`SttTestSnapshot`] live updates for Settings → Voice test
+//! - `pilot://overlay-layout` — [`OverlayLayoutConfig`] updates while dragging overlays
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pilot_settings::{PilotConfig, SecretStore};
+use pilot_settings::{AppearanceConfig, OverlayLayoutConfig, PilotConfig, SecretStore};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
+
+use crate::trace::{default_trace_root, DebugTracer};
 
 pub const EVENT_STATUS: &str = "pilot://status";
 pub const EVENT_TRANSCRIPT: &str = "pilot://transcript";
@@ -29,6 +32,7 @@ pub const EVENT_UPDATE: &str = "pilot://update";
 pub const EVENT_TOGGLE_LISTENING: &str = "pilot://toggle-listening";
 pub const EVENT_CHECK_UPDATES: &str = "pilot://check-updates";
 pub const EVENT_STT_TEST: &str = "pilot://stt-test";
+pub const EVENT_OVERLAY_LAYOUT: &str = "pilot://overlay-layout";
 
 pub const STATUS_IDLE: &str = "idle";
 pub const STATUS_LISTENING: &str = "listening";
@@ -131,6 +135,9 @@ pub struct AppState {
     stt_test: Mutex<SttTestSnapshot>,
     stt_test_requested: AtomicBool,
     stt_test_stop: AtomicBool,
+    overlay_editor_active: AtomicBool,
+    overlay_preview: Mutex<Option<AppearanceConfig>>,
+    tracer: Arc<DebugTracer>,
 }
 
 impl AppState {
@@ -151,6 +158,12 @@ impl AppState {
         };
         config.validate();
         let provider = config.brain.provider.clone();
+        let tracer = Arc::new(DebugTracer::new(
+            default_trace_root(),
+            config.debug.enabled,
+            config.debug.save_screenshots,
+            config.debug.max_traces,
+        ));
         let state = Self {
             config: Mutex::new(config),
             status: Mutex::new(StatusSnapshot::idle(provider)),
@@ -161,6 +174,9 @@ impl AppState {
             stt_test: Mutex::new(SttTestSnapshot::default()),
             stt_test_requested: AtomicBool::new(false),
             stt_test_stop: AtomicBool::new(false),
+            overlay_editor_active: AtomicBool::new(false),
+            overlay_preview: Mutex::new(None),
+            tracer,
         };
         (state, !existed)
     }
@@ -186,6 +202,11 @@ impl AppState {
     /// keeps the status snapshot's provider in sync.
     pub fn set_config(&self, mut config: PilotConfig) -> PilotConfig {
         config.validate();
+        self.tracer.configure(
+            config.debug.enabled,
+            config.debug.save_screenshots,
+            config.debug.max_traces,
+        );
         {
             let mut guard = self.config_guard();
             *guard = config.clone();
@@ -201,6 +222,11 @@ impl AppState {
     /// Platform secret store (Windows Credential Manager on Windows).
     pub fn secret_store(&self) -> &Arc<dyn SecretStore> {
         &self.secrets
+    }
+
+    /// Shared debug trace recorder (Settings → Debug & Logs).
+    pub fn tracer(&self) -> Arc<DebugTracer> {
+        Arc::clone(&self.tracer)
     }
 
     /// Clone of the shared secret store handle for blocking tasks.
@@ -363,6 +389,40 @@ impl AppState {
         self.stt_test_stop.load(Ordering::SeqCst)
     }
 
+    /// True while Settings → Appearance has the on-screen overlay editor open.
+    pub fn overlay_editor_active(&self) -> bool {
+        self.overlay_editor_active.load(Ordering::SeqCst)
+    }
+
+    /// Enables/disables the live overlay editor; clearing also drops the
+    /// unsaved preview appearance override.
+    pub fn set_overlay_editor(&self, active: bool) {
+        self.overlay_editor_active.store(active, Ordering::SeqCst);
+        if !active {
+            *self
+                .overlay_preview
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    /// Latest appearance sent by the Appearance editor for instant preview
+    /// (bypasses the 200 ms autosave debounce).
+    pub fn overlay_preview_appearance(&self) -> Option<AppearanceConfig> {
+        self.overlay_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Stores or clears the live preview appearance override.
+    pub fn set_overlay_preview(&self, appearance: Option<AppearanceConfig>) {
+        *self
+            .overlay_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = appearance;
+    }
+
     /// Updates only the detail line (keeps status and listening intent).
     pub fn set_detail(&self, detail: impl Into<String>) -> StatusSnapshot {
         let mut status = self.status_guard();
@@ -478,6 +538,11 @@ pub fn emit_check_updates(app: &AppHandle) {
 /// Emits `pilot://stt-test` with the current [SttTestSnapshot].
 pub fn emit_stt_test(app: &AppHandle, snapshot: &SttTestSnapshot) {
     let _ = app.emit(EVENT_STT_TEST, snapshot);
+}
+
+/// Emits `pilot://overlay-layout` after a direct on-screen drag update.
+pub fn emit_overlay_layout(app: &AppHandle, layout: &OverlayLayoutConfig) {
+    let _ = app.emit(EVENT_OVERLAY_LAYOUT, layout);
 }
 
 #[cfg(test)]
@@ -602,6 +667,26 @@ mod tests {
         let idle_again = state.stop_stt_test();
         assert!(!idle_again.active);
         assert!(!state.stt_test_stop_requested());
+    }
+
+    #[test]
+    fn overlay_editor_state_and_preview_override_lifecycle() {
+        let (state, _) = AppState::load();
+        assert!(!state.overlay_editor_active());
+        assert!(state.overlay_preview_appearance().is_none());
+
+        state.set_overlay_editor(true);
+        assert!(state.overlay_editor_active());
+        let mut appearance = state.config().appearance;
+        appearance.overlays.chip.x = 0.25;
+        appearance.overlays.chip.y = 0.35;
+        state.set_overlay_preview(Some(appearance.clone()));
+        assert_eq!(state.overlay_preview_appearance(), Some(appearance));
+
+        // Closing the editor clears the preview override and the flag.
+        state.set_overlay_editor(false);
+        assert!(!state.overlay_editor_active());
+        assert!(state.overlay_preview_appearance().is_none());
     }
 
     #[test]

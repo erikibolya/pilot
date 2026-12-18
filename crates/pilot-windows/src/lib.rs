@@ -36,6 +36,7 @@ mod control_frame;
 mod executor;
 mod ink;
 mod listening;
+mod overlay;
 #[cfg(windows)]
 mod render;
 mod stop;
@@ -47,6 +48,11 @@ pub use display::ensure_dpi_awareness;
 pub use executor::WindowsExecutor;
 pub use foreground::foreground_app_name;
 pub use listening::{ListeningAction, ListeningOverlay};
+pub use overlay::{
+    default_chip_style, default_confirm_style, default_listening_style,
+    sanitize_control_frame_style, sanitize_overlay_style, ControlFrameStyle, OverlayDrag,
+    OverlayDragSender, OverlayStyle, OverlayTarget,
+};
 pub use stop::StopWatcher;
 
 /// True on a real Windows build.

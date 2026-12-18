@@ -285,7 +285,7 @@ async fn initialize_tools_list_health_and_protocol_errors() {
     assert_eq!(status, 200);
     assert_eq!(pong["result"], json!({}));
 
-    // tools/list exposes the five pilot_ tools.
+    // tools/list exposes the pilot task and knowledge tools.
     let (status, list) = rpc(
         server.addr,
         TOKEN,
@@ -305,7 +305,11 @@ async fn initialize_tools_list_health_and_protocol_errors() {
             "pilot_task_status",
             "pilot_tasks",
             "pilot_stop",
-            "pilot_health"
+            "pilot_health",
+            "pilot_knowledge_search",
+            "pilot_knowledge_add",
+            "pilot_knowledge_delete",
+            "pilot_knowledge_categories"
         ]
     );
     for tool in tools {

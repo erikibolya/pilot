@@ -6,6 +6,7 @@
 //!   - `BrainHandle { addr: SocketAddr, provider: String }`, `url()`, `shutdown()`
 //!   - `preflight_provider(spec) -> Result<String, BrainError>`
 
+pub mod automations;
 pub mod knowledge;
 pub mod prompt;
 pub mod providers;
@@ -42,9 +43,12 @@ pub struct BrainConfig {
     /// Emit structured `level="trace"` log messages for Settings → Debug & Logs.
     /// Off by default so normal sessions, UIs and tests see no extra traffic.
     pub debug_trace: bool,
-    /// Persistent knowledge file (`knowledge.json`). `None` keeps knowledge
-    /// in memory only (used by tests and temporary CLI sessions).
+    /// Persistent knowledge SQLite database (`knowledge.db`). `None` keeps
+    /// knowledge in memory only (used by tests and temporary CLI sessions).
     pub knowledge_path: Option<PathBuf>,
+    /// Persistent automations SQLite database (`automations.db`). `None` keeps
+    /// automations in memory only (tests).
+    pub automations_path: Option<PathBuf>,
 }
 
 impl Default for BrainConfig {
@@ -59,6 +63,7 @@ impl Default for BrainConfig {
             opencode_password_file: home.join(".config").join("opencode").join("service.json"),
             debug_trace: false,
             knowledge_path: None,
+            automations_path: None,
         }
     }
 }

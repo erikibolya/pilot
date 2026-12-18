@@ -11,8 +11,11 @@
 //! requests return a plain `application/json` response (also valid for MCP
 //! Streamable HTTP clients that accept `application/json, text/event-stream`).
 //!
-//! Tools: `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`
-//! and `pilot_health`. `pilot_run_task` runs one Pilot task through
+//! Tools: `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`,
+//! `pilot_health`, `pilot_knowledge_search`, `pilot_knowledge_add`,
+//! `pilot_knowledge_delete` and `pilot_knowledge_categories`. The knowledge
+//! tools expose Pilot's local structured SQLite/FTS5 knowledge database to MCP
+//! clients. `pilot_run_task` runs one Pilot task through
 //! [`pilot_client::run_text`] using a fresh client session. Because MCP tool
 //! calls are non-interactive, risky confirmation requests from the brain are
 //! always denied ([`pilot_client::DenyConfirmer`]). `Drive` mode is refused
@@ -26,8 +29,11 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+
+use pilot_brain::knowledge::KnowledgeStore;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -68,6 +74,8 @@ pub struct McpConfig {
     pub language: String,
     /// Per-task timeout.
     pub run_timeout: Duration,
+    /// Local knowledge SQLite database; `None` keeps it in memory (tests).
+    pub knowledge_db_path: Option<PathBuf>,
 }
 
 impl Default for McpConfig {
@@ -79,6 +87,7 @@ impl Default for McpConfig {
             allow_drive: false,
             language: "cs".to_string(),
             run_timeout: Duration::from_secs(120),
+            knowledge_db_path: None,
         }
     }
 }
@@ -620,6 +629,10 @@ fn dispatch_tools_call(
             let text = state.health_text();
             tool_text_dispatch(id, &text, false)
         }
+        "pilot_knowledge_search" => state.tool_knowledge_search(id, args),
+        "pilot_knowledge_add" => state.tool_knowledge_add(id, args),
+        "pilot_knowledge_delete" => state.tool_knowledge_delete(id, args),
+        "pilot_knowledge_categories" => state.tool_knowledge_categories(id),
         other => {
             let message = format!("Neznámý nástroj: {other}");
             tool_text_dispatch(id, &message, true)
@@ -823,6 +836,7 @@ struct Session {
     tasks: Vec<TaskRecord>,
     next_task_id: u64,
     running: Option<RunningTask>,
+    knowledge: KnowledgeStore,
 }
 
 fn lock_session(session: &StdMutex<Session>) -> std::sync::MutexGuard<'_, Session> {
@@ -833,11 +847,174 @@ fn lock_session(session: &StdMutex<Session>) -> std::sync::MutexGuard<'_, Sessio
 
 impl Session {
     fn new(config: McpConfig) -> Self {
+        let knowledge = KnowledgeStore::open(config.knowledge_db_path.clone());
         Self {
             config,
             tasks: Vec::new(),
             next_task_id: 0,
             running: None,
+            knowledge,
+        }
+    }
+
+    fn tool_knowledge_search(&mut self, id: &Value, args: &Value) -> RpcDispatch {
+        let Some(obj) = args.as_object() else {
+            return tool_text_dispatch(
+                id,
+                "Parametry nástroje pilot_knowledge_search musí být JSON objekt.",
+                true,
+            );
+        };
+        let query = match obj.get("query") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(query)) => query.as_str(),
+            Some(_) => {
+                return tool_text_dispatch(id, "Parametr query musí být řetězec.", true)
+            }
+        };
+        let category = match obj.get("category") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(category)) if category.trim().is_empty() => None,
+            Some(Value::String(category)) => Some(category.as_str()),
+            Some(_) => {
+                return tool_text_dispatch(id, "Parametr category musí být řetězec.", true)
+            }
+        };
+        let limit = match obj.get("limit") {
+            None | Some(Value::Null) => 10u64,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .filter(|value| (1..=50).contains(value))
+                .unwrap_or(0),
+            _ => 0,
+        };
+        if limit == 0 {
+            return tool_text_dispatch(id, "Parametr limit musí být celé číslo 1–50.", true);
+        }
+        match self.knowledge.search(query, category, limit as usize) {
+            Ok(entries) => tool_text_dispatch(
+                id,
+                &pretty(&json!({
+                    "query": query,
+                    "category": category,
+                    "count": entries.len(),
+                    "entries": entries,
+                })),
+                false,
+            ),
+            Err(error) => tool_text_dispatch(id, &format!("Chyba znalostí: {error}"), true),
+        }
+    }
+
+    fn tool_knowledge_add(&mut self, id: &Value, args: &Value) -> RpcDispatch {
+        let Some(obj) = args.as_object() else {
+            return tool_text_dispatch(
+                id,
+                "Parametry nástroje pilot_knowledge_add musí být JSON objekt.",
+                true,
+            );
+        };
+        let text = match obj.get("text") {
+            Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+            Some(Value::String(_)) => {
+                return tool_text_dispatch(id, "Parametr text nesmí být prázdný.", true)
+            }
+            Some(_) => {
+                return tool_text_dispatch(id, "Parametr text musí být řetězec.", true)
+            }
+            None => return tool_text_dispatch(id, "Chybí povinný parametr text.", true),
+        };
+        let category = match obj.get("category") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(category)) => category.as_str(),
+            Some(_) => {
+                return tool_text_dispatch(id, "Parametr category musí být řetězec.", true)
+            }
+        };
+        let title = match obj.get("title") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(title)) => title.as_str(),
+            Some(_) => {
+                return tool_text_dispatch(id, "Parametr title musí být řetězec.", true)
+            }
+        };
+        let tags: Vec<String> = match obj.get("tags") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(raw)) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string)
+                .collect(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    let Some(tag) = item.as_str() else {
+                        return tool_text_dispatch(
+                            id,
+                            "Parametr tags musí být pole řetězců (nebo čárkou oddělený řetězec).",
+                            true,
+                        );
+                    };
+                    out.push(tag.to_string());
+                }
+                out
+            }
+            Some(_) => {
+                return tool_text_dispatch(
+                    id,
+                    "Parametr tags musí být pole řetězců (nebo čárkou oddělený řetězec).",
+                    true,
+                )
+            }
+        };
+        match self.knowledge.add(category, title, &text, &tags) {
+            Ok(entry) => tool_text_dispatch(id, &pretty(&json!({ "entry": entry })), false),
+            Err(error) => tool_text_dispatch(id, &format!("Znalost nelze uložit: {error}"), true),
+        }
+    }
+
+    fn tool_knowledge_delete(&mut self, id: &Value, args: &Value) -> RpcDispatch {
+        let Some(obj) = args.as_object() else {
+            return tool_text_dispatch(
+                id,
+                "Parametry nástroje pilot_knowledge_delete musí být JSON objekt.",
+                true,
+            );
+        };
+        let entry_id = match obj.get("id") {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .filter(|value| *value > 0 && *value <= u32::MAX as u64),
+            _ => None,
+        };
+        let Some(entry_id) = entry_id else {
+            return tool_text_dispatch(id, "Parametr id musí být kladné celé číslo.", true);
+        };
+        match self.knowledge.forget(entry_id as u32) {
+            Ok(entry) => tool_text_dispatch(
+                id,
+                &pretty(&json!({ "deleted": entry })),
+                false,
+            ),
+            Err(error) => tool_text_dispatch(id, &error, true),
+        }
+    }
+
+    fn tool_knowledge_categories(&self, id: &Value) -> RpcDispatch {
+        match (self.knowledge.categories(), self.knowledge.count()) {
+            (Ok(categories), Ok(total)) => tool_text_dispatch(
+                id,
+                &pretty(&json!({
+                    "total": total,
+                    "categories": categories,
+                    "path": self.knowledge.path().map(|path| path.display().to_string()),
+                })),
+                false,
+            ),
+            (Err(error), _) | (_, Err(error)) => {
+                tool_text_dispatch(id, &format!("Chyba znalostí: {error}"), true)
+            }
         }
     }
 
@@ -1245,6 +1422,84 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "pilot_knowledge_search",
+            "description": "Search Pilot's local structured knowledge database (SQLite FTS5 full-text search, diacritics-insensitive prefix matching, BM25 ranking). Returns JSON with entries (id, category, title, text, tags). Empty query lists newest entries; optional category narrows the search.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query (keywords; empty lists newest entries)."
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Optional category filter, e.g. apps/messenger, user, computer, workflow."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum entries to return (default 10)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "pilot_knowledge_add",
+            "description": "Add or update a structured entry in Pilot's local knowledge database. A non-empty title updates an existing entry with the same category+title. Use categories such as user, computer, apps/<name>, workflow, preferences or general. Never store passwords, PINs, tokens or payment details.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Category slug (e.g. apps/messenger). Defaults to general."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional short title; same category+title updates the existing entry."
+                    },
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "The knowledge fact or workflow description."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional searchable tags."
+                    }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "pilot_knowledge_delete",
+            "description": "Delete one entry from Pilot's local knowledge database by its numeric id. Returns the deleted entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Knowledge entry id."
+                    }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "pilot_knowledge_categories",
+            "description": "Return the total number of knowledge entries and category counts from Pilot's local knowledge database.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1399,6 +1654,7 @@ mod tests {
             allow_drive: true,
             language: "cs".into(),
             run_timeout: Duration::from_secs(5),
+            knowledge_db_path: None,
         });
 
         // initialize echoes the client's requested protocol version.
@@ -1439,7 +1695,7 @@ mod tests {
         assert_eq!(resp["id"], 3);
         assert_eq!(resp["result"], json!({}));
 
-        // tools/list exposes the five pilot_ tools with JSON Schemas.
+        // tools/list exposes the pilot task and knowledge tools with JSON Schemas.
         h.send(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
             .await;
         let resp = h.recv().await;
@@ -1456,7 +1712,11 @@ mod tests {
                 "pilot_task_status",
                 "pilot_tasks",
                 "pilot_stop",
-                "pilot_health"
+                "pilot_health",
+                "pilot_knowledge_search",
+                "pilot_knowledge_add",
+                "pilot_knowledge_delete",
+                "pilot_knowledge_categories"
             ]
         );
         for tool in tools {
@@ -1505,6 +1765,109 @@ mod tests {
 
         let resp = h.call_tool(8, "pilot_stop", json!({})).await;
         assert_eq!(tool_json(&resp), json!({"stopped": false}));
+
+        h.finish().await.expect("serve_io failed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn knowledge_mcp_tools_add_search_categories_and_delete() {
+        let mut h = Harness::start(McpConfig::default());
+
+        let resp = h
+            .call_tool(
+                1,
+                "pilot_knowledge_add",
+                json!({
+                    "category": "Apps/Messenger",
+                    "title": "Existující tab",
+                    "text": "Používej facebook.com/messages, messenger.com chce PIN.",
+                    "tags": ["messenger", "chat"]
+                }),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let added = tool_json(&resp);
+        let entry = &added["entry"];
+        assert_eq!(entry["id"], 1);
+        assert_eq!(entry["category"], "apps/messenger");
+        assert_eq!(entry["title"], "Existující tab");
+        assert_eq!(entry["tags"], json!(["messenger", "chat"]));
+
+        let resp = h
+            .call_tool(
+                2,
+                "pilot_knowledge_add",
+                json!({
+                    "category": "computer",
+                    "text": "Počítač má tři monitory, primární je 1920x1080.",
+                    "tags": "monitor, hardware"
+                }),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let added_computer = tool_json(&resp);
+        assert_eq!(added_computer["entry"]["category"], "computer");
+
+        // Full-text search is prefix + diacritics-insensitive.
+        let resp = h
+            .call_tool(3, "pilot_knowledge_search", json!({"query": "pocitac"}))
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let search = tool_json(&resp);
+        assert_eq!(search["count"], 1);
+        assert_eq!(search["entries"][0]["category"], "computer");
+
+        // Tag search + category filter + limit validation.
+        let resp = h
+            .call_tool(4, "pilot_knowledge_search", json!({"query": "messenger"}))
+            .await;
+        let search = tool_json(&resp);
+        assert_eq!(search["count"], 1);
+        assert_eq!(search["entries"][0]["id"], 1);
+        let resp = h
+            .call_tool(
+                5,
+                "pilot_knowledge_search",
+                json!({"category": "computer"}),
+            )
+            .await;
+        assert_eq!(tool_json(&resp)["count"], 1);
+        let resp = h
+            .call_tool(6, "pilot_knowledge_search", json!({"limit": 0}))
+            .await;
+        assert_eq!(resp["result"]["isError"], true);
+
+        // Categories summary.
+        let resp = h.call_tool(7, "pilot_knowledge_categories", json!({})).await;
+        let categories = tool_json(&resp);
+        assert_eq!(categories["total"], 2);
+        assert_eq!(
+            categories["categories"],
+            json!([
+                {"name": "apps/messenger", "count": 1},
+                {"name": "computer", "count": 1}
+            ])
+        );
+
+        // Delete and verify it is gone; missing ID is an error.
+        let resp = h
+            .call_tool(8, "pilot_knowledge_delete", json!({"id": 1}))
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert_eq!(tool_json(&resp)["deleted"]["title"], "Existující tab");
+        let resp = h
+            .call_tool(9, "pilot_knowledge_delete", json!({"id": 999}))
+            .await;
+        assert_eq!(resp["result"]["isError"], true);
+        let resp = h
+            .call_tool(10, "pilot_knowledge_search", json!({"query": "messenger"}))
+            .await;
+        assert_eq!(tool_json(&resp)["count"], 0);
+
+        let resp = h
+            .call_tool(11, "pilot_knowledge_add", json!({"text": "   "}))
+            .await;
+        assert_eq!(resp["result"]["isError"], true);
 
         h.finish().await.expect("serve_io failed");
     }

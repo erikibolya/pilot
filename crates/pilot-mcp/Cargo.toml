@@ -8,6 +8,7 @@ description = "Pilot MCP server: expose Pilot tasks to Claude Code, Codex and ot
 
 [dependencies]
 axum.workspace = true
+pilot-brain = { path = "../pilot-brain" }
 pilot-client = { path = "../pilot-client" }
 pilot-lines = { path = "../pilot-lines" }
 pilot-protocol = { path = "../pilot-protocol" }
@@ -19,6 +20,5 @@ tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
 futures-util.workspace = true
-pilot-brain = { path = "../pilot-brain" }
 reqwest.workspace = true
 tokio-tungstenite.workspace = true

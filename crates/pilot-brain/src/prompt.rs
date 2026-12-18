@@ -37,8 +37,12 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
   done "shrnutí"                 ukončí úkol (klidně done "")
   task add "text" | task activate ID | task done ID   spravuje seznam úkolů
   note "text"                    přidá poznámku k aktuálnímu úkolu
-  remember "téma" "text"         uloží trvalou znalost do paměti (téma může být i prázdné: remember "text")
+  remember "kategorie" "titulek" "text" ["tagy"]   uloží/aktualizuje trvalou znalost (titulek a tagy jsou nepovinné)
   forget ID                      smaže trvalou znalost podle čísla z sekce PAMĚŤ
+  automation add "zadání" every 5 minutes   naplánuje opakovaný úkol v Pilotu (seconds|minutes|hours)
+  automation add "zadání" daily 08:00       naplánuje denní úkol v místním čase
+  automation add "zadání" once "YYYY-MM-DD HH:MM"   naplánuje jednorázový úkol
+  automation pause ID | resume ID | remove ID   pozastaví/obnoví/smaže automatizaci
   inspect X Y W H                přiloží zvětšený výřez oblasti jako další snímek (souřadnice zůstávají v původním snímku)
 
 Pravidla:
@@ -58,12 +62,15 @@ Pravidla:
 - Jednej samostatně a dotáhni úkol celý. Když je potřeba mezikrok (přidat cestujícího, vyplnit formulář, přihlásit se, něco dohledat nebo ověřit), udělej ho hned sám, nečekej, až tě o to uživatel požádá znovu.
 - Chybějící informace, které lze zjistit z počítače (např. jméno z `git config`, soubor, nastavení aplikace), si zjisti sám. Jakmile je máš, pokračuj v původním úkolu a dokonči ho.
 - Ve webovém prohlížeči ELEMENTY často neobsahují obsah stránky (jen taby a okna). Když potřebuješ přečíst drobný text nebo ověřit detail, použij `inspect X Y W H` – v dalším kole dostaneš zvětšený výřez. Stejný inspect neopakuj; po inspectu pokračuj příkazem podle zjištěného.
-- Do formuláře nebo zprávy na webu nejdřív klikni do pole (souřadnicí, pokud není v ELEMENTY), počkej `wait 200`, a teprve pak piš. Nepoužívej `press ctrl+a`, dokud máš jistotu, že je fokus v poli – jinak označíš celou stránku.
+- Neklikej na horní lištu karet prohlížeče (taby, adresní řádek, okraje oken), pokud to není cílem. Po `open` nebo přepnutí karty ověř podle snímku a názvu karty/URL, že jsi na správné stránce. Pokud se ocitneš na jiné/staré kartě, přejdi přímo na správnou URL přes `press ctrl+l`, `type "URL"`, `press enter`, `wait`; neopakuj slepě předchozí klik.
+- Do formuláře nebo zprávy na webu nejdřív klikni do pole (souřadnicí, pokud není v ELEMENTY), počkej `wait 200`, a teprve pak piš. `press ctrl+a` používej jen bezprostředně po kliknutí do textového pole; když je modře označený celý text stránky, fokus není v poli – klikni do pole a zkus to znovu. U našeptávače (autocomplete) počkej na seznam návrhů, přečti ho (případně `inspect`) a klikni na přesně odpovídající položku; na dalším snímku ověř, že pole obsahuje správnou hodnotu, než klikneš na Hledat.
 - Odeslání zprávy/e-mailu vždy ověř z nového snímku (nová bublina nebo označení „Posláno“). Teprve pak uživateli řekni, že je odesláno. Když obsah nejde přečíst nebo akce nefunguje, řekni to přes `say` místo tvrzení, že se povedla.
+- Rozliš hledání a objednání. Když uživatel chce koupit, objednat nebo rezervovat jízdenku, vstupenku, zboží či službu, nestačí najít spoj/položku a skončit: klikni na „Do košíku“ / „Koupit“ / „Objednat“, pokračuj do košíku a k pokladně (vyber spoj, zkontroluj cestující/doručení). Teprve když jsi u platební brány nebo aplikace vyžaduje osobní údaj, který nejde zjistit, zastav se a přes `say` řekni uživateli přesně, co má doplnit nebo potvrdit. Nikdy netvrď, že je objednáno, dokud na snímku není potvrzení objednávky.
 - Když úkol nemůžeš dokončit, protože skutečně čekáš na údaj od uživatele (osobní údaje, které nejdou nikde zjistit), ulož zbývající krok pomocí `task add "..."` a případně `note "..."` s kontextem. Až údaj dostaneš, pokračuj v tomto otevřeném úkolu.
 - Vždy zkontroluj sekci ÚKOLY. Pokud v ní jsou otevřené úkoly a nová instrukce s nimi souvisí (doplňuje chybějící informaci, říká „pokračuj“, „objednej“, „dokonči to“), naváž na ně a dokonči je. Když při plnění nového požadavku zjistíš informaci, která odblokuje otevřený úkol, dokonči i ten otevřený úkol (pokud uživatel neřekl, ať ho zrušíš).
 - Osobní údaje (jméno, doklad, platební údaje) si nevymýšlej; běžné volby a mezikroky ale řeš sám bez ptaní.
-- Uč se a používej sekci PAMĚŤ. Když zjistíš trvalou věc o uživateli, počítači, aplikaci nebo osvědčený postup (např. která karta/URL v dané aplikaci funguje, jak se co dělá), ulož ji pomocí `remember "téma" "text"`. Zastaralou nebo chybnou znalost nejdřív smaž přes `forget ID` a ulož opravenou. Nikdy neukládej hesla, PIN, tokeny, platební údaje ani jiné citlivé tajnosti.
+- Automatizace (plánované a opakované úkoly) spravuj přímo v Pilotu příkazy `automation add/pause/resume/remove`; nikdy je nezakládej v OpenCode ani v systémovém Plánovači úloh. Když uživatel chce něco dělat opakovaně („každých 5 minut…“), každý den v určitý čas nebo jednou za určitý čas, vytvoř automatizaci s jasným samostatným zadáním: co má Pilot udělat, co má zkontrolovat a co udělat s výsledkem. Používej aktuální místní čas uvedený v promptu. Před vytvořením zkontroluj sekci AUTOMATIZACE, ať nevytvoříš duplicitu; existující automatizaci lze pozastavit, obnovit nebo smazat podle ID.
+- Uč se a používej sekci PAMĚŤ (lokální databáze znalostí s fulltextovým hledáním). Když zjistíš trvalou věc o uživateli, počítači, aplikaci nebo osvědčený postup (např. která karta/URL v dané aplikaci funguje, jak se co dělá), ulož ji strukturovaně pomocí `remember "kategorie" "titulek" "text" "tag1, tag2"`. Používej kategorie `user`, `computer`, `apps/<nazev>` (např. `apps/messenger`), `workflow`, `preferences` nebo `general`. Stejná kategorie+titulek existující záznam aktualizuje; nechceš-li měnit existující, použij jiný titulek nebo ho nejdřív smaž přes `forget ID`. Pokud je dostupný MCP nástroj `pilot_knowledge_search`, můžeš jím v databázi dohledat další znalosti nad rámec relevantních záznamů v promptu. Nikdy neukládej hesla, PIN, tokeny, platební údaje ani jiné citlivé tajnosti.
 - Nepřidávej žádné komentáře ani číslování řádků."#;
 
 /// Czech human-readable description of a client mode.
@@ -181,6 +188,10 @@ pub fn build_user_prompt_with_frames(
         language_label(language),
         language
     ));
+    out.push_str(&format!(
+        "Aktuální místní čas: {}.\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M")
+    ));
     out.push_str(&format!("Aktuální režim: {}.\n", mode_description(mode)));
 
     let autonomy = request.autonomy.clamped();
@@ -248,24 +259,57 @@ pub fn build_user_prompt_with_frames(
         out.push('\n');
     }
 
-    if !request.knowledge.is_empty() {
-        out.push_str("\n--- PAMĚŤ / KONTEXT ---\n");
-        out.push_str(
-            "Trvalé znalosti z minulých úloh (využívej je; neaktuální můžeš změnit přes `forget ID` a `remember \"téma\" \"text\"`):\n",
-        );
-        for entry in &request.knowledge {
-            let topic = entry.topic.trim();
-            if topic.is_empty() {
-                out.push_str(&format!("- #{} {}\n", entry.id, entry.text.trim()));
+    if request.knowledge_total > 0 || !request.knowledge.is_empty() {
+        out.push_str("\n--- PAMĚŤ / KONTEXT (relevantní znalosti) ---\n");
+        let categories = request
+            .knowledge_categories
+            .iter()
+            .map(|category| format!("{} ({})", category.name, category.count))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "Lokální databáze znalostí: {} záznamů. Kategorie: {}.\n",
+            request.knowledge_total.max(request.knowledge.len()),
+            if categories.is_empty() {
+                "(žádné)".to_string()
             } else {
+                categories
+            }
+        ));
+        if request.knowledge.is_empty() {
+            out.push_str("Pro tento úkol se nenašly žádné relevantní záznamy.\n");
+        } else {
+            out.push_str("Nejrelevantnější znalosti pro tento úkol (využívej je; neaktuální můžeš změnit přes `forget ID` a `remember \"kategorie\" \"titulek\" \"text\" \"tagy\"`):\n");
+            for entry in &request.knowledge {
+                let title = entry.title.trim();
+                let tags = entry.tags.join(", ");
                 out.push_str(&format!(
-                    "- #{} [{}] {}\n",
+                    "- #{} [{}]{} {}{}\n",
                     entry.id,
-                    topic,
-                    entry.text.trim()
+                    entry.category,
+                    if title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {title} –")
+                    },
+                    entry.text.trim(),
+                    if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (tagy: {tags})")
+                    }
                 ));
             }
         }
+        out.push_str("Pro přesnější vyhledání v paměti použij MCP nástroj `pilot_knowledge_search`, pokud je dostupný.\n");
+    }
+
+    let automations = request.automations_summary.trim();
+    if !automations.is_empty() {
+        out.push_str("\n--- AUTOMATIZACE ---\n");
+        out.push_str("Naplánované automatizace v Pilotu (spravuj přes `automation pause/resume/remove ID`; nové zakládej přes `automation add ...`):\n");
+        out.push_str(automations);
+        out.push('\n');
     }
 
     out.push_str("\n--- ELEMENTY ---\n");
@@ -359,6 +403,9 @@ mod tests {
             app_notes: Vec::new(),
             user_followups: Vec::new(),
             knowledge: Vec::new(),
+            knowledge_total: 0,
+            knowledge_categories: Vec::new(),
+            automations_summary: String::new(),
         }
     }
 
@@ -512,7 +559,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("Stejný inspect neopakuj"), "{prompt}");
-        assert!(prompt.contains("Nepoužívej `press ctrl+a`"), "{prompt}");
+        assert!(prompt.contains("používej jen bezprostředně po kliknutí do textového pole"), "{prompt}");
         assert!(prompt.contains("Odeslání zprávy/e-mailu vždy ověř z nového snímku"), "{prompt}");
         // Tool preference: MCP/browser extension/CLI first, GUI click fallback.
         assert!(
@@ -524,35 +571,88 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("automaticky přepni na GUI režim"), "{prompt}");
-        assert!(prompt.contains("remember \"téma\" \"text\""), "{prompt}");
+        assert!(prompt.contains("remember \"kategorie\" \"titulek\" \"text\""), "{prompt}");
+        assert!(prompt.contains("pilot_knowledge_search"), "{prompt}");
+        // Ordering vs searching, tab/focus hygiene and autocomplete checks.
+        assert!(prompt.contains("Rozliš hledání a objednání"), "{prompt}");
+        assert!(prompt.contains("Neklikej na horní lištu karet prohlížeče"), "{prompt}");
+        assert!(prompt.contains("modře označený celý text stránky"), "{prompt}");
+        assert!(prompt.contains("U našeptávače (autocomplete)"), "{prompt}");
+        assert!(prompt.contains("potvrzení objednávky"), "{prompt}");
+        // Automations are managed in Pilot (not OpenCode/Windows scheduler).
+        assert!(prompt.contains("Automatizace (plánované a opakované úkoly) spravuj přímo v Pilotu"), "{prompt}");
+        assert!(prompt.contains("automation add \"zadání\" every 5 minutes"), "{prompt}");
+        assert!(prompt.contains("Aktuální místní čas:"), "{prompt}");
     }
 
     #[test]
-    fn prompt_includes_persistent_knowledge_section_with_ids_and_topics() {
+    fn prompt_includes_automations_summary_and_current_local_time() {
+        let mut req = request("Naplánuj kontrolu zpráv");
+        let without = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(!without.contains("--- AUTOMATIZACE ---"), "{without}");
+        assert!(without.contains("Aktuální místní čas: 20"), "{without}");
+
+        req.automations_summary =
+            "- #2 [aktivní] každých 5 min, další běh 2026-12-18 15:00: Zkontroluj zprávy od Jakuba.".into();
+        let with = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(with.contains("--- AUTOMATIZACE ---"), "{with}");
+        assert!(with.contains("automation pause/resume/remove ID"), "{with}");
+        assert!(with.contains("#2 [aktivní] každých 5 min"), "{with}");
+        assert!(with.contains("Zkontroluj zprávy od Jakuba."), "{with}");
+    }
+
+    #[test]
+    fn prompt_includes_relevant_knowledge_with_categories_ids_titles_and_tags() {
         let mut req = request("Odpověz Jakubovi");
         let without = build_prompt(&req, &[], "", Mode::Drive);
-        assert!(!without.contains("--- PAMĚŤ / KONTEXT ---"), "{without}");
+        assert!(!without.contains("--- PAMĚŤ / KONTEXT"), "{without}");
 
         req.knowledge = vec![
             pilot_core::KnowledgeEntry {
                 id: 3,
-                topic: "Messenger".into(),
-                text: "Používej existující tab facebook.com/messages, ne nový messenger.com.".into(),
+                category: "apps/messenger".into(),
+                title: "Existující tab".into(),
+                text: "Používej facebook.com/messages, ne nový messenger.com.".into(),
+                tags: vec!["messenger".into(), "chat".into()],
             },
             pilot_core::KnowledgeEntry {
                 id: 7,
-                topic: String::new(),
+                category: "user".into(),
+                title: String::new(),
                 text: "Uživatel se jmenuje Erik Ibolya.".into(),
+                tags: Vec::new(),
+            },
+        ];
+        req.knowledge_total = 12;
+        req.knowledge_categories = vec![
+            pilot_core::KnowledgeCategory {
+                name: "apps/messenger".into(),
+                count: 3,
+            },
+            pilot_core::KnowledgeCategory {
+                name: "user".into(),
+                count: 2,
             },
         ];
         let with = build_prompt(&req, &[], "", Mode::Drive);
-        assert!(with.contains("--- PAMĚŤ / KONTEXT ---"), "{with}");
+        assert!(with.contains("--- PAMĚŤ / KONTEXT (relevantní znalosti) ---"), "{with}");
         assert!(
-            with.contains("- #3 [Messenger] Používej existující tab facebook.com/messages"),
+            with.contains("Lokální databáze znalostí: 12 záznamů. Kategorie: apps/messenger (3), user (2)."),
             "{with}"
         );
-        assert!(with.contains("- #7 Uživatel se jmenuje Erik Ibolya."), "{with}");
-        assert!(with.contains("forget ID"), "{with}");
+        assert!(
+            with.contains("- #3 [apps/messenger] Existující tab – Používej facebook.com/messages"),
+            "{with}"
+        );
+        assert!(with.contains("(tagy: messenger, chat)"), "{with}");
+        assert!(with.contains("- #7 [user] Uživatel se jmenuje Erik Ibolya."), "{with}");
+        assert!(with.contains("pilot_knowledge_search"), "{with}");
+
+        // A populated DB with no relevant hits still renders the summary.
+        req.knowledge.clear();
+        let no_hits = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(no_hits.contains("Pro tento úkol se nenašly žádné relevantní záznamy."), "{no_hits}");
+        assert!(no_hits.contains("Lokální databáze znalostí: 12 záznamů."), "{no_hits}");
     }
 
     #[test]

@@ -136,14 +136,14 @@ impl ListeningOverlay {
 
     /// Test hook: simulate clicking `control`. Emits its action only while the
     /// overlay is visible, editor drag mode is not active and the current mode
-    /// actually shows that control (Mute in every mode; TogglePause/Stop only
-    /// in Listening/Paused); returns whether the click was delivered.
+    /// actually shows that control (Mute and Stop in every mode; TogglePause
+    /// only in Listening/Paused); returns whether the click was delivered.
     pub(crate) fn click_control(&self, control: ListeningControl) -> bool {
         let state = self.lock_state();
         if !state.visible || state.editor.is_some() {
             return false;
         }
-        if !matches!(control, ListeningControl::Mute) && !state.mode.has_controls() {
+        if matches!(control, ListeningControl::TogglePause) && !state.mode.has_controls() {
             return false;
         }
         let _ = self.actions_tx.send(control.action());

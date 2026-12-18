@@ -25,6 +25,7 @@ use pilot_protocol::{
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
+use crate::automations::{now_epoch, AutomationStore, ScheduleSpec};
 use crate::knowledge::KnowledgeStore;
 use crate::providers::{hosted_services, PlanBackend};
 use crate::{BrainConfig, BrainError, BrainHandle, BRAIN_VERSION};
@@ -37,6 +38,7 @@ struct AppState {
     hosted: Arc<Vec<String>>,
     sessions: Arc<AtomicU64>,
     knowledge: Arc<Mutex<KnowledgeStore>>,
+    automations: Arc<Mutex<AutomationStore>>,
 }
 
 /// Multi-turn observe/replan bound. Long real tasks (opening apps, navigating
@@ -153,6 +155,7 @@ struct TaskContext {
     frames: Arc<Mutex<Vec<FrameImage>>>,
     signals: LiveSignals,
     knowledge: Arc<Mutex<KnowledgeStore>>,
+    automations: Arc<Mutex<AutomationStore>>,
     debug_trace: bool,
 }
 
@@ -236,6 +239,9 @@ pub(crate) async fn start(
     let knowledge = Arc::new(Mutex::new(KnowledgeStore::open(
         config.knowledge_path.clone(),
     )));
+    let automations = Arc::new(Mutex::new(AutomationStore::open(
+        config.automations_path.clone(),
+    )));
     let state = AppState {
         config: Arc::new(config),
         provider: Arc::new(provider.clone()),
@@ -243,6 +249,7 @@ pub(crate) async fn start(
         hosted: Arc::new(hosted),
         sessions: Arc::new(AtomicU64::new(0)),
         knowledge,
+        automations,
     };
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let app = router(state);
@@ -735,6 +742,9 @@ async fn handle_client_message(
                 app_notes: meta.app_notes.clone(),
                 user_followups: Vec::new(),
                 knowledge: Vec::new(),
+                knowledge_total: 0,
+                knowledge_categories: Vec::new(),
+                automations_summary: String::new(),
             };
             signals.clear_followups().await;
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -755,6 +765,7 @@ async fn handle_client_message(
                 frames: frames.clone(),
                 signals: signals.clone(),
                 knowledge: state.knowledge.clone(),
+                automations: state.automations.clone(),
                 debug_trace: state.config.debug_trace,
             };
             let handle = tokio::spawn(run_task(context, cancel_rx, request, instant));
@@ -985,9 +996,26 @@ async fn run_task(
             turn_request.user_followups = user_followups.clone();
             turn_request.history = context.history.lock().await.clone();
             {
-                let mut knowledge = context.knowledge.lock().await;
-                knowledge.refresh();
-                turn_request.knowledge = knowledge.entries().to_vec();
+                let mut knowledge_query = request.instruction.clone();
+                if let Some(active_app) = request.active_app.as_deref() {
+                    knowledge_query.push(' ');
+                    knowledge_query.push_str(active_app);
+                }
+                for followup in &user_followups {
+                    knowledge_query.push(' ');
+                    knowledge_query.push_str(followup);
+                }
+                let knowledge_context = context
+                    .knowledge
+                    .lock()
+                    .await
+                    .relevant(&knowledge_query, 8)
+                    .unwrap_or_default();
+                turn_request.knowledge = knowledge_context.entries;
+                turn_request.knowledge_total = knowledge_context.total;
+                turn_request.knowledge_categories = knowledge_context.categories;
+                turn_request.automations_summary =
+                    context.automations.lock().await.render_summary();
             }
             let tasks_summary = {
                 let store = context.tasks.lock().await;
@@ -1573,24 +1601,31 @@ async fn handle_command(
             context.log("info", format!("Poznámka: {text}"));
             return EventFlow::Continue;
         }
-        Command::Remember { topic, text } => {
+        Command::Remember {
+            category,
+            title,
+            text,
+            tags,
+        } => {
             let mut store = context.knowledge.lock().await;
-            store.refresh();
-            let result = store.remember(&topic, &text);
+            let result = store.add(&category, &title, &text, &tags);
             drop(store);
             match result {
                 Ok(entry) => {
-                    if entry.topic.is_empty() {
+                    if entry.title.is_empty() {
                         context.log(
                             "info",
-                            format!("Zapamatováno #{}: {}", entry.id, entry.text),
+                            format!(
+                                "Zapamatováno #{} [{}]: {}",
+                                entry.id, entry.category, entry.text
+                            ),
                         );
                     } else {
                         context.log(
                             "info",
                             format!(
-                                "Zapamatováno #{} [{}]: {}",
-                                entry.id, entry.topic, entry.text
+                                "Zapamatováno #{} [{}] {}: {}",
+                                entry.id, entry.category, entry.title, entry.text
                             ),
                         );
                     }
@@ -1601,13 +1636,81 @@ async fn handle_command(
         }
         Command::Forget { id } => {
             let mut store = context.knowledge.lock().await;
-            store.refresh();
             let result = store.forget(id);
             drop(store);
             match result {
                 Ok(entry) => context.log(
                     "info",
-                    format!("Zapomenuto #{}: {}", entry.id, entry.text),
+                    format!("Zapomenuto #{} [{}]: {}", entry.id, entry.category, entry.text),
+                ),
+                Err(error) => context.log("warn", error),
+            }
+            return EventFlow::Continue;
+        }
+        Command::AutomationAdd {
+            instruction,
+            schedule,
+        } => {
+            let spec = match schedule {
+                pilot_lines::AutomationSchedule::Every { seconds } => {
+                    ScheduleSpec::Every { seconds }
+                }
+                pilot_lines::AutomationSchedule::Daily { time } => {
+                    ScheduleSpec::Daily { time_of_day: time }
+                }
+                pilot_lines::AutomationSchedule::Once { at } => ScheduleSpec::Once { at },
+            };
+            let mut store = context.automations.lock().await;
+            let result = store.add("", &instruction, &spec, now_epoch());
+            drop(store);
+            match result {
+                Ok(entry) => context.log(
+                    "info",
+                    format!(
+                        "Naplánována automatizace #{} ({}): {}",
+                        entry.id,
+                        crate::automations::schedule_label(&entry),
+                        entry.instruction
+                    ),
+                ),
+                Err(error) => context.log("warn", format!("Automatizaci nelze naplánovat: {error}")),
+            }
+            return EventFlow::Continue;
+        }
+        Command::AutomationPause { id } => {
+            let mut store = context.automations.lock().await;
+            let result = store.set_enabled(id, false);
+            drop(store);
+            match result {
+                Ok(entry) => context.log(
+                    "info",
+                    format!("Automatizace #{} pozastavena.", entry.id),
+                ),
+                Err(error) => context.log("warn", error),
+            }
+            return EventFlow::Continue;
+        }
+        Command::AutomationResume { id } => {
+            let mut store = context.automations.lock().await;
+            let result = store.set_enabled(id, true);
+            drop(store);
+            match result {
+                Ok(entry) => context.log(
+                    "info",
+                    format!("Automatizace #{} obnovena.", entry.id),
+                ),
+                Err(error) => context.log("warn", error),
+            }
+            return EventFlow::Continue;
+        }
+        Command::AutomationRemove { id } => {
+            let mut store = context.automations.lock().await;
+            let result = store.remove(id);
+            drop(store);
+            match result {
+                Ok(entry) => context.log(
+                    "info",
+                    format!("Automatizace #{} smazána.", entry.id),
                 ),
                 Err(error) => context.log("warn", error),
             }
@@ -1809,6 +1912,7 @@ mod tests {
             )),
             debug_trace: false,
             knowledge_path: None,
+            automations_path: None,
         };
         let counting = Arc::new(CountingBackend::default());
         let backend: Arc<dyn PlanBackend> = counting.clone();
@@ -2612,13 +2716,14 @@ mod tests {
 
     #[tokio::test]
     async fn remember_persists_knowledge_for_later_tasks_and_forget_removes_it() {
-        let knowledge_path = std::env::temp_dir().join(format!(
-            "pilot-brain-knowledge-test-{}.json",
+        let knowledge_dir = std::env::temp_dir().join(format!(
+            "pilot-brain-knowledge-test-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&knowledge_path);
+        let knowledge_path = knowledge_dir.join("knowledge.db");
+        let _ = std::fs::remove_dir_all(&knowledge_dir);
         let backend = Arc::new(ScriptedBackend::new(&[
-            "remember \"Messenger\" \"Používej existující tab facebook.com/messages\"\ndone \"Uloženo\"\n",
+            "remember \"apps/messenger\" \"Existující tab\" \"Používej existující tab facebook.com/messages\" \"messenger, chat\"\ndone \"Uloženo\"\n",
             "done \"Pokračuji\"\n",
             "forget 1\ndone \"Zapomenuto\"\n",
         ]));
@@ -2665,16 +2770,20 @@ mod tests {
         )
         .await;
         assert_eq!(wait_for_done(&mut ws).await, "Uloženo");
-        let stored = KnowledgeStore::load_strict(&knowledge_path).expect("knowledge file saved");
-        assert_eq!(stored.entries().len(), 1);
-        assert_eq!(stored.entries()[0].id, 1);
+        let stored = KnowledgeStore::load_strict(&knowledge_path).expect("knowledge db saved");
+        let stored_entries = stored.entries().expect("entries");
+        assert_eq!(stored_entries.len(), 1);
+        assert_eq!(stored_entries[0].id, 1);
+        assert_eq!(stored_entries[0].category, "apps/messenger");
+        assert_eq!(stored_entries[0].title, "Existující tab");
+        assert_eq!(stored_entries[0].tags, vec!["messenger", "chat"]);
 
         send_client(
             &mut ws,
             &ClientToBrain::UserText {
                 session: session.clone(),
-                text: "Odpověz Jakubovi.".to_string(),
-                active_app: None,
+                text: "Odpověz Jakubovi v Messengeru.".to_string(),
+                active_app: Some("chrome".to_string()),
                 app_notes: Vec::new(),
                 autonomy: None,
             },
@@ -2684,10 +2793,18 @@ mod tests {
         let calls = backend.calls();
         assert_eq!(calls.len(), 2, "remember is handled in the brain, not dispatched");
         assert_eq!(calls[1].request.knowledge.len(), 1);
-        assert_eq!(calls[1].request.knowledge[0].topic, "Messenger");
+        assert_eq!(calls[1].request.knowledge[0].category, "apps/messenger");
+        assert_eq!(calls[1].request.knowledge[0].title, "Existující tab");
+        assert_eq!(calls[1].request.knowledge[0].tags, vec!["messenger", "chat"]);
         assert!(calls[1].request.knowledge[0]
             .text
             .contains("facebook.com/messages"));
+        assert_eq!(calls[1].request.knowledge_total, 1);
+        assert_eq!(calls[1].request.knowledge_categories.len(), 1);
+        assert_eq!(
+            calls[1].request.knowledge_categories[0].name,
+            "apps/messenger"
+        );
 
         send_client(
             &mut ws,
@@ -2701,12 +2818,164 @@ mod tests {
         )
         .await;
         assert_eq!(wait_for_done(&mut ws).await, "Zapomenuto");
-        let cleared = KnowledgeStore::load_strict(&knowledge_path).expect("knowledge file readable");
-        assert!(cleared.entries().is_empty());
+        let cleared = KnowledgeStore::load_strict(&knowledge_path).expect("knowledge db readable");
+        assert!(cleared.entries().expect("entries").is_empty());
 
         drop(ws);
         handle.shutdown();
-        let _ = std::fs::remove_file(&knowledge_path);
+        let _ = std::fs::remove_dir_all(&knowledge_dir);
+    }
+
+    #[tokio::test]
+    async fn automation_commands_schedule_persist_expose_summary_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "pilot-brain-automation-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("automations.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(ScriptedBackend::new(&[
+            "automation add \"Zkontroluj zprávy od Jakuba.\" every 5 minutes\ndone \"Naplánováno\"\n",
+            "done \"Pokračuji\"\n",
+            "automation pause 1\ndone \"Pozastaveno\"\n",
+            "automation resume 1\ndone \"Obnoveno\"\n",
+            "automation remove 1\ndone \"Smazáno\"\n",
+        ]));
+        let dyn_backend: Arc<dyn PlanBackend> = backend.clone();
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:scripted".to_string(),
+            automations_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let mut handle = start(config, "test:scripted".to_string(), dyn_backend)
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode: Mode::Drive,
+                private_app: None,
+                language: Some("cs".to_string()),
+                autonomy: None,
+                app_notes: Vec::new(),
+                active_app: None,
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Každých 5 minut kontroluj zprávy od Jakuba.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Naplánováno");
+        let stored = AutomationStore::load_strict(&path).expect("automation db saved");
+        let entries = stored.entries().expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
+        assert_eq!(entries[0].schedule_kind, "interval");
+        assert_eq!(entries[0].interval_seconds, 300);
+        assert_eq!(entries[0].instruction, "Zkontroluj zprávy od Jakuba.");
+        assert!(entries[0].enabled);
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Co máš naplánováno?".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Pokračuji");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1]
+            .request
+            .automations_summary
+            .contains("#1 [aktivní] každých 5 min"));
+        assert!(calls[1]
+            .request
+            .automations_summary
+            .contains("Zkontroluj zprávy od Jakuba."));
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Pozastav to.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Pozastaveno");
+        assert!(
+            !AutomationStore::load_strict(&path)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .enabled
+        );
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Obnov to.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Obnoveno");
+        assert!(
+            AutomationStore::load_strict(&path)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .enabled
+        );
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Smaž to.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Smazáno");
+        assert!(AutomationStore::load_strict(&path)
+            .unwrap()
+            .entries()
+            .unwrap()
+            .is_empty());
+
+        drop(ws);
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

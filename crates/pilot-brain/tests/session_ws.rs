@@ -30,6 +30,7 @@ fn fake_config() -> BrainConfig {
         )),
         debug_trace: false,
         knowledge_path: None,
+        automations_path: None,
     }
 }
 

@@ -469,8 +469,8 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        // Normally only the visible control buttons (Mute in every mode, plus
-        // Pause/Stop in the listening/paused modes) grab the mouse; the pill
+        // Normally only the visible control buttons (Mute + Stop, plus Pause in
+        // the listening/paused modes) grab the mouse; the pill
         // body, glow margins and caption bubble stay click-through. In editor
         // mode the whole overlay accepts drags.
         WM_NCHITTEST => {
@@ -666,14 +666,13 @@ impl ListeningUi {
 
     fn ensure_masks(&mut self) {
         // The listening/paused modes reserve the right side of the pill for
-        // three round buttons (Mute, Pause/Play, Stop) plus the waveform bars
-        // between the text and the leftmost button, so the title/subtitle
-        // block is capped at 170 logical px. The working modes only show the
-        // mute button in the stop slot, leaving room for 250 logical px.
+        // three round buttons (Mute, Pause/Play, Stop), and the working modes
+        // for two (Mute, Stop), plus the waveform/dots between the text and
+        // the leftmost button. Keep the title/subtitle clear of the controls.
         let (logical_max, right_reserved) = if self.mode.has_controls() {
             (170, 136)
         } else {
-            (250, 50)
+            (200, 136)
         };
         let available = (self.layout.pill_width
             - scale_px(100, self.scale)
@@ -1079,7 +1078,7 @@ impl ListeningUi {
 
         // Title + subtitle block beside the icon; `ensure_masks` caps the mask
         // width so the text stays clear of the control buttons (three in the
-        // listening/paused modes, only Mute in the working modes).
+        // listening/paused modes, Mute + Stop in the working modes).
         if let (Some(title), Some(subtitle)) = (self.title.as_ref(), self.subtitle.as_ref()) {
             let gap = 2.0 * s;
             let total = title.height as f32 + gap + subtitle.height as f32;

@@ -21,6 +21,7 @@ import { GeneralPage } from "./pages/general";
 import { VoicePage } from "./pages/voice";
 import { BrainPage } from "./pages/brain";
 import { MemoryPage } from "./pages/memory";
+import { AutomationsPage } from "./pages/automations";
 import { McpPage } from "./pages/mcp";
 import { AutonomyPage } from "./pages/autonomy";
 import { AppearancePage } from "./pages/appearance";
@@ -36,6 +37,7 @@ const HEADER_KEYS: Record<SectionId, { title: TranslationKey; subtitle: Translat
   voice: { title: "header.voice.title", subtitle: "header.voice.subtitle" },
   brain: { title: "header.brain.title", subtitle: "header.brain.subtitle" },
   memory: { title: "header.memory.title", subtitle: "header.memory.subtitle" },
+  automations: { title: "header.automations.title", subtitle: "header.automations.subtitle" },
   mcp: { title: "header.mcp.title", subtitle: "header.mcp.subtitle" },
   autonomy: { title: "header.autonomy.title", subtitle: "header.autonomy.subtitle" },
   appearance: { title: "header.appearance.title", subtitle: "header.appearance.subtitle" },
@@ -488,6 +490,9 @@ function MainArea({
             ) : null}
             {section === "brain" ? <BrainPage config={config} update={update} /> : null}
             {section === "memory" ? <MemoryPage config={config} update={update} /> : null}
+            {section === "automations" ? (
+              <AutomationsPage config={config} update={update} />
+            ) : null}
             {section === "mcp" ? <McpPage config={config} update={update} /> : null}
             {section === "autonomy" ? <AutonomyPage config={config} update={update} /> : null}
             {section === "appearance" ? <AppearancePage config={config} update={update} /> : null}

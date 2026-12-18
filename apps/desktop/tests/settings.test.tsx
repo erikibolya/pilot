@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.11").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.12").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -103,6 +103,7 @@ describe("Pilot Settings shell", () => {
       ["Voice", "Speech recognition engine"],
       ["Brain & Integrations", "Model provider"],
       ["Memory & Knowledge", "How Pilot remembers"],
+      ["Automations", "Scheduled tasks in Pilot"],
       ["MCP & Tools", "MCP server"],
       ["Autonomy & Safety", "Autonomy level"],
       ["Appearance", "Theme"],
@@ -117,19 +118,29 @@ describe("Pilot Settings shell", () => {
     }
   });
 
-  it("adds, deletes and clears durable knowledge in Memory & Knowledge", async () => {
+  it("manages, searches and filters structured knowledge in Memory & Knowledge", async () => {
     await renderApp();
     navigate("Memory & Knowledge");
 
     expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("Topic (optional)"), {
-      target: { value: "Messenger" },
+    // Empty text is rejected in the form itself.
+    fireEvent.click(screen.getByRole("button", { name: "Remember" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter the knowledge text first.");
+
+    fireEvent.change(screen.getByLabelText("Category"), {
+      target: { value: "Apps/Messenger" },
+    });
+    fireEvent.change(screen.getByLabelText("Title (optional)"), {
+      target: { value: "Existing tab" },
     });
     fireEvent.change(screen.getByLabelText("Knowledge"), {
       target: {
         value: "Use the existing facebook.com/messages tab; messenger.com asks for a PIN.",
       },
+    });
+    fireEvent.change(screen.getByLabelText("Tags (comma separated)"), {
+      target: { value: "messenger, chat" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Remember" }));
 
@@ -138,23 +149,109 @@ describe("Pilot Settings shell", () => {
         "Use the existing facebook.com/messages tab; messenger.com asks for a PIN.",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText("Messenger")).toBeInTheDocument();
+    expect(screen.getByText("apps/messenger")).toBeInTheDocument();
+    expect(screen.getByText("Existing tab")).toBeInTheDocument();
+    expect(screen.getByText("#messenger")).toBeInTheDocument();
     expect(screen.getByText("1 entries")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Forget entry #1" }));
-    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
-
-    // Empty text is rejected in the form itself.
+    fireEvent.change(screen.getByLabelText("Category"), {
+      target: { value: "computer" },
+    });
+    fireEvent.change(screen.getByLabelText("Knowledge"), {
+      target: { value: "Počítač má tři monitory, primární je 1920x1080." },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Remember" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Enter the knowledge text first.");
+    expect(
+      await screen.findByText("Počítač má tři monitory, primární je 1920x1080."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("2 entries")).toBeInTheDocument();
 
-    // Add two entries and clear them all at once.
-    await mockBackend.addKnowledgeEntry("Počítač", "Primary monitor is 1920x1080.");
-    await mockBackend.addKnowledgeEntry("Vývoj", "Repos are in D:\\dev.");
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("Primary monitor is 1920x1080.")).toBeInTheDocument();
+    // Full-text search narrows the list.
+    fireEvent.change(screen.getByLabelText("Search"), { target: { value: "monitory" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/facebook\.com\/messages tab/)).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Počítač má tři monitory, primární je 1920x1080.")).toBeInTheDocument();
+    expect(screen.getByText("1 matching entries")).toBeInTheDocument();
+
+    // Clear search and filter by category.
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await screen.findByText(/facebook\.com\/messages tab/);
+    fireEvent.change(screen.getByLabelText("Filter by category"), {
+      target: { value: "computer" },
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(/facebook\.com\/messages tab/)).not.toBeInTheDocument();
+    });
+
+    // Delete the computer entry, then clear all remaining entries.
+    fireEvent.click(screen.getByRole("button", { name: "Forget entry #2" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Počítač má tři monitory/)).not.toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText("Filter by category"), {
+      target: { value: "" },
+    });
+    await screen.findByText(/facebook\.com\/messages tab/);
     fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
     expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+  });
+
+  it("creates, pauses, runs now and deletes automations in the Automations page", async () => {
+    await renderApp();
+    navigate("Automations");
+
+    expect(await screen.findByText(/No automations yet/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Enter the task instruction first.",
+    );
+
+    fireEvent.change(screen.getByLabelText("Task"), {
+      target: { value: "Check messages from Jakub and reply if something is new." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+
+    expect(
+      await screen.findByText("Check messages from Jakub and reply if something is new."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("every 5 min")).toBeInTheDocument();
+    expect(screen.getByText("active")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause automation #1" }));
+    await waitFor(() => {
+      expect(screen.getByText("paused")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Paused — no automatic runs/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume automation #1" }));
+    await waitFor(() => {
+      expect(screen.getByText("active")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run now" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Next run:/)).toBeInTheDocument();
+    });
+
+    // Add a daily automation.
+    fireEvent.change(screen.getByLabelText("Task"), {
+      target: { value: "Morning summary of the calendar." },
+    });
+    fireEvent.change(screen.getByLabelText("Schedule"), { target: { value: "daily" } });
+    fireEvent.change(screen.getByLabelText("Time"), { target: { value: "09:30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+    expect(await screen.findByText("daily at 09:30")).toBeInTheDocument();
+    expect(screen.getByText("2 automations")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete automation #2" }));
+    await waitFor(() => {
+      expect(screen.queryByText("daily at 09:30")).not.toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete automation #1" }));
+    expect(await screen.findByText(/No automations yet/)).toBeInTheDocument();
   });
 
   it("changes autonomy level, gates safety switches and persists via save_config", async () => {

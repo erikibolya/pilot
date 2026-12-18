@@ -333,6 +333,7 @@ async fn start_embedded_brain(
         opencode_password_file: password_file,
         debug_trace: config.debug.enabled,
         knowledge_path: Some(pilot_brain::knowledge::default_knowledge_path()),
+        automations_path: Some(pilot_brain::automations::default_automations_path()),
     };
     // Optional base URLs from Settings override the environment, with the
     // same backup/restore behaviour as API keys.
@@ -661,6 +662,7 @@ fn ensure_mcp_runtime(
                 allow_drive: config.mcp.allow_drive,
                 language: config.brain.language.clone(),
                 run_timeout: Duration::from_secs(120),
+                knowledge_db_path: Some(pilot_brain::knowledge::default_knowledge_path()),
             },
         };
         let task_handle = tokio::spawn(async move {
@@ -1550,6 +1552,282 @@ async fn continuous_listener(
     }
 }
 
+fn scheduled_client_config(brain_url: &str, config: &PilotConfig) -> ClientConfig {
+    let active_mode = if config.autonomy.level == 0 {
+        Mode::DryRun
+    } else {
+        Mode::Drive
+    };
+    let mut client_cfg = ClientConfig::new(brain_url, Platform::Windows, active_mode);
+    client_cfg.language = Some(if config.brain.language.trim().is_empty() {
+        "cs".to_string()
+    } else {
+        config.brain.language.clone()
+    });
+    client_cfg.autonomy = Some(AutonomySettings {
+        level: config.autonomy.level,
+        allow_passwords: config.autonomy.allow_passwords,
+        allow_payments: config.autonomy.allow_payments,
+        allow_terminal: config.autonomy.allow_terminal,
+        allow_send_without_confirm: config.autonomy.allow_send_without_confirm,
+    });
+    client_cfg.app_notes = config
+        .autonomy
+        .per_app_notes
+        .iter()
+        .map(|note| AppNoteEntry {
+            app: note.app.clone(),
+            note: note.note.clone(),
+        })
+        .collect();
+    client_cfg.active_app = pilot_windows::foreground_app_name();
+    client_cfg.capture_screens = config.brain.vision;
+    client_cfg.monitor_mode = if config
+        .general
+        .monitor_mode
+        .eq_ignore_ascii_case("primary")
+    {
+        MonitorMode::Primary
+    } else {
+        MonitorMode::Active
+    };
+    client_cfg.run_timeout = Duration::from_secs(120);
+    client_cfg
+}
+
+/// Runs one due automation as a normal Pilot task (no microphone), shows the
+/// overlay, lets the user stop it with the overlay Stop button / Esc Esc, and
+/// records the outcome back into the automation database.
+#[allow(clippy::too_many_arguments)]
+async fn run_scheduled_automation(
+    app: &AppHandle,
+    config: &PilotConfig,
+    brain_handle: &BrainHandle,
+    client_session: &mut Option<ClientSession>,
+    listening_overlay: &Option<ListeningOverlay>,
+    overlay_actions: &mut Option<tokio::sync::mpsc::UnboundedReceiver<ListeningAction>>,
+    control_frame: &Option<Arc<ControlFrame>>,
+    confirm_bar: &Option<Arc<ConfirmBar>>,
+    chip: &Option<Arc<Chip>>,
+    stop_watcher: &Option<StopWatcher>,
+    automation: &pilot_brain::automations::Automation,
+    restore_paused: bool,
+) {
+    let active_mode = if config.autonomy.level == 0 {
+        Mode::DryRun
+    } else {
+        Mode::Drive
+    };
+    let client_cfg = scheduled_client_config(&brain_handle.url(), config);
+    let trace = TraceGuard::start(
+        app,
+        &format!("[automatizace #{}] {}", automation.id, automation.instruction),
+        serde_json::json!({
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "automation_id": automation.id,
+            "automation_schedule": pilot_brain::automations::schedule_label(automation),
+            "provider": &brain_handle.provider,
+            "brain_url": brain_handle.url(),
+            "mode": format!("{active_mode:?}"),
+            "autonomy_level": config.autonomy.level,
+            "language": &client_cfg.language,
+            "active_app": &client_cfg.active_app,
+            "vision": client_cfg.capture_screens,
+            "monitor_mode": client_cfg.monitor_mode.as_str(),
+            "debug": {
+                "enabled": config.debug.enabled,
+                "save_screenshots": config.debug.save_screenshots,
+            },
+        }),
+    );
+    let mut executor = match WindowsExecutor::new(active_mode, None) {
+        Ok(executor) => executor,
+        Err(error) => {
+            trace.finish("error", &format!("Executor error: {error}"));
+            record_automation_result(app, automation.id, "failed", &format!("Executor error: {error}"));
+            if let Some(overlay) = listening_overlay {
+                if restore_paused {
+                    overlay.show_paused();
+                } else {
+                    overlay.hide();
+                }
+            }
+            return;
+        }
+    };
+    let mut presenter = RuntimePresenter {
+        app: app.clone(),
+        chip: chip.clone(),
+        tracer: app.state::<AppState>().tracer(),
+    };
+    let confirmer = GuiConfirmer {
+        bar: confirm_bar.clone(),
+        control_frame: control_frame.clone(),
+        timeout: Duration::from_secs(config.brain.confirm_timeout_secs.clamp(5, 300)),
+    };
+    if client_session.is_none() {
+        match ClientSession::connect(&client_cfg, &mut executor, &mut presenter, &confirmer).await {
+            Ok(session) => *client_session = Some(session),
+            Err(error) => {
+                trace.finish("error", &format!("Brain connection error: {error}"));
+                let message = format!("Brain connection error: {error}");
+                presenter.speech(&format!("Error: {error}"), SpeechKind::Info);
+                record_automation_result(app, automation.id, "failed", &message);
+                if let Some(overlay) = listening_overlay {
+                    if restore_paused {
+                        overlay.show_paused();
+                    } else {
+                        overlay.hide();
+                    }
+                }
+                drop(presenter);
+                return;
+            }
+        }
+    }
+    if config.appearance.control_frame && active_mode != Mode::DryRun {
+        if let Some(frame) = control_frame {
+            frame.show(ControlFrameState::Acting);
+        }
+    }
+    if let Some(watcher) = stop_watcher {
+        watcher.reset();
+    }
+    if config.appearance.listening_animation {
+        if let Some(overlay) = listening_overlay {
+            overlay.set_muted(app.state::<AppState>().is_muted());
+            overlay.set_partial("");
+            overlay.show_thinking();
+        }
+    }
+    state::append_audit(&format!(
+        "[automation] start #{} ({}): {}",
+        automation.id,
+        pilot_brain::automations::schedule_label(automation),
+        automation.instruction
+    ));
+
+    enum AutoFinished {
+        Stopped,
+        Outcome(Result<TaskOutcome, pilot_client::ClientError>),
+    }
+    let finished = if let Some(session) = client_session.as_mut() {
+        let mut task = Box::pin(session.run_text_with_followups(
+            &automation.instruction,
+            &client_cfg,
+            &mut executor,
+            &mut presenter,
+            &confirmer,
+            None,
+        ));
+        loop {
+            tokio::select! {
+                result = &mut task => break AutoFinished::Outcome(result),
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    let mut stop_now = stop_watcher
+                        .as_ref()
+                        .is_some_and(|watcher| watcher.stop_requested());
+                    {
+                        let state = app.state::<AppState>();
+                        if state.is_exiting()
+                            || state.stt_test_requested()
+                            || state.overlay_editor_active()
+                        {
+                            stop_now = true;
+                        }
+                    }
+                    if let Some(receiver) = overlay_actions.as_mut() {
+                        while let Ok(action) = receiver.try_recv() {
+                            match action {
+                                ListeningAction::Stop | ListeningAction::TogglePause => {
+                                    stop_now = true;
+                                }
+                                ListeningAction::ToggleMute => {
+                                    let muted = app.state::<AppState>().toggle_muted();
+                                    if let Some(overlay) = listening_overlay {
+                                        overlay.set_muted(muted);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if stop_now {
+                        break AutoFinished::Stopped;
+                    }
+                }
+            }
+        }
+    } else {
+        AutoFinished::Stopped
+    };
+
+    let (status, summary) = match finished {
+        AutoFinished::Stopped => {
+            trace.finish("stopped", "Stopped");
+            *client_session = None;
+            if let Some(bar) = confirm_bar {
+                bar.cancel();
+            }
+            executor.release_all();
+            presenter.speech("Stopped", SpeechKind::Info);
+            ("cancelled".to_string(), format!("Automatizace #{} zastavena.", automation.id))
+        }
+        AutoFinished::Outcome(Ok(outcome)) => {
+            let status_label = format!("{:?}", outcome.status).to_lowercase();
+            trace.finish(&status_label, &outcome.summary);
+            if outcome.status == TaskStatus::Cancelled {
+                *client_session = None;
+                presenter.speech("Stopped", SpeechKind::Info);
+            }
+            let status = match outcome.status {
+                TaskStatus::Done => "ok",
+                TaskStatus::Cancelled => "cancelled",
+                TaskStatus::Failed => "failed",
+                _ => "ok",
+            }
+            .to_string();
+            (status, outcome.summary)
+        }
+        AutoFinished::Outcome(Err(error)) => {
+            trace.finish("error", &error.to_string());
+            *client_session = None;
+            presenter.speech(&format!("Error: {error}"), SpeechKind::Info);
+            ("failed".to_string(), format!("Error: {error}"))
+        }
+    };
+    if let Some(frame) = control_frame {
+        frame.hide();
+    }
+    if let Some(bar) = confirm_bar {
+        bar.cancel();
+    }
+    if let Some(overlay) = listening_overlay {
+        if restore_paused {
+            overlay.show_paused();
+        } else {
+            overlay.hide();
+        }
+    }
+    record_automation_result(app, automation.id, &status, &summary);
+    drop(presenter);
+}
+
+fn record_automation_result(app: &AppHandle, id: u32, status: &str, summary: &str) {
+    let path = pilot_brain::automations::default_automations_path();
+    if let Ok(mut store) = pilot_brain::automations::AutomationStore::load_strict(&path) {
+        match store.mark_run(id, pilot_brain::automations::now_epoch(), status, summary) {
+            Ok(updated) => state::append_audit(&format!(
+                "[automation] #{} done status={} next_run_at={} summary={}",
+                updated.id, status, updated.next_run_at, summary
+            )),
+            Err(error) => state::append_audit(&format!(
+                "[automation] #{id} result could not be saved: {error}"
+            )),
+        }
+    }
+    let _ = app;
+}
+
 async fn voice_loop(app: AppHandle) {
     pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
@@ -1580,6 +1858,7 @@ async fn voice_loop(app: AppHandle) {
     let (overlay_drag_tx, mut overlay_drag_rx) =
         tokio::sync::mpsc::unbounded_channel::<OverlayDrag>();
     let mut last_overlay_appearance: Option<AppearanceConfig> = None;
+    let mut next_automation_check = Instant::now();
 
     // Arm the voice loop on startup only after consent was given (both
     // hands-free and push-to-talk; PTT waits for its hotkey in the active branch).
@@ -1731,6 +2010,35 @@ async fn voice_loop(app: AppHandle) {
             };
             // --- Authenticated HTTP MCP server (enabled + token saved) --------
             ensure_mcp_runtime(&app, &config, &brain_handle.url(), &mut mcp_runtime);
+
+            // --- Scheduled / recurring automations ----------------------------
+            if Instant::now() >= next_automation_check {
+                next_automation_check = Instant::now() + Duration::from_secs(1);
+                let path = pilot_brain::automations::default_automations_path();
+                let now = pilot_brain::automations::now_epoch();
+                if let Some(automation) =
+                    pilot_brain::automations::next_due_automation(&path, now)
+                {
+                    let restore_paused = paused_overlay && !active;
+                    run_scheduled_automation(
+                        &app,
+                        &config,
+                        brain_handle,
+                        &mut client_session,
+                        &listening_overlay,
+                        &mut overlay_actions,
+                        &control_frame,
+                        &confirm_bar,
+                        &chip,
+                        &stop_watcher,
+                        &automation,
+                        restore_paused,
+                    )
+                    .await;
+                    next_automation_check = Instant::now();
+                    continue 'outer;
+                }
+            }
         }
 
         // --- Settings → Appearance live overlay editor -------------------------
@@ -1926,6 +2234,7 @@ async fn voice_loop(app: AppHandle) {
                 overlay.hide();
             }
             transition(&app, STATUS_LISTENING, "Microphone muted");
+            let mut last_auto_probe = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let state = app.state::<AppState>();
@@ -1936,6 +2245,15 @@ async fn voice_loop(app: AppHandle) {
                     || state.generation() != generation
                 {
                     break;
+                }
+                if last_auto_probe.elapsed() >= Duration::from_secs(1) {
+                    last_auto_probe = Instant::now();
+                    let path = pilot_brain::automations::default_automations_path();
+                    let now = pilot_brain::automations::now_epoch();
+                    if pilot_brain::automations::next_due_automation(&path, now).is_some() {
+                        next_automation_check = Instant::now();
+                        break;
+                    }
                 }
                 let mut pause_here = false;
                 if let Some(receiver) = overlay_actions.as_mut() {
@@ -1985,6 +2303,7 @@ async fn voice_loop(app: AppHandle) {
                 }
             };
             let mut pressed = false;
+            let mut last_auto_probe = Instant::now();
             while !pressed {
                 tokio::select! {
                     event = receiver.recv() => {
@@ -2002,6 +2321,15 @@ async fn voice_loop(app: AppHandle) {
                             || state.overlay_editor_active()
                         {
                             break;
+                        }
+                        if last_auto_probe.elapsed() >= Duration::from_secs(1) {
+                            last_auto_probe = Instant::now();
+                            let path = pilot_brain::automations::default_automations_path();
+                            let now = pilot_brain::automations::now_epoch();
+                            if pilot_brain::automations::next_due_automation(&path, now).is_some() {
+                                next_automation_check = Instant::now();
+                                break;
+                            }
                         }
                     }
                 }
@@ -2050,6 +2378,7 @@ async fn voice_loop(app: AppHandle) {
         // while the user speaks and partial transcripts come back live.
         let mut live_stream: Option<DeepgramLive> = None;
         let mut live_sent_samples: usize = 0;
+        let mut last_auto_probe = Instant::now();
         if engine_ref.kind() == EngineKind::CloudStream {
             let stream_cfg = cloud_stream_config(&app, &config);
             match DeepgramLive::connect(&stream_cfg).await {
@@ -2146,6 +2475,19 @@ async fn voice_loop(app: AppHandle) {
             }
             if manual_stop {
                 break;
+            }
+
+            // Scheduled automations must not wait behind a 32 s silent listen
+            // loop; when nobody is speaking, wake the outer loop to run them.
+            if !speech_started && last_auto_probe.elapsed() >= Duration::from_secs(1) {
+                last_auto_probe = Instant::now();
+                let path = pilot_brain::automations::default_automations_path();
+                let now = pilot_brain::automations::now_epoch();
+                if pilot_brain::automations::next_due_automation(&path, now).is_some() {
+                    next_automation_check = Instant::now();
+                    manual_stop = true;
+                    break;
+                }
             }
 
             let snapshot = recorder.snapshot();
@@ -2278,32 +2620,58 @@ async fn voice_loop(app: AppHandle) {
             }
         };
         let mut transcribe_future = Box::pin(transcribe_future);
-        let result: Result<String, String> = loop {
+        let mut stop_transcribe = false;
+        let mut result: Option<Result<String, String>> = None;
+        loop {
             tokio::select! {
-                result = &mut transcribe_future => break result,
+                res = &mut transcribe_future => {
+                    result = Some(res);
+                    break;
+                }
                 _ = tokio::time::sleep(Duration::from_millis(80)) => {
                     if let Some(receiver) = overlay_actions.as_mut() {
                         while let Ok(action) = receiver.try_recv() {
-                            if matches!(action, ListeningAction::ToggleMute) {
-                                let muted = app.state::<AppState>().toggle_muted();
-                                if let Some(overlay) = &listening_overlay {
-                                    overlay.set_muted(muted);
-                                    if muted {
-                                        overlay.set_partial("");
+                            match action {
+                                ListeningAction::ToggleMute => {
+                                    let muted = app.state::<AppState>().toggle_muted();
+                                    if let Some(overlay) = &listening_overlay {
+                                        overlay.set_muted(muted);
+                                        if muted {
+                                            overlay.set_partial("");
+                                        }
                                     }
+                                    app.state::<AppState>().tracer().event(
+                                        "microphone_mute",
+                                        serde_json::json!({ "muted": muted, "phase": "transcribing" }),
+                                    );
                                 }
-                                app.state::<AppState>().tracer().event(
-                                    "microphone_mute",
-                                    serde_json::json!({ "muted": muted, "phase": "transcribing" }),
-                                );
+                                ListeningAction::Stop => {
+                                    stop_transcribe = true;
+                                }
+                                ListeningAction::TogglePause => {}
                             }
                         }
                     }
+                    if stop_transcribe {
+                        break;
+                    }
                 }
             }
-        };
+        }
         drop(transcribe_future);
-        let text = match result {
+        if stop_transcribe {
+            app.state::<AppState>().tracer().event(
+                "task_stop",
+                serde_json::json!({ "phase": "transcribing" }),
+            );
+            if config.appearance.listening_animation {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.show_listening();
+                }
+            }
+            continue 'outer;
+        }
+        let text = match result.unwrap_or_else(|| Err("stopped".to_string())) {
             Ok(text) => text.trim().to_string(),
             Err(error) => {
                 // A dead local worker must be rebuilt on the next cycle.

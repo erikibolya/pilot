@@ -11,7 +11,9 @@
 //! hold mouse [button]     release mouse [button]
 //! inspect X Y W H         say "short reply"                     done "summary"
 //! task add "..." | task activate ID | task done ID | note "..."
-//! remember ["topic"] "text"      forget ID
+//! remember "category" ["title"] "text" ["tag1, tag2"]      forget ID
+//! automation add "task" every N seconds|minutes|hours | daily HH:MM | once "YYYY-MM-DD HH:MM"
+//! automation pause ID | resume ID | remove ID
 //! open "..."              point X Y ["label"] | point #N ["label"]
 //! point "described target"   (pointer lane, phase 2)
 //! circle X Y R            arrow X1 Y1 X2 Y2    highlight X Y W H    clear
@@ -45,6 +47,17 @@ impl Button {
             Button::Middle => "middle",
         }
     }
+}
+
+/// Schedule of an automation created by the planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutomationSchedule {
+    /// Repeat every N seconds.
+    Every { seconds: u32 },
+    /// Every day at local `HH:MM`.
+    Daily { time: String },
+    /// Once at local `YYYY-MM-DD HH:MM`.
+    Once { at: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,14 +153,30 @@ pub enum Command {
     Note {
         text: String,
     },
-    /// Save a durable knowledge item ("topic" + text, or empty topic) into
-    /// Pilot's persistent memory.
+    /// Save/update a structured durable knowledge item in the local knowledge
+    /// database: category, optional title, text and comma-separated tags.
     Remember {
-        topic: String,
+        category: String,
+        title: String,
         text: String,
+        tags: Vec<String>,
     },
     /// Remove a durable knowledge item by its numeric ID.
     Forget {
+        id: u32,
+    },
+    /// Create a scheduled/recurring automation in Pilot.
+    AutomationAdd {
+        instruction: String,
+        schedule: AutomationSchedule,
+    },
+    AutomationPause {
+        id: u32,
+    },
+    AutomationResume {
+        id: u32,
+    },
+    AutomationRemove {
         id: u32,
     },
     Point {
@@ -216,7 +245,11 @@ impl Command {
             | Command::TaskDone { .. }
             | Command::Note { .. }
             | Command::Remember { .. }
-            | Command::Forget { .. } => CommandKind::Control,
+            | Command::Forget { .. }
+            | Command::AutomationAdd { .. }
+            | Command::AutomationPause { .. }
+            | Command::AutomationResume { .. }
+            | Command::AutomationRemove { .. } => CommandKind::Control,
         }
     }
 
@@ -451,27 +484,45 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
             Ok(Command::Note { text })
         }
         "remember" => {
-            let first = p.quoted()?;
-            if p.at_end() {
-                p.finish()?;
-                if first.trim().is_empty() {
-                    return Err(LineError::Invalid("remember potřebuje text".into()));
+            let mut args: Vec<String> = Vec::new();
+            while !p.at_end() {
+                if args.len() == 4 {
+                    return Err(LineError::Invalid(
+                        "remember bere nejvýš 4 řetězce (kategorie, titulek, text, tagy)".into(),
+                    ));
                 }
-                Ok(Command::Remember {
-                    topic: String::new(),
-                    text: first,
-                })
-            } else {
-                let text = p.quoted()?;
-                p.finish()?;
-                if text.trim().is_empty() {
-                    return Err(LineError::Invalid("remember potřebuje text".into()));
-                }
-                Ok(Command::Remember {
-                    topic: first.trim().to_string(),
-                    text,
-                })
+                args.push(p.quoted()?);
             }
+            p.finish()?;
+            if args.is_empty() {
+                return Err(LineError::Invalid("remember potřebuje text".into()));
+            }
+            let (category, title, text, tags) = match args.len() {
+                1 => (String::new(), String::new(), args[0].clone(), String::new()),
+                2 => (args[0].clone(), String::new(), args[1].clone(), String::new()),
+                3 => (args[0].clone(), args[1].clone(), args[2].clone(), String::new()),
+                _ => (
+                    args[0].clone(),
+                    args[1].clone(),
+                    args[2].clone(),
+                    args[3].clone(),
+                ),
+            };
+            if text.trim().is_empty() {
+                return Err(LineError::Invalid("remember potřebuje text".into()));
+            }
+            let tags = tags
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string)
+                .collect();
+            Ok(Command::Remember {
+                category: category.trim().to_string(),
+                title: title.trim().to_string(),
+                text,
+                tags,
+            })
         }
         "forget" => {
             let word = p.word("ID")?;
@@ -483,6 +534,79 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
                 return Err(LineError::Invalid("ID znalosti musí být kladné".into()));
             }
             Ok(Command::Forget { id })
+        }
+        "automation" => {
+            let action = p.word("add|pause|resume|remove")?.to_ascii_lowercase();
+            match action.as_str() {
+                "add" => {
+                    let instruction = p.quoted()?;
+                    if instruction.trim().is_empty() {
+                        return Err(LineError::Invalid(
+                            "automation add potřebuje zadání úkolu".into(),
+                        ));
+                    }
+                    let kind = p.word("every|daily|once")?.to_ascii_lowercase();
+                    let schedule = match kind.as_str() {
+                        "every" => {
+                            let amount = p.int("počet")?;
+                            if amount <= 0 {
+                                return Err(LineError::Invalid(
+                                    "interval musí být kladný".into(),
+                                ));
+                            }
+                            let unit = p.word("seconds|minutes|hours")?.to_ascii_lowercase();
+                            let multiplier: u32 = match unit.as_str() {
+                                "seconds" | "second" => 1,
+                                "minutes" | "minute" => 60,
+                                "hours" | "hour" => 3600,
+                                other => {
+                                    return Err(LineError::Invalid(format!(
+                                        "neznámá jednotka intervalu: {other}"
+                                    )))
+                                }
+                            };
+                            let seconds = (amount as u32)
+                                .checked_mul(multiplier)
+                                .ok_or_else(|| LineError::Invalid("interval je příliš dlouhý".into()))?;
+                            AutomationSchedule::Every { seconds }
+                        }
+                        "daily" => {
+                            let time = p.word("HH:MM")?.to_string();
+                            AutomationSchedule::Daily { time }
+                        }
+                        "once" => {
+                            let at = p.quoted()?;
+                            AutomationSchedule::Once { at }
+                        }
+                        other => {
+                            return Err(LineError::Invalid(format!(
+                                "neznámý typ plánu: {other}"
+                            )))
+                        }
+                    };
+                    p.finish()?;
+                    Ok(Command::AutomationAdd {
+                        instruction,
+                        schedule,
+                    })
+                }
+                "pause" | "resume" | "remove" => {
+                    let word = p.word("ID")?;
+                    p.finish()?;
+                    let id: u32 = word
+                        .parse()
+                        .map_err(|_| LineError::ExpectedNumber(word.to_string()))?;
+                    if id == 0 {
+                        return Err(LineError::Invalid("ID automatizace musí být kladné".into()));
+                    }
+                    Ok(match action.as_str() {
+                        "pause" => Command::AutomationPause { id },
+                        "resume" => Command::AutomationResume { id },
+                        _ => Command::AutomationRemove { id },
+                    })
+                }
+                other => Err(LineError::Invalid(format!("automation {other}"))),
+            }
         }
         "task" => {
             let action = p.word("add|activate|done")?;
@@ -735,14 +859,64 @@ impl fmt::Display for Command {
             Command::TaskActivate { id } => write!(f, "task activate {id}"),
             Command::TaskDone { id } => write!(f, "task done {id}"),
             Command::Note { text } => write!(f, "note \"{}\"", escape(text)),
-            Command::Remember { topic, text } => {
-                if topic.is_empty() {
+            Command::Remember {
+                category,
+                title,
+                text,
+                tags,
+            } => {
+                if category.is_empty() && title.is_empty() && tags.is_empty() {
                     write!(f, "remember \"{}\"", escape(text))
+                } else if title.is_empty() && tags.is_empty() {
+                    write!(f, "remember \"{}\" \"{}\"", escape(category), escape(text))
+                } else if tags.is_empty() {
+                    write!(
+                        f,
+                        "remember \"{}\" \"{}\" \"{}\"",
+                        escape(category),
+                        escape(title),
+                        escape(text)
+                    )
                 } else {
-                    write!(f, "remember \"{}\" \"{}\"", escape(topic), escape(text))
+                    write!(
+                        f,
+                        "remember \"{}\" \"{}\" \"{}\" \"{}\"",
+                        escape(category),
+                        escape(title),
+                        escape(text),
+                        escape(&tags.join(", "))
+                    )
                 }
             }
             Command::Forget { id } => write!(f, "forget {id}"),
+            Command::AutomationAdd {
+                instruction,
+                schedule,
+            } => {
+                match schedule {
+                    AutomationSchedule::Every { seconds } => write!(
+                        f,
+                        "automation add \"{}\" every {} seconds",
+                        escape(instruction),
+                        seconds
+                    ),
+                    AutomationSchedule::Daily { time } => write!(
+                        f,
+                        "automation add \"{}\" daily {}",
+                        escape(instruction),
+                        time
+                    ),
+                    AutomationSchedule::Once { at } => write!(
+                        f,
+                        "automation add \"{}\" once \"{}\"",
+                        escape(instruction),
+                        escape(at)
+                    ),
+                }
+            }
+            Command::AutomationPause { id } => write!(f, "automation pause {id}"),
+            Command::AutomationResume { id } => write!(f, "automation resume {id}"),
+            Command::AutomationRemove { id } => write!(f, "automation remove {id}"),
             Command::Point { target, label } => {
                 match target {
                     PointTarget::PointerLane(text) => write!(f, "point \"{}\"", escape(text))?,
@@ -939,17 +1113,30 @@ mod tests {
             }
         );
         assert_eq!(
+            line("remember \"apps/messenger\" \"Existující tab\" \"Používej facebook.com/messages\" \"messenger, chat\""),
+            Command::Remember {
+                category: "apps/messenger".into(),
+                title: "Existující tab".into(),
+                text: "Používej facebook.com/messages".into(),
+                tags: vec!["messenger".into(), "chat".into()]
+            }
+        );
+        assert_eq!(
             line("remember \"Messenger\" \"Používej existující tab facebook.com/messages\""),
             Command::Remember {
-                topic: "Messenger".into(),
-                text: "Používej existující tab facebook.com/messages".into()
+                category: "Messenger".into(),
+                title: String::new(),
+                text: "Používej existující tab facebook.com/messages".into(),
+                tags: Vec::new()
             }
         );
         assert_eq!(
             line("remember \"Uživatel se jmenuje Erik\""),
             Command::Remember {
-                topic: String::new(),
-                text: "Uživatel se jmenuje Erik".into()
+                category: String::new(),
+                title: String::new(),
+                text: "Uživatel se jmenuje Erik".into(),
+                tags: Vec::new()
             }
         );
         assert_eq!(line("forget 4"), Command::Forget { id: 4 });
@@ -958,8 +1145,38 @@ mod tests {
             "remember \"Messenger\" \"Používej existující tab\""
         );
         assert!(parse_line("remember \"\"").is_err());
+        assert!(parse_line("remember \"a\" \"b\" \"c\" \"d\" \"e\"").is_err());
         assert!(parse_line("forget 0").is_err());
         assert!(parse_line("forget abc").is_err());
+
+        assert_eq!(
+            line("automation add \"Zkontroluj zprávy\" every 5 minutes"),
+            Command::AutomationAdd {
+                instruction: "Zkontroluj zprávy".into(),
+                schedule: AutomationSchedule::Every { seconds: 300 }
+            }
+        );
+        assert_eq!(
+            line("automation add \"Ranní kontrola\" daily 08:30"),
+            Command::AutomationAdd {
+                instruction: "Ranní kontrola".into(),
+                schedule: AutomationSchedule::Daily { time: "08:30".into() }
+            }
+        );
+        assert_eq!(
+            line("automation add \"Připomeň schůzku\" once \"2026-12-19 09:00\""),
+            Command::AutomationAdd {
+                instruction: "Připomeň schůzku".into(),
+                schedule: AutomationSchedule::Once { at: "2026-12-19 09:00".into() }
+            }
+        );
+        assert_eq!(line("automation pause 3"), Command::AutomationPause { id: 3 });
+        assert_eq!(line("automation resume 3"), Command::AutomationResume { id: 3 });
+        assert_eq!(line("automation remove 3"), Command::AutomationRemove { id: 3 });
+        assert!(parse_line("automation add \"x\" every 0 minutes").is_err());
+        assert!(parse_line("automation add \"x\" every 5 weeks").is_err());
+        assert!(parse_line("automation remove 0").is_err());
+        assert!(parse_line("automation add \"\" every 5 minutes").is_err());
         assert_eq!(
             line("open \"notepad\""),
             Command::Open {

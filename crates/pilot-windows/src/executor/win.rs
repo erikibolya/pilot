@@ -354,8 +354,12 @@ fn execute_control(command: &Command, raw_line: &str, tag: &str) -> Result<Strin
         | Command::TaskDone { .. }
         | Command::Note { .. }
         | Command::Remember { .. }
-        | Command::Forget { .. } => {
-            // Task list and knowledge state live in the brain.
+        | Command::Forget { .. }
+        | Command::AutomationAdd { .. }
+        | Command::AutomationPause { .. }
+        | Command::AutomationResume { .. }
+        | Command::AutomationRemove { .. } => {
+            // Task list, knowledge and automations live in the brain.
         }
         _ => {}
     }

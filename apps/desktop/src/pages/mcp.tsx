@@ -40,6 +40,10 @@ const MCP_TOOLS = [
   "pilot_tasks",
   "pilot_stop",
   "pilot_health",
+  "pilot_knowledge_search",
+  "pilot_knowledge_add",
+  "pilot_knowledge_delete",
+  "pilot_knowledge_categories",
 ] as const;
 
 function generateToken(): string {

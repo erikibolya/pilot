@@ -9,12 +9,14 @@ description = "Pilot brain: WebSocket server, planner providers, prompt, turn or
 [dependencies]
 axum.workspace = true
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util.workspace = true
 pilot-core = { path = "../pilot-core" }
 pilot-gate = { path = "../pilot-gate" }
 pilot-lines = { path = "../pilot-lines" }
 pilot-protocol = { path = "../pilot-protocol" }
 reqwest.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

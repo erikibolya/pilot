@@ -706,6 +706,10 @@ impl ClientSession {
                                         | pilot_lines::Command::Note { .. }
                                         | pilot_lines::Command::Remember { .. }
                                         | pilot_lines::Command::Forget { .. }
+                                        | pilot_lines::Command::AutomationAdd { .. }
+                                        | pilot_lines::Command::AutomationPause { .. }
+                                        | pilot_lines::Command::AutomationResume { .. }
+                                        | pilot_lines::Command::AutomationRemove { .. }
                                         | pilot_lines::Command::Clear
                                 );
                                 match executor.execute(&command, &line.line) {

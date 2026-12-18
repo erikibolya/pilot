@@ -788,14 +788,30 @@ pub fn describe(command: &Command, ctx: &GateContext<'_>) -> String {
         Command::TaskActivate { id } => format!("aktivovat úkol {id}"),
         Command::TaskDone { id } => format!("označit úkol {id} jako hotový"),
         Command::Note { text } => format!("poznámka „{}“", truncate(text, 60)),
-        Command::Remember { topic, text } => {
-            if topic.is_empty() {
+        Command::Remember {
+            category,
+            title,
+            text,
+            ..
+        } => {
+            let label = if !title.is_empty() {
+                format!("{} / {}", truncate(category, 24), truncate(title, 30))
+            } else {
+                truncate(category, 40)
+            };
+            if label.trim().is_empty() {
                 format!("zapamatovat „{}“", truncate(text, 60))
             } else {
-                format!("zapamatovat [{}] „{}“", truncate(topic, 30), truncate(text, 60))
+                format!("zapamatovat [{}] „{}“", label, truncate(text, 60))
             }
         }
         Command::Forget { id } => format!("zapomenout znalost #{id}"),
+        Command::AutomationAdd { instruction, .. } => {
+            format!("naplánovat automatizaci „{}“", truncate(instruction, 60))
+        }
+        Command::AutomationPause { id } => format!("pozastavit automatizaci #{id}"),
+        Command::AutomationResume { id } => format!("obnovit automatizaci #{id}"),
+        Command::AutomationRemove { id } => format!("smazat automatizaci #{id}"),
         Command::Point { target, label } => {
             let where_ = match target {
                 PointTarget::Element(index) => format!("na prvek {}", element(*index)),

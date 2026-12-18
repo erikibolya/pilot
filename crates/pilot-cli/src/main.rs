@@ -455,6 +455,7 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_drive,
                 language,
                 run_timeout: Duration::from_secs(seconds.clamp(5, 3600)),
+                knowledge_db_path: Some(pilot_brain::knowledge::default_knowledge_path()),
             };
             pilot_mcp::serve_stdio(cfg)
                 .await

@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.11";
+export const APP_VERSION = "0.2.12";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -247,11 +247,43 @@ export interface AppInfo {
   platform: string;
 }
 
-/** One durable knowledge item saved by Pilot (`remember`) or the user. */
+/** One structured durable knowledge item saved by Pilot or the user. */
 export interface KnowledgeEntry {
   id: number;
-  topic: string;
+  category: string;
+  title: string;
   text: string;
+  tags: string[];
+}
+
+/** Category name with the number of knowledge entries in it. */
+export interface KnowledgeCategory {
+  name: string;
+  count: number;
+}
+
+/** Scheduled or recurring task managed by Pilot itself. */
+export interface Automation {
+  id: number;
+  name: string;
+  instruction: string;
+  schedule_kind: "interval" | "daily" | "once" | string;
+  interval_seconds: number;
+  time_of_day: string;
+  next_run_at: number;
+  last_run_at: number | null;
+  last_status: string;
+  last_summary: string;
+  enabled: boolean;
+  created_at: number;
+}
+
+export interface NewAutomation {
+  instruction: string;
+  scheduleKind: "interval" | "daily" | "once";
+  intervalMinutes?: number;
+  timeOfDay?: string;
+  runAt?: string;
 }
 
 /** Secret store keys used by the Settings UI. */

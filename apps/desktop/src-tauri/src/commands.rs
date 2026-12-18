@@ -88,21 +88,39 @@ fn open_knowledge_store() -> Result<pilot_brain::knowledge::KnowledgeStore, Stri
     pilot_brain::knowledge::KnowledgeStore::load_strict(&path)
 }
 
-/// Returns all durable knowledge items Pilot has saved.
+/// Returns all durable structured knowledge items Pilot has saved.
 #[tauri::command]
 pub fn get_knowledge() -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
-    Ok(open_knowledge_store()?.entries().to_vec())
+    open_knowledge_store()?.entries()
 }
 
-/// Adds a manual knowledge item from Settings and returns the full list.
+/// Full-text search with optional category filter (empty query lists recent).
+#[tauri::command]
+pub fn search_knowledge(
+    query: String,
+    category: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
+    open_knowledge_store()?.search(&query, category.as_deref(), limit.unwrap_or(100) as usize)
+}
+
+/// Category names with entry counts.
+#[tauri::command]
+pub fn get_knowledge_categories() -> Result<Vec<pilot_brain::knowledge::KnowledgeCategory>, String> {
+    open_knowledge_store()?.categories()
+}
+
+/// Adds or updates a manual structured knowledge item and returns the list.
 #[tauri::command]
 pub fn add_knowledge_entry(
-    topic: String,
+    category: String,
+    title: String,
     text: String,
+    tags: Vec<String>,
 ) -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
     let mut store = open_knowledge_store()?;
-    store.remember(&topic, &text)?;
-    Ok(store.entries().to_vec())
+    store.add(&category, &title, &text, &tags)?;
+    store.entries()
 }
 
 /// Removes one knowledge item by ID and returns the remaining list.
@@ -112,7 +130,7 @@ pub fn delete_knowledge_entry(
 ) -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
     let mut store = open_knowledge_store()?;
     store.forget(id)?;
-    Ok(store.entries().to_vec())
+    store.entries()
 }
 
 /// Removes all knowledge items and returns the empty list.
@@ -120,7 +138,91 @@ pub fn delete_knowledge_entry(
 pub fn clear_knowledge() -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
     let mut store = open_knowledge_store()?;
     store.clear()?;
-    Ok(store.entries().to_vec())
+    store.entries()
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled / recurring automations
+// ---------------------------------------------------------------------------
+
+fn open_automation_store() -> Result<pilot_brain::automations::AutomationStore, String> {
+    let path = pilot_brain::automations::default_automations_path();
+    pilot_brain::automations::AutomationStore::load_strict(&path)
+}
+
+/// Returns all scheduled/recurring automations.
+#[tauri::command]
+pub fn get_automations() -> Result<Vec<pilot_brain::automations::Automation>, String> {
+    open_automation_store()?.entries()
+}
+
+/// Creates a new automation from the Settings UI and returns all entries.
+#[tauri::command]
+pub fn add_automation(
+    instruction: String,
+    schedule_kind: String,
+    interval_minutes: Option<u32>,
+    time_of_day: Option<String>,
+    run_at: Option<String>,
+) -> Result<Vec<pilot_brain::automations::Automation>, String> {
+    use pilot_brain::automations::ScheduleSpec;
+    let spec = match schedule_kind.trim().to_ascii_lowercase().as_str() {
+        "interval" | "every" => {
+            let minutes = interval_minutes.unwrap_or(0);
+            if minutes == 0 {
+                return Err("Zadejte počet minut intervalu (alespoň 1).".to_string());
+            }
+            ScheduleSpec::Every {
+                seconds: minutes.saturating_mul(60),
+            }
+        }
+        "daily" => {
+            let time = time_of_day.unwrap_or_default();
+            if time.trim().is_empty() {
+                return Err("Zadejte čas ve formátu HH:MM.".to_string());
+            }
+            ScheduleSpec::Daily { time_of_day: time }
+        }
+        "once" => {
+            let at = run_at.unwrap_or_default();
+            if at.trim().is_empty() {
+                return Err("Zadejte datum a čas jednorázové automatizace.".to_string());
+            }
+            ScheduleSpec::Once { at }
+        }
+        other => return Err(format!("Neznámý typ plánu: {other}")),
+    };
+    let mut store = open_automation_store()?;
+    store.add("", &instruction, &spec, pilot_brain::automations::now_epoch())?;
+    store.entries()
+}
+
+#[tauri::command]
+pub fn set_automation_enabled(
+    id: u32,
+    enabled: bool,
+) -> Result<Vec<pilot_brain::automations::Automation>, String> {
+    let mut store = open_automation_store()?;
+    store.set_enabled(id, enabled)?;
+    store.entries()
+}
+
+#[tauri::command]
+pub fn delete_automation(
+    id: u32,
+) -> Result<Vec<pilot_brain::automations::Automation>, String> {
+    let mut store = open_automation_store()?;
+    store.remove(id)?;
+    store.entries()
+}
+
+#[tauri::command]
+pub fn run_automation_now(
+    id: u32,
+) -> Result<Vec<pilot_brain::automations::Automation>, String> {
+    let mut store = open_automation_store()?;
+    store.trigger_now(id)?;
+    store.entries()
 }
 
 // ---------------------------------------------------------------------------

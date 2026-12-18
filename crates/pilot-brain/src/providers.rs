@@ -434,11 +434,11 @@ impl OpenCodePlanner {
             url: url.trim_end_matches('/').to_string(),
             password_file,
             client,
-            vision_timeout: Duration::from_secs(60),
+            vision_timeout: Duration::from_secs(90),
         }
     }
 
-    /// Override how long vision turns wait for the model's reply (default 60 s).
+    /// Override how long vision turns wait for the model's reply (default 90 s).
     pub fn with_vision_timeout(mut self, timeout: Duration) -> Self {
         self.vision_timeout = timeout;
         self
@@ -1417,6 +1417,9 @@ mod tests {
             app_notes: Vec::new(),
             user_followups: Vec::new(),
             knowledge: Vec::new(),
+            knowledge_total: 0,
+            knowledge_categories: Vec::new(),
+            automations_summary: String::new(),
         }
     }
 

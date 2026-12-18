@@ -2,6 +2,7 @@ import {
   BookOpen,
   BrainCircuit,
   Bug,
+  CalendarClock,
   Info,
   Mic,
   Palette,
@@ -23,6 +24,7 @@ export type SectionId =
   | "voice"
   | "brain"
   | "memory"
+  | "automations"
   | "mcp"
   | "autonomy"
   | "appearance"
@@ -34,6 +36,7 @@ export const SECTION_IDS: SectionId[] = [
   "voice",
   "brain",
   "memory",
+  "automations",
   "mcp",
   "autonomy",
   "appearance",
@@ -55,6 +58,7 @@ const NAV_GROUPS: { labelKey: TranslationKey; items: NavItem[] }[] = [
       { id: "voice", icon: Mic, labelKey: "nav.voice" },
       { id: "brain", icon: BrainCircuit, labelKey: "nav.brain" },
       { id: "memory", icon: BookOpen, labelKey: "nav.memory" },
+      { id: "automations", icon: CalendarClock, labelKey: "nav.automations" },
       { id: "mcp", icon: Plug, labelKey: "nav.mcp" },
     ],
   },

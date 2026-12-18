@@ -66,14 +66,30 @@ fn clean_line(raw: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- planner
 
-/// One durable knowledge/memory item learned across sessions (user facts,
-/// computer details, app workflows). Stored in `knowledge.json`.
+/// One durable structured knowledge/memory item learned across sessions (user
+/// facts, computer details, app workflows). Stored in the local SQLite
+/// knowledge database with full-text search.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KnowledgeEntry {
     pub id: u32,
+    /// Category slug such as `user`, `computer`, `apps/messenger`, `workflow`,
+    /// `preferences` or `general`.
     #[serde(default)]
-    pub topic: String,
+    pub category: String,
+    /// Short human-readable title (optional).
+    #[serde(default)]
+    pub title: String,
     pub text: String,
+    /// Free-form searchable tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Category summary (name + number of knowledge entries).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KnowledgeCategory {
+    pub name: String,
+    pub count: u32,
 }
 
 /// What the planner is asked to do.
@@ -98,8 +114,15 @@ pub struct PlanRequest {
     /// The planner decides whether each is extra information for the task or
     /// an instruction to interrupt it and do something else.
     pub user_followups: Vec<String>,
-    /// Durable knowledge saved by the user or by Pilot in earlier tasks.
+    /// Durable knowledge entries relevant to this task, retrieved from the
+    /// local knowledge database.
     pub knowledge: Vec<KnowledgeEntry>,
+    /// Total number of entries in the knowledge database.
+    pub knowledge_total: usize,
+    /// Category summary of the whole knowledge database.
+    pub knowledge_categories: Vec<KnowledgeCategory>,
+    /// Rendered list of existing scheduled/recurring automations.
+    pub automations_summary: String,
 }
 
 #[derive(Debug, Clone, Error)]

@@ -8,7 +8,8 @@
 //! round control buttons, so the user can mute the microphone, pause or stop
 //! without opening the app. The listening and paused states show three buttons
 //! (Mute, Pause/Play and Stop); the working states (Transcribing, Thinking,
-//! Acting) keep the Mute button in the pill's right control slot. On other
+//! Acting) show Mute and Stop so a running task can always be interrupted
+//! from the overlay. On other
 //! platforms it is a stub. In unit-test builds a test double backed by real
 //! `tokio::sync::mpsc` channels is selected so `cargo test` never creates
 //! desktop windows; the pure helpers below are always compiled and tested.
@@ -356,10 +357,9 @@ impl ListeningControl {
 /// Rectangles of the pill control buttons, relative to the overlay window,
 /// ordered left to right. The listening and paused modes show three buttons
 /// (`[Mute, TogglePause, Stop]`); the working modes (Transcribing, Thinking,
-/// Acting) keep only `Mute`, placed in the pill's right control slot (where
-/// `Stop` sits in the listening/paused modes). The buttons are round, 34
-/// logical px in diameter, vertically centred inside the pill and anchored to
-/// its right edge.
+/// Acting) show two (`[Mute, Stop]`) so a running task can be interrupted from
+/// the overlay. The buttons are round, 34 logical px in diameter, vertically
+/// centred inside the pill and anchored to its right edge.
 #[allow(dead_code)]
 pub(crate) fn listening_controls(
     layout: &ListeningLayout,
@@ -381,9 +381,6 @@ pub(crate) fn listening_controls(
         right: stop_right,
         bottom,
     };
-    if !mode.has_controls() {
-        return vec![(ListeningControl::Mute, stop)];
-    }
     let toggle_right = stop_left - gap;
     let toggle_left = toggle_right - size;
     let toggle = ListeningRect {
@@ -400,11 +397,17 @@ pub(crate) fn listening_controls(
         right: mute_right,
         bottom,
     };
-    vec![
-        (ListeningControl::Mute, mute),
-        (ListeningControl::TogglePause, toggle),
-        (ListeningControl::Stop, stop),
-    ]
+    if mode.has_controls() {
+        vec![
+            (ListeningControl::Mute, mute),
+            (ListeningControl::TogglePause, toggle),
+            (ListeningControl::Stop, stop),
+        ]
+    } else {
+        // Working modes: Mute sits in the middle slot and Stop stays in the
+        // right slot so the user can interrupt Transcribing/Thinking/Acting.
+        vec![(ListeningControl::Mute, toggle), (ListeningControl::Stop, stop)]
+    }
 }
 
 /// Hit-test a point in window-local pixels against the visible control
@@ -804,28 +807,35 @@ mod tests {
                 "control {control:?} must accept clicks"
             );
         }
-        // Working mode (Thinking) exposes only Mute in the Stop slot: the old
-        // Pause/Stop coordinates are click-through except that slot.
+        // Working mode (Thinking) exposes Mute (middle slot) and Stop (right
+        // slot): both interactive, everything else click-through.
         let thinking = ListeningMode::Thinking;
         let thinking_controls = listening_controls(&layout, 1.0, thinking);
-        assert_eq!(thinking_controls.len(), 1);
+        assert_eq!(thinking_controls.len(), 2);
         let (mute_control, mute_rect) = thinking_controls[0];
+        let (stop_control, stop_rect) = thinking_controls[1];
         assert_eq!(mute_control, ListeningControl::Mute);
+        assert_eq!(stop_control, ListeningControl::Stop);
         let toggle = controls[1].1;
+        assert_eq!(mute_rect, toggle, "working Mute reuses the middle slot");
+        for rect in [mute_rect, stop_rect] {
+            assert!(!listening_wants_click_through(
+                true,
+                false,
+                false,
+                screen(rect.left + 2, rect.top + 2),
+                &layout,
+                1.0,
+                thinking
+            ));
+        }
+        // The old left Mute slot is click-through in working modes.
+        let old_mute = controls[0].1;
         assert!(listening_wants_click_through(
             true,
             false,
             false,
-            screen(toggle.left + 2, toggle.top + 2),
-            &layout,
-            1.0,
-            thinking
-        ));
-        assert!(!listening_wants_click_through(
-            true,
-            false,
-            false,
-            screen(mute_rect.left + 2, mute_rect.top + 2),
+            screen(old_mute.left + 2, old_mute.top + 2),
             &layout,
             1.0,
             thinking
@@ -998,34 +1008,45 @@ mod tests {
             None
         );
 
-        // Working modes keep only the mute button, placed in the stop slot;
-        // pause/stop are not exposed there.
+        // Working modes expose Mute (middle slot) + Stop (right slot) so a
+        // running task can be interrupted from the overlay; Pause is hidden.
         for working in [
             ListeningMode::Transcribing,
             ListeningMode::Thinking,
             ListeningMode::Acting,
         ] {
             let list = listening_controls(&layout, 1.0, working);
-            assert_eq!(list.len(), 1);
-            let (control, rect) = list[0];
-            assert_eq!(control, ListeningControl::Mute);
-            assert_eq!(rect, stop, "mute reuses the stop slot in working modes");
-            assert_eq!(rect.right, pill_right - LISTENING_BUTTON_MARGIN);
-            let cx = rect.left + rect.width() / 2;
-            let cy = rect.top + rect.height() / 2;
+            assert_eq!(list.len(), 2);
+            let (mute_control, mute_rect) = list[0];
+            let (stop_control, stop_rect) = list[1];
+            assert_eq!(mute_control, ListeningControl::Mute);
+            assert_eq!(stop_control, ListeningControl::Stop);
+            assert_eq!(mute_rect, toggle, "working Mute uses the middle slot");
+            assert_eq!(stop_rect, stop, "Stop stays in the right slot");
+            assert_eq!(stop_rect.right, pill_right - LISTENING_BUTTON_MARGIN);
+            for (control, rect) in &list {
+                let cx = rect.left + rect.width() / 2;
+                let cy = rect.top + rect.height() / 2;
+                assert_eq!(
+                    hit_listening_control(&layout, 1.0, working, cx, cy),
+                    Some(*control)
+                );
+                assert_eq!(
+                    hit_listening_control(&layout, 1.0, working, rect.left, rect.top),
+                    Some(*control)
+                );
+            }
+            // The old free Mute slot on the left is not interactive, and the
+            // middle slot does not expose Pause while working.
+            let mcx = mute.left + mute.width() / 2;
+            let mcy = mute.top + mute.height() / 2;
             assert_eq!(
-                hit_listening_control(&layout, 1.0, working, cx, cy),
-                Some(ListeningControl::Mute)
-            );
-            assert_eq!(
-                hit_listening_control(&layout, 1.0, working, rect.left, rect.top),
-                Some(ListeningControl::Mute)
-            );
-            let tcx = toggle.left + toggle.width() / 2;
-            let tcy = toggle.top + toggle.height() / 2;
-            assert_eq!(
-                hit_listening_control(&layout, 1.0, working, tcx, tcy),
+                hit_listening_control(&layout, 1.0, working, mcx, mcy),
                 None
+            );
+            assert_eq!(
+                hit_listening_control(&layout, 1.0, working, toggle.left + 2, toggle.top + 2),
+                Some(ListeningControl::Mute)
             );
         }
 
@@ -1058,19 +1079,22 @@ mod tests {
                 Some(expected)
             );
         }
-        // Working mode at 150 %: the single mute button stays clickable in the
-        // right control slot.
+        // Working mode at 150 %: Mute (middle) and Stop (right) stay clickable.
         let scaled_working =
             listening_controls(&scaled_layout, 1.5, ListeningMode::Thinking);
-        assert_eq!(scaled_working.len(), 1);
+        assert_eq!(scaled_working.len(), 2);
         assert_eq!(scaled_working[0].0, ListeningControl::Mute);
-        assert_eq!(scaled_working[0].1, scaled_stop);
-        let wcx = scaled_working[0].1.left + scaled_working[0].1.width() / 2;
-        let wcy = scaled_working[0].1.top + scaled_working[0].1.height() / 2;
-        assert_eq!(
-            hit_listening_control(&scaled_layout, 1.5, ListeningMode::Acting, wcx, wcy),
-            Some(ListeningControl::Mute)
-        );
+        assert_eq!(scaled_working[0].1, scaled_toggle);
+        assert_eq!(scaled_working[1].0, ListeningControl::Stop);
+        assert_eq!(scaled_working[1].1, scaled_stop);
+        for (control, rect) in &scaled_working {
+            let wcx = rect.left + rect.width() / 2;
+            let wcy = rect.top + rect.height() / 2;
+            assert_eq!(
+                hit_listening_control(&scaled_layout, 1.5, ListeningMode::Acting, wcx, wcy),
+                Some(*control)
+            );
+        }
 
         // An invalid scale falls back to 1.0, matching `listening_layout`.
         assert_eq!(
@@ -1113,7 +1137,8 @@ mod tests {
         assert!(overlay.click_control(ListeningControl::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
 
-        // Transcribing / thinking / acting keep only the mute button clickable.
+        // Transcribing / thinking / acting expose Mute and Stop (interrupt the
+        // running task) but keep Pause hidden.
         for show in [
             ListeningOverlay::show_transcribing as fn(&ListeningOverlay),
             ListeningOverlay::show_thinking,
@@ -1122,8 +1147,9 @@ mod tests {
             show(&overlay);
             assert!(overlay.click_control(ListeningControl::Mute));
             assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
+            assert!(overlay.click_control(ListeningControl::Stop));
+            assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
             assert!(!overlay.click_control(ListeningControl::TogglePause));
-            assert!(!overlay.click_control(ListeningControl::Stop));
             assert!(rx.try_recv().is_err());
         }
 

@@ -19,7 +19,10 @@ import {
   isValidSecretKey,
   type AppearanceConfig,
   type AppInfo,
+  type Automation,
+  type NewAutomation,
   type DebugTraceInfo,
+  type KnowledgeCategory,
   type KnowledgeEntry,
   type OverlayLayoutConfig,
   type PilotConfig,
@@ -61,9 +64,21 @@ export interface PilotBackend {
   listMicrophones(): Promise<string[]>;
   getAppInfo(): Promise<AppInfo>;
   getKnowledge(): Promise<KnowledgeEntry[]>;
-  addKnowledgeEntry(topic: string, text: string): Promise<KnowledgeEntry[]>;
+  searchKnowledge(query: string, category: string | null, limit?: number): Promise<KnowledgeEntry[]>;
+  getKnowledgeCategories(): Promise<KnowledgeCategory[]>;
+  addKnowledgeEntry(
+    category: string,
+    title: string,
+    text: string,
+    tags: string[],
+  ): Promise<KnowledgeEntry[]>;
   deleteKnowledgeEntry(id: number): Promise<KnowledgeEntry[]>;
   clearKnowledge(): Promise<KnowledgeEntry[]>;
+  getAutomations(): Promise<Automation[]>;
+  addAutomation(input: NewAutomation): Promise<Automation[]>;
+  setAutomationEnabled(id: number, enabled: boolean): Promise<Automation[]>;
+  deleteAutomation(id: number): Promise<Automation[]>;
+  runAutomationNow(id: number): Promise<Automation[]>;
   openConfigFolder(): Promise<void>;
   openUrl(url: string): Promise<void>;
   diagnostics(): Promise<string[]>;
@@ -159,8 +174,34 @@ export class TauriBackend implements PilotBackend {
     return invoke<KnowledgeEntry[]>("get_knowledge");
   }
 
-  addKnowledgeEntry(topic: string, text: string): Promise<KnowledgeEntry[]> {
-    return invoke<KnowledgeEntry[]>("add_knowledge_entry", { topic, text });
+  searchKnowledge(
+    query: string,
+    category: string | null,
+    limit?: number,
+  ): Promise<KnowledgeEntry[]> {
+    return invoke<KnowledgeEntry[]>("search_knowledge", {
+      query,
+      category,
+      limit: limit ?? null,
+    });
+  }
+
+  getKnowledgeCategories(): Promise<KnowledgeCategory[]> {
+    return invoke<KnowledgeCategory[]>("get_knowledge_categories");
+  }
+
+  addKnowledgeEntry(
+    category: string,
+    title: string,
+    text: string,
+    tags: string[],
+  ): Promise<KnowledgeEntry[]> {
+    return invoke<KnowledgeEntry[]>("add_knowledge_entry", {
+      category,
+      title,
+      text,
+      tags,
+    });
   }
 
   deleteKnowledgeEntry(id: number): Promise<KnowledgeEntry[]> {
@@ -169,6 +210,32 @@ export class TauriBackend implements PilotBackend {
 
   clearKnowledge(): Promise<KnowledgeEntry[]> {
     return invoke<KnowledgeEntry[]>("clear_knowledge");
+  }
+
+  getAutomations(): Promise<Automation[]> {
+    return invoke<Automation[]>("get_automations");
+  }
+
+  addAutomation(input: NewAutomation): Promise<Automation[]> {
+    return invoke<Automation[]>("add_automation", {
+      instruction: input.instruction,
+      scheduleKind: input.scheduleKind,
+      intervalMinutes: input.intervalMinutes ?? null,
+      timeOfDay: input.timeOfDay ?? null,
+      runAt: input.runAt ?? null,
+    });
+  }
+
+  setAutomationEnabled(id: number, enabled: boolean): Promise<Automation[]> {
+    return invoke<Automation[]>("set_automation_enabled", { id, enabled });
+  }
+
+  deleteAutomation(id: number): Promise<Automation[]> {
+    return invoke<Automation[]>("delete_automation", { id });
+  }
+
+  runAutomationNow(id: number): Promise<Automation[]> {
+    return invoke<Automation[]>("run_automation_now", { id });
   }
 
   openConfigFolder(): Promise<void> {
@@ -262,10 +329,16 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function normalizeKnowledgeCategory(raw: string): string {
+  const slug = raw.trim().toLowerCase().replace(/\s+/g, "-").replace(/^\/+|\/+$/g, "");
+  return slug || "general";
+}
+
 interface MockPersisted {
   config: PilotConfig;
   secrets: string[];
   knowledge?: KnowledgeEntry[];
+  automations?: Automation[];
 }
 
 export class MockBackend implements PilotBackend {
@@ -282,6 +355,8 @@ export class MockBackend implements PilotBackend {
   private debugTraces: DebugTraceInfo[] = [];
   private knowledge: KnowledgeEntry[] = [];
   private nextKnowledgeId = 1;
+  private automations: Automation[] = [];
+  private nextAutomationId = 1;
   private readonly statusHandlers = new Set<(snapshot: StatusSnapshot) => void>();
   private readonly toggleHandlers = new Set<(payload: ToggleListeningPayload) => void>();
   private readonly checkUpdatesHandlers = new Set<() => void>();
@@ -311,6 +386,8 @@ export class MockBackend implements PilotBackend {
     this.debugTraces = [];
     this.knowledge = [];
     this.nextKnowledgeId = 1;
+    this.automations = [];
+    this.nextAutomationId = 1;
   }
 
   private restore(): void {
@@ -329,12 +406,35 @@ export class MockBackend implements PilotBackend {
               !!entry &&
               typeof entry === "object" &&
               typeof entry.id === "number" &&
-              typeof entry.topic === "string" &&
               typeof entry.text === "string",
           )
-          .map((entry) => ({ ...entry }));
+          .map((entry) => ({
+            id: entry.id,
+            category:
+              typeof entry.category === "string" && entry.category.trim()
+                ? normalizeKnowledgeCategory(entry.category)
+                : "general",
+            title: typeof entry.title === "string" ? entry.title : "",
+            text: entry.text,
+            tags: Array.isArray(entry.tags)
+              ? entry.tags.filter((tag): tag is string => typeof tag === "string")
+              : [],
+          }));
         this.nextKnowledgeId =
           this.knowledge.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
+      }
+      if (Array.isArray(parsed.automations)) {
+        this.automations = parsed.automations
+          .filter(
+            (entry): entry is Automation =>
+              !!entry &&
+              typeof entry === "object" &&
+              typeof entry.id === "number" &&
+              typeof entry.instruction === "string",
+          )
+          .map((entry) => ({ ...entry }));
+        this.nextAutomationId =
+          this.automations.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
       }
     } catch {
       this.config = createDefaultConfig();
@@ -347,6 +447,7 @@ export class MockBackend implements PilotBackend {
         config: this.config,
         secrets: [...this.secrets.keys()],
         knowledge: this.knowledge.map((entry) => ({ ...entry })),
+        automations: this.automations.map((entry) => ({ ...entry })),
       };
       window.localStorage.setItem(MOCK_STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -512,40 +613,214 @@ export class MockBackend implements PilotBackend {
     };
   }
 
-  async getKnowledge(): Promise<KnowledgeEntry[]> {
-    return this.knowledge.map((entry) => ({ ...entry }));
+  private cloneKnowledge(): KnowledgeEntry[] {
+    return this.knowledge.map((entry) => ({ ...entry, tags: [...entry.tags] }));
   }
 
-  async addKnowledgeEntry(topic: string, text: string): Promise<KnowledgeEntry[]> {
-    const cleanText = text.trim();
-    const cleanTopic = topic.trim();
-    if (!cleanText) throw new Error("Knowledge text must not be empty.");
-    const existing = this.knowledge.find(
-      (entry) =>
-        entry.topic.toLowerCase() === cleanTopic.toLowerCase() &&
-        entry.text.toLowerCase() === cleanText.toLowerCase(),
-    );
-    if (!existing) {
-      this.knowledge.push({
-        id: this.nextKnowledgeId++,
-        topic: cleanTopic,
-        text: cleanText,
-      });
-      this.persist();
+  async getKnowledge(): Promise<KnowledgeEntry[]> {
+    return this.cloneKnowledge();
+  }
+
+  async searchKnowledge(
+    query: string,
+    category: string | null,
+    limit = 100,
+  ): Promise<KnowledgeEntry[]> {
+    const categoryFilter = category && category.trim() ? normalizeKnowledgeCategory(category) : "";
+    const tokens = query
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .map((token) => token.trim())
+      .filter((token) => token.length >= 2);
+    let entries = this.knowledge.filter((entry) => {
+      if (categoryFilter && entry.category !== categoryFilter) return false;
+      if (tokens.length === 0) return true;
+      const haystack = [entry.category, entry.title, entry.text, ...entry.tags]
+        .join(" ")
+        .toLowerCase();
+      return tokens.some((token) => haystack.includes(token));
+    });
+    entries = [...entries].sort((a, b) => b.id - a.id).slice(0, Math.max(1, Math.min(limit, 200)));
+    return entries.map((entry) => ({ ...entry, tags: [...entry.tags] }));
+  }
+
+  async getKnowledgeCategories(): Promise<KnowledgeCategory[]> {
+    const counts = new Map<string, number>();
+    for (const entry of this.knowledge) {
+      counts.set(entry.category, (counts.get(entry.category) ?? 0) + 1);
     }
-    return this.getKnowledge();
+    return [...counts.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, count]) => ({ name, count }));
+  }
+
+  async addKnowledgeEntry(
+    category: string,
+    title: string,
+    text: string,
+    tags: string[],
+  ): Promise<KnowledgeEntry[]> {
+    const cleanText = text.trim().replace(/\s+/g, " ");
+    const cleanTitle = title.trim().replace(/\s+/g, " ");
+    const cleanCategory = normalizeKnowledgeCategory(category);
+    if (!cleanText) throw new Error("Knowledge text must not be empty.");
+    const cleanTags = [
+      ...new Set(
+        tags
+          .flatMap((tag) => tag.split(","))
+          .map((tag) => tag.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    ];
+    if (cleanTitle) {
+      const existing = this.knowledge.find(
+        (entry) =>
+          entry.category === cleanCategory &&
+          entry.title.toLowerCase() === cleanTitle.toLowerCase(),
+      );
+      if (existing) {
+        existing.text = cleanText;
+        existing.tags = cleanTags;
+        this.persist();
+        return this.cloneKnowledge();
+      }
+    } else {
+      const existing = this.knowledge.find(
+        (entry) =>
+          entry.category === cleanCategory &&
+          entry.text.toLowerCase() === cleanText.toLowerCase(),
+      );
+      if (existing) return this.cloneKnowledge();
+    }
+    this.knowledge.push({
+      id: this.nextKnowledgeId++,
+      category: cleanCategory,
+      title: cleanTitle,
+      text: cleanText,
+      tags: cleanTags,
+    });
+    this.persist();
+    return this.cloneKnowledge();
   }
 
   async deleteKnowledgeEntry(id: number): Promise<KnowledgeEntry[]> {
     this.knowledge = this.knowledge.filter((entry) => entry.id !== id);
     this.persist();
-    return this.getKnowledge();
+    return this.cloneKnowledge();
   }
 
   async clearKnowledge(): Promise<KnowledgeEntry[]> {
     this.knowledge = [];
     this.persist();
     return [];
+  }
+
+  private cloneAutomations(): Automation[] {
+    return this.automations.map((entry) => ({ ...entry }));
+  }
+
+  private nextAutomationRun(entry: Automation, nowSeconds: number): number {
+    if (entry.schedule_kind === "interval") {
+      return nowSeconds + Math.max(5, entry.interval_seconds);
+    }
+    if (entry.schedule_kind === "daily") {
+      const parts = entry.time_of_day.split(":");
+      const hour = Number(parts[0] ?? 0) || 0;
+      const minute = Number(parts[1] ?? 0) || 0;
+      const next = new Date(nowSeconds * 1000);
+      next.setHours(hour, minute, 0, 0);
+      if (next.getTime() / 1000 <= nowSeconds) next.setDate(next.getDate() + 1);
+      return Math.floor(next.getTime() / 1000);
+    }
+    return entry.next_run_at;
+  }
+
+  async getAutomations(): Promise<Automation[]> {
+    return this.cloneAutomations();
+  }
+
+  async addAutomation(input: NewAutomation): Promise<Automation[]> {
+    const instruction = input.instruction.trim().replace(/\s+/g, " ");
+    if (!instruction) throw new Error("Automation instruction must not be empty.");
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const kind = input.scheduleKind;
+    let intervalSeconds = 0;
+    let timeOfDay = "";
+    let nextRunAt = nowSeconds;
+    if (kind === "interval") {
+      const minutes = Math.floor(input.intervalMinutes ?? 0);
+      if (!Number.isFinite(minutes) || minutes < 1) {
+        throw new Error("Interval must be at least 1 minute.");
+      }
+      intervalSeconds = Math.min(minutes * 60, 31 * 24 * 3600);
+      nextRunAt = nowSeconds + Math.max(5, intervalSeconds);
+    } else if (kind === "daily") {
+      const time = (input.timeOfDay ?? "").trim();
+      if (!/^\d{1,2}:\d{2}$/.test(time)) {
+        throw new Error("Enter a daily time in HH:MM format.");
+      }
+      timeOfDay = time;
+      const parts = time.split(":");
+      const hour = Number(parts[0] ?? 0) || 0;
+      const minute = Number(parts[1] ?? 0) || 0;
+      const next = new Date(nowSeconds * 1000);
+      next.setHours(hour, minute, 0, 0);
+      if (next.getTime() / 1000 <= nowSeconds) next.setDate(next.getDate() + 1);
+      nextRunAt = Math.floor(next.getTime() / 1000);
+    } else if (kind === "once") {
+      const at = (input.runAt ?? "").trim().replace("T", " ");
+      if (!at) throw new Error("Enter the date and time for the one-time automation.");
+      const parsed = new Date(at.replace(" ", "T"));
+      if (Number.isNaN(parsed.getTime())) throw new Error("Invalid date/time.");
+      nextRunAt = Math.floor(parsed.getTime() / 1000);
+      if (nextRunAt <= nowSeconds) throw new Error("The selected time is already in the past.");
+    } else {
+      throw new Error(`Unknown schedule kind: ${kind}`);
+    }
+    const entry: Automation = {
+      id: this.nextAutomationId++,
+      name: "",
+      instruction,
+      schedule_kind: kind,
+      interval_seconds: intervalSeconds,
+      time_of_day: timeOfDay,
+      next_run_at: nextRunAt,
+      last_run_at: null,
+      last_status: "",
+      last_summary: "",
+      enabled: true,
+      created_at: nowSeconds,
+    };
+    this.automations.push(entry);
+    this.persist();
+    return this.cloneAutomations();
+  }
+
+  async setAutomationEnabled(id: number, enabled: boolean): Promise<Automation[]> {
+    const target = this.automations.find((entry) => entry.id === id);
+    if (!target) throw new Error(`Automation #${id} does not exist.`);
+    target.enabled = enabled;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (enabled && target.next_run_at <= nowSeconds) {
+      target.next_run_at = this.nextAutomationRun(target, nowSeconds);
+    }
+    this.persist();
+    return this.cloneAutomations();
+  }
+
+  async deleteAutomation(id: number): Promise<Automation[]> {
+    this.automations = this.automations.filter((entry) => entry.id !== id);
+    this.persist();
+    return this.cloneAutomations();
+  }
+
+  async runAutomationNow(id: number): Promise<Automation[]> {
+    const target = this.automations.find((entry) => entry.id === id);
+    if (!target) throw new Error(`Automation #${id} does not exist.`);
+    target.enabled = true;
+    target.next_run_at = 0;
+    this.persist();
+    return this.cloneAutomations();
   }
 
   async openConfigFolder(): Promise<void> {
@@ -716,9 +991,18 @@ export const backend: PilotBackend = {
   listMicrophones: () => getBackend().listMicrophones(),
   getAppInfo: () => getBackend().getAppInfo(),
   getKnowledge: () => getBackend().getKnowledge(),
-  addKnowledgeEntry: (topic, text) => getBackend().addKnowledgeEntry(topic, text),
+  searchKnowledge: (query, category, limit) =>
+    getBackend().searchKnowledge(query, category, limit),
+  getKnowledgeCategories: () => getBackend().getKnowledgeCategories(),
+  addKnowledgeEntry: (category, title, text, tags) =>
+    getBackend().addKnowledgeEntry(category, title, text, tags),
   deleteKnowledgeEntry: (id) => getBackend().deleteKnowledgeEntry(id),
   clearKnowledge: () => getBackend().clearKnowledge(),
+  getAutomations: () => getBackend().getAutomations(),
+  addAutomation: (input) => getBackend().addAutomation(input),
+  setAutomationEnabled: (id, enabled) => getBackend().setAutomationEnabled(id, enabled),
+  deleteAutomation: (id) => getBackend().deleteAutomation(id),
+  runAutomationNow: (id) => getBackend().runAutomationNow(id),
   openConfigFolder: () => getBackend().openConfigFolder(),
   openUrl: (url) => getBackend().openUrl(url),
   diagnostics: () => getBackend().diagnostics(),

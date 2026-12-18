@@ -10,8 +10,12 @@ $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
 $distExe = Join-Path $repo 'dist\pilot.exe'
+$distDesktop = Join-Path $repo 'dist\pilot-desktop.exe'
 if (-not (Test-Path -LiteralPath $distExe)) {
     throw "Chybí $distExe. Spusť nejdřív: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1"
+}
+if (-not (Test-Path -LiteralPath $distDesktop)) {
+    throw "Chybí $distDesktop. Spusť nejdřív: powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1"
 }
 
 $installDir = Join-Path $env:LOCALAPPDATA 'Pilot'
@@ -20,6 +24,7 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
 $targetExe = Join-Path $binDir 'pilot.exe'
 Copy-Item -LiteralPath $distExe -Destination $targetExe -Force
+Copy-Item -LiteralPath $distDesktop -Destination (Join-Path $binDir 'pilot-desktop.exe') -Force
 foreach ($file in @('README.md')) {
     $source = Join-Path $repo $file
     if (Test-Path -LiteralPath $source) {
@@ -53,24 +58,10 @@ if (-not $NoPath) {
     $env:Path = "$binDir;$env:Path"
 }
 
-if (-not $NoShortcut) {
-    $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-    New-Item -ItemType Directory -Force -Path $programs | Out-Null
-    $shortcutPath = Join-Path $programs 'Pilot.lnk'
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = $targetExe
-    $shortcut.Arguments = 'app'
-    $shortcut.WorkingDirectory = $binDir
-    $shortcut.IconLocation = "$targetExe,0"
-    $shortcut.Description = 'Pilot - český hlasový a obrazovkový asistent'
-    $shortcut.Save()
-    Write-Host "Zástupce v Start menu: $shortcutPath"
-}
-
+# Tray-first: žádné zástupce na ploše ani ve Start menu.
 Write-Host "Nainstalováno: $targetExe"
-Write-Host "Vyzkoušej v novém terminálu:"
-Write-Host "  pilot doctor"
+Write-Host "Spusť tray aplikaci: $binDir\pilot-desktop.exe --settings"
+Write-Host "Nebo v novém terminálu: pilot app"
+Write-Host '  pilot doctor'
 Write-Host '  pilot chip "Ahoj, jsem Pilot"'
 Write-Host "  pilot ask ""ahoj"" --provider fake:demo"
-Write-Host "  pilot ask ""scroll down"" --provider fake:demo --mode dry-run"

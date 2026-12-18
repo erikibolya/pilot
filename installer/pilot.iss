@@ -49,23 +49,22 @@ RestartApplications=no
 [Languages]
 Name: "czech"; MessagesFile: "compiler:Languages\Czech.isl"
 
+; Tray-first aplikace: žádné zástupce na ploše ani v Start menu.
 [Tasks]
-Name: "desktopicon"; Description: "Vytvořit zástupce na ploše"; GroupDescription: "Doplňky:"
 
 [Files]
 Source: "..\dist\pilot.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\dist\pilot-desktop.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\RUST_PLAN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "pilot.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\bin\pilot.exe"; Parameters: "app"; IconFilename: "{app}\pilot.ico"; WorkingDir: "{app}"
-Name: "{group}\Odinstalovat {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\bin\pilot.exe"; Parameters: "app"; IconFilename: "{app}\pilot.ico"; WorkingDir: "{app}"; Tasks: desktopicon
+; Žádné zástupce – aplikace žije v tray (ikonka oznámení) a nastavení se otevírá z tray.
 
 [Run]
-Filename: "{app}\bin\pilot.exe"; Parameters: "app"; Description: "Spustit {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\bin\pilot-desktop.exe"; Parameters: "--settings"; Description: "Spustit {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const

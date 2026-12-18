@@ -12,9 +12,9 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 
 use futures_util::Stream;
-use pilot_gate::{evaluate, GateContext, GateDecision};
+use pilot_gate::{evaluate_with_policy, GateContext, GateDecision, GatePolicy};
 use pilot_lines::{parse_line, Command};
-use pilot_protocol::{ElementInfo, Mode, RiskLevel, SpeechKind};
+use pilot_protocol::{AutonomySettings, ElementInfo, Mode, RiskLevel, SpeechKind};
 use thiserror::Error;
 
 // ---------------------------------------------------------------- stream assembler
@@ -73,6 +73,8 @@ pub struct PlanRequest {
     pub language: String,
     /// Previous turns for light conversation memory.
     pub history: Vec<(String, String)>,
+    /// Session autonomy settings (level and explicit opt-ins).
+    pub autonomy: AutonomySettings,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -274,6 +276,7 @@ pub enum TurnEvent {
 /// State machine for a single planning turn.
 pub struct TurnProcessor {
     mode: Mode,
+    policy: GatePolicy,
     elements: Vec<ElementInfo>,
     secure_focus: bool,
     assembler: StreamAssembler,
@@ -286,6 +289,7 @@ impl TurnProcessor {
     pub fn new(mode: Mode, elements: Vec<ElementInfo>) -> Self {
         Self {
             mode,
+            policy: GatePolicy::default(),
             elements,
             secure_focus: false,
             assembler: StreamAssembler::new(),
@@ -297,6 +301,20 @@ impl TurnProcessor {
 
     pub fn secure_focus(mut self, secure: bool) -> Self {
         self.secure_focus = secure;
+        self
+    }
+
+    /// Apply session autonomy settings; `None` keeps the cautious default.
+    pub fn with_autonomy(mut self, settings: Option<AutonomySettings>) -> Self {
+        if let Some(settings) = settings {
+            self.policy = GatePolicy::from_settings(&settings);
+        }
+        self
+    }
+
+    /// Apply a gate policy directly.
+    pub fn with_policy(mut self, policy: GatePolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -359,7 +377,7 @@ impl TurnProcessor {
                 let ctx = GateContext::new(self.mode)
                     .with_elements(&self.elements)
                     .secure_focus(self.secure_focus);
-                let decision = evaluate(&command, &ctx);
+                let decision = evaluate_with_policy(&command, &ctx, &self.policy);
                 self.next_cmd += 1;
                 self.pending.push_back(TurnEvent::Command {
                     id: format!("c{}", self.next_cmd),
@@ -489,6 +507,102 @@ mod tests {
                 kind: SpeechKind::Say
             }]
         );
+    }
+
+    #[test]
+    fn processor_applies_autonomy_policy_to_gate_decisions() {
+        let elements = vec![ElementInfo::new(2, "Send")];
+
+        let mut full = TurnProcessor::new(Mode::Background, elements.clone())
+            .with_autonomy(Some(AutonomySettings {
+                level: 4,
+                ..AutonomySettings::default()
+            }));
+        let events = full.push_chunk("press #2\n");
+        match &events[0] {
+            TurnEvent::Command {
+                decision: GateDecision::Allow,
+                ..
+            } => {}
+            other => panic!("level 4 send: unexpected {other:?}"),
+        }
+
+        let mut cautious = TurnProcessor::new(Mode::Background, elements.clone())
+            .with_autonomy(Some(AutonomySettings::default()));
+        let events = cautious.push_chunk("press #2\n");
+        match &events[0] {
+            TurnEvent::Command {
+                decision: GateDecision::Confirm { reason, .. },
+                ..
+            } => assert_eq!(*reason, "risky_element"),
+            other => panic!("level 2 send: unexpected {other:?}"),
+        }
+
+        let mut confirm_everything = TurnProcessor::new(Mode::Background, elements)
+            .with_autonomy(Some(AutonomySettings {
+                level: 1,
+                ..AutonomySettings::default()
+            }));
+        let events = confirm_everything.push_chunk("click 10 20\n");
+        match &events[0] {
+            TurnEvent::Command {
+                decision:
+                    GateDecision::Confirm {
+                        reason,
+                        risk,
+                        summary,
+                    },
+                ..
+            } => {
+                assert_eq!(*reason, "confirm_all");
+                assert_eq!(*risk, RiskLevel::Medium);
+                assert!(summary.starts_with("Povolit akci? kliknout na 10, 20"), "{summary}");
+            }
+            other => panic!("level 1 click: unexpected {other:?}"),
+        }
+
+        let mut prepare = TurnProcessor::new(Mode::Drive, vec![])
+            .with_autonomy(Some(AutonomySettings {
+                level: 0,
+                ..AutonomySettings::default()
+            }));
+        let events = prepare.push_chunk("click 10 20\nsay \"Plán\"\ndone \"\"\n");
+        match &events[0] {
+            TurnEvent::Command {
+                decision: GateDecision::Deny { code, message },
+                ..
+            } => {
+                assert_eq!(*code, "autonomy_prepare");
+                assert!(message.contains("Prepare"), "{message}");
+            }
+            other => panic!("level 0 click: unexpected {other:?}"),
+        }
+        assert!(matches!(
+            &events[1],
+            TurnEvent::Speech { text, .. } if text == "Plán"
+        ));
+        assert!(matches!(&events[2], TurnEvent::Done { .. }));
+    }
+
+    #[test]
+    fn processor_without_autonomy_keeps_cautious_default() {
+        let elements = vec![ElementInfo::new(2, "Send"), ElementInfo::new(1, "Search")];
+        let mut p = TurnProcessor::new(Mode::Background, elements);
+        let events = p.push_chunk("press #1\npress #2\n");
+        assert!(matches!(
+            &events[0],
+            TurnEvent::Command {
+                decision: GateDecision::Allow,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[1],
+            TurnEvent::Command {
+                decision: GateDecision::Confirm { reason: "risky_element", .. },
+                ..
+            }
+        ));
     }
 
     #[test]

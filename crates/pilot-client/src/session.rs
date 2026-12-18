@@ -93,6 +93,7 @@ pub async fn run_text(
         mode: cfg.mode,
         private_app: cfg.private_app.clone(),
         language: cfg.language.clone(),
+        autonomy: cfg.autonomy.clone(),
     });
     send_msg(&mut socket, &create).await?;
 
@@ -451,6 +452,7 @@ mod tests {
                     assert_eq!(create.mode, Mode::Drive);
                     assert!(create.private_app.is_none());
                     assert_eq!(create.language.as_deref(), Some("cs"));
+                    assert!(create.autonomy.is_none());
                 }
                 other => panic!("expected SessionCreate, got {other:?}"),
             }
@@ -1166,6 +1168,66 @@ mod tests {
             .await
             .expect("run_text failed");
 
+        assert_eq!(outcome.status, TaskStatus::Done);
+
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn autonomy_settings_are_sent_in_session_create() {
+        use pilot_protocol::AutonomySettings;
+
+        let expected = AutonomySettings {
+            level: 4,
+            allow_passwords: true,
+            allow_payments: true,
+            allow_send_without_confirm: true,
+        };
+        let expected_in_mock = expected.clone();
+        let mock = MockBrain::start(move |mut ws| async move {
+            match recv_client(&mut ws).await {
+                ClientToBrain::SessionCreate(create) => {
+                    assert_eq!(create.autonomy, Some(expected_in_mock));
+                }
+                other => panic!("expected SessionCreate, got {other:?}"),
+            }
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::Elements { .. }
+            ));
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::UserText { .. }
+            ));
+            send_brain(
+                &mut ws,
+                BrainToClient::TaskUpdate {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Done,
+                    summary: "Hotovo".into(),
+                },
+            )
+            .await;
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        assert!(cfg.autonomy.is_none());
+        cfg.autonomy = Some(expected);
+        let mut executor = FakeExecutor::new(Mode::Drive);
+        let mut presenter = Recorder::default();
+
+        let outcome = run_with_limit(
+            &cfg,
+            "klikni",
+            &mut executor,
+            &mut presenter,
+            &DenyConfirmer,
+        )
+        .await
+        .expect("run_text failed");
         assert_eq!(outcome.status, TaskStatus::Done);
 
         mock.finish().await;

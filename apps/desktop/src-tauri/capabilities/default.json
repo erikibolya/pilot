@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Least-privilege capability for the Pilot Settings window.",
+  "windows": ["settings"],
+  "permissions": ["core:default"]
+}

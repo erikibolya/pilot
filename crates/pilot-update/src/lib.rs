@@ -1065,7 +1065,7 @@ eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee  *hvezdicka.bin
             requests[0]
         );
         assert!(
-            request.contains("user-agent: pilot-updater/0.1.0"),
+            request.contains(&format!("user-agent: pilot-updater/{}", env!("CARGO_PKG_VERSION"))),
             "missing user agent: {}",
             requests[0]
         );

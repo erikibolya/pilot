@@ -460,7 +460,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))
         }
-        Commands::App => pilot_app::run().map_err(|e| anyhow::anyhow!(e)),
+        Commands::App => cmd_app(),
         Commands::Update { check, yes } => cmd_update(check, yes).await,
         Commands::Chip { text, seconds } => {
             let seconds = seconds.clamp(0.5, 60.0);
@@ -469,6 +469,60 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Doctor { provider } => cmd_doctor(provider),
     }
+}
+
+fn cmd_app() -> Result<()> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(explicit) = std::env::var("PILOT_DESKTOP_EXE") {
+        candidates.push(std::path::PathBuf::from(explicit));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("pilot-desktop.exe"));
+            candidates.push(dir.join("..").join("pilot-desktop.exe"));
+        }
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            candidates.push(
+                ancestor
+                    .join("apps")
+                    .join("desktop")
+                    .join("src-tauri")
+                    .join("target")
+                    .join("release")
+                    .join("pilot-desktop.exe"),
+            );
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(
+            cwd.join("apps")
+                .join("desktop")
+                .join("src-tauri")
+                .join("target")
+                .join("release")
+                .join("pilot-desktop.exe"),
+        );
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("Pilot")
+                .join("bin")
+                .join("pilot-desktop.exe"),
+        );
+    }
+    let Some(exe) = candidates.into_iter().find(|path| path.is_file()) else {
+        bail!(
+            "Nenašel jsem pilot-desktop.exe (novou tray aplikaci). Sestav ji přes \
+             scripts\\build-release.ps1 nebo přeinstaluj Pilot."
+        );
+    };
+    std::process::Command::new(&exe)
+        .arg("--settings")
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("nepodařilo se spustit {}: {e}", exe.display()))?;
+    println!("Pilot se spouští… (tray aplikace)");
+    Ok(())
 }
 
 async fn cmd_serve(port: u16, provider: Option<String>, language: String) -> Result<()> {

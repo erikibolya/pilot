@@ -2,25 +2,43 @@
 //! WAV encoding, cloud speech-to-text over an OpenAI-compatible transcription API and
 //! local speech-to-text through a Python helper using `faster-whisper`.
 //!
+//! For new code prefer [`SttEngine`] (unified engine kinds: persistent local worker on GPU
+//! or CPU, OpenAI-compatible cloud HTTP, Deepgram streaming via [`DeepgramSession`], and a
+//! hybrid local-partials + cloud-final mode). [`Stt`] and [`transcribe_wav_local`] remain
+//! available for existing callers.
+//!
 //! This crate is input-only: transcription text is returned as [`Transcript`] for the caller
 //! to display. Text-to-speech is intentionally out of scope (answers go to the on-screen chip).
 
+mod deepgram;
+mod engine;
 mod hotkey;
 mod local;
 mod mic;
+mod presets;
 mod stt;
 mod wav;
+mod worker;
 
+pub use deepgram::{
+    deepgram_listen_url, parse_deepgram_message, validate_deepgram_config, DeepgramSession,
+    PartialResult, DEEPGRAM_DEFAULT_MODEL,
+};
+pub use engine::{
+    CloudStreamConfig, EngineConfig, EngineKind, SttEngine, NATIVE_ONNX_MESSAGE,
+};
 pub use hotkey::{
     parse_hotkey, Hotkey, HotkeyEvent, HotkeySpec, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     MOD_WIN,
 };
 pub use local::{find_local_python, transcribe_wav_local, LocalSttConfig};
 pub use mic::MicRecorder;
+pub use presets::{cloud_http_presets, CloudHttpPreset, DEEPSEEK_ASR_NOTE};
 pub use stt::{
     transcribe_wav, SttConfig, DEFAULT_STT_LANGUAGE, DEFAULT_STT_MODEL, DEFAULT_STT_TIMEOUT_SECS,
 };
 pub use wav::{encode_wav_pcm16_mono, has_speech, rms_level, trim_silence, SAMPLE_RATE};
+pub use worker::{LocalWorker, WORKER_REQUEST_TIMEOUT, WORKER_WARMUP_TIMEOUT};
 
 /// Selected speech-to-text backend: clipboard-free cloud endpoint when
 /// `PILOT_STT_BASE_URL` is set, otherwise local faster-whisper if available.

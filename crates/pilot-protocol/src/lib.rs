@@ -55,6 +55,88 @@ pub enum Platform {
     Fake,
 }
 
+/// Autonomy settings sent by the client with `session_create`.
+///
+/// Mirrors the persisted settings in `pilot-settings` without coupling the
+/// protocol crate to it. Unknown fields in older/newer payloads are ignored
+/// and missing fields fall back to the cautious defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutonomySettings {
+    /// Autonomy level 0..=4; default 2 (Cautious).
+    pub level: u8,
+    /// Explicit opt-in allowing typing into password fields (level >= 3).
+    pub allow_passwords: bool,
+    /// Explicit opt-in allowing payments (level == 4).
+    pub allow_payments: bool,
+    /// Send without confirmation; enabled by the level (>= 3).
+    pub allow_send_without_confirm: bool,
+}
+
+impl Default for AutonomySettings {
+    fn default() -> Self {
+        Self {
+            level: 2,
+            allow_passwords: false,
+            allow_payments: false,
+            allow_send_without_confirm: false,
+        }
+    }
+}
+
+impl AutonomySettings {
+    /// Return a copy with the level clamped to the valid 0..=4 range.
+    pub fn clamped(&self) -> Self {
+        Self {
+            level: self.level.min(4),
+            ..self.clone()
+        }
+    }
+
+    /// Kebab-case name of the effective autonomy level.
+    pub fn level_name(&self) -> &'static str {
+        match self.clamped().level {
+            0 => "prepare",
+            1 => "confirm-everything",
+            2 => "cautious",
+            3 => "independent",
+            _ => "full",
+        }
+    }
+
+    /// Whether Pilot may perform any desktop-changing action at all.
+    pub fn allow_actions(&self) -> bool {
+        self.clamped().level >= 1
+    }
+
+    /// Whether every action has to be confirmed first.
+    pub fn confirm_all(&self) -> bool {
+        self.clamped().level == 1
+    }
+
+    /// Whether destructive actions need confirmation (everything below Full).
+    pub fn confirm_destructive(&self) -> bool {
+        self.clamped().level != 4
+    }
+
+    /// Whether sending (forms/messages) may proceed without confirmation.
+    pub fn can_send_without_confirm(&self) -> bool {
+        self.clamped().level >= 3
+    }
+
+    /// Whether typing passwords is allowed (level >= 3 and explicit opt-in).
+    pub fn can_use_passwords(&self) -> bool {
+        let clamped = self.clamped();
+        clamped.level >= 3 && clamped.allow_passwords
+    }
+
+    /// Whether payments are allowed (level == 4 and explicit opt-in).
+    pub fn can_pay(&self) -> bool {
+        let clamped = self.clamped();
+        clamped.level == 4 && clamped.allow_payments
+    }
+}
+
 /// One accessibility element the client can act on by number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementInfo {
@@ -108,6 +190,9 @@ pub struct SessionCreate {
     /// Spoken language hint (ISO 639-1), e.g. `cs`.
     #[serde(default)]
     pub language: Option<String>,
+    /// Autonomy level and explicit opt-ins; `None` means cautious defaults.
+    #[serde(default)]
+    pub autonomy: Option<AutonomySettings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +417,143 @@ mod tests {
                 assert_eq!(create.mode, Mode::DryRun);
                 assert!(create.private_app.is_none());
                 assert!(create.language.is_none());
+                assert!(create.autonomy.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn autonomy_settings_defaults_and_clamp() {
+        let default = AutonomySettings::default();
+        assert_eq!(default.level, 2);
+        assert!(!default.allow_passwords);
+        assert!(!default.allow_payments);
+        assert!(!default.allow_send_without_confirm);
+        assert_eq!(default.level_name(), "cautious");
+        assert_eq!(default.clamped(), default);
+
+        let high = AutonomySettings {
+            level: 99,
+            ..Default::default()
+        };
+        assert_eq!(high.clamped().level, 4);
+        assert_eq!(high.level_name(), "full");
+
+        let names = [
+            (0u8, "prepare"),
+            (1, "confirm-everything"),
+            (2, "cautious"),
+            (3, "independent"),
+            (4, "full"),
+        ];
+        for (level, name) in names {
+            let settings = AutonomySettings {
+                level,
+                ..Default::default()
+            };
+            assert_eq!(settings.level_name(), name);
+        }
+
+        // Missing fields in JSON fall back to cautious defaults.
+        let partial: AutonomySettings = serde_json::from_str(r#"{"level":3}"#).unwrap();
+        assert_eq!(partial.level, 3);
+        assert!(!partial.allow_passwords);
+        assert!(!partial.allow_payments);
+        assert!(!partial.allow_send_without_confirm);
+        let empty: AutonomySettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, AutonomySettings::default());
+    }
+
+    #[test]
+    fn autonomy_settings_effective_permissions_match_levels() {
+        // level -> allow_actions, confirm_all, confirm_destructive, send_without_confirm
+        let expected = [
+            (0u8, false, false, true, false),
+            (1, true, true, true, false),
+            (2, true, false, true, false),
+            (3, true, false, true, true),
+            (4, true, false, false, true),
+        ];
+        for (level, allow_actions, confirm_all, confirm_destructive, send) in expected {
+            let settings = AutonomySettings {
+                level,
+                ..Default::default()
+            };
+            assert_eq!(settings.allow_actions(), allow_actions, "level {level}");
+            assert_eq!(settings.confirm_all(), confirm_all, "level {level}");
+            assert_eq!(
+                settings.confirm_destructive(),
+                confirm_destructive,
+                "level {level}"
+            );
+            assert_eq!(
+                settings.can_send_without_confirm(),
+                send,
+                "level {level}"
+            );
+            assert!(!settings.can_use_passwords(), "level {level}");
+            assert!(!settings.can_pay(), "level {level}");
+        }
+
+        for level in 0..=4u8 {
+            for flag in [false, true] {
+                let passwords = AutonomySettings {
+                    level,
+                    allow_passwords: flag,
+                    ..Default::default()
+                };
+                assert_eq!(passwords.can_use_passwords(), flag && level >= 3);
+                let payments = AutonomySettings {
+                    level,
+                    allow_payments: flag,
+                    ..Default::default()
+                };
+                assert_eq!(payments.can_pay(), flag && level == 4);
+            }
+        }
+
+        // Out-of-range levels behave like Full.
+        let clamped = AutonomySettings {
+            level: 200,
+            allow_passwords: true,
+            allow_payments: true,
+            allow_send_without_confirm: true,
+        };
+        assert!(clamped.allow_actions());
+        assert!(!clamped.confirm_all());
+        assert!(!clamped.confirm_destructive());
+        assert!(clamped.can_send_without_confirm());
+        assert!(clamped.can_use_passwords());
+        assert!(clamped.can_pay());
+    }
+
+    #[test]
+    fn session_create_round_trips_with_autonomy() {
+        let autonomy = AutonomySettings {
+            level: 3,
+            allow_passwords: true,
+            allow_payments: false,
+            allow_send_without_confirm: true,
+        };
+        let msg = ClientToBrain::SessionCreate(SessionCreate {
+            protocol: PROTOCOL_VERSION,
+            client: "pilot/0.1.0".into(),
+            platform: Platform::Windows,
+            mode: Mode::Drive,
+            private_app: None,
+            language: Some("cs".into()),
+            autonomy: Some(autonomy.clone()),
+        });
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "session_create");
+        assert_eq!(json["autonomy"]["level"], 3);
+        assert_eq!(json["autonomy"]["allow_passwords"], true);
+        let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
+        match parsed {
+            ClientToBrain::SessionCreate(create) => {
+                assert_eq!(create.autonomy, Some(autonomy));
+                assert_eq!(create.mode, Mode::Drive);
             }
             other => panic!("unexpected: {other:?}"),
         }

@@ -9,7 +9,9 @@
 use std::time::Duration;
 
 use pilot_lines::Command;
-use pilot_protocol::{ElementInfo, FrameImage, Mode, Platform, RiskLevel, SpeechKind, TaskStatus};
+use pilot_protocol::{
+    AutonomySettings, ElementInfo, FrameImage, Mode, Platform, RiskLevel, SpeechKind, TaskStatus,
+};
 
 pub const CLIENT_NAME: &str = concat!("pilot/", env!("CARGO_PKG_VERSION"));
 
@@ -23,6 +25,9 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub private_app: Option<String>,
     pub language: Option<String>,
+    /// Autonomy level and opt-ins sent to the brain with `session_create`.
+    /// `None` lets the brain apply the cautious defaults.
+    pub autonomy: Option<AutonomySettings>,
     /// How long one task may take before the client gives up.
     pub run_timeout: Duration,
     /// Capture the primary screen and send it to the brain before the task.
@@ -43,6 +48,7 @@ impl ClientConfig {
             mode,
             private_app: None,
             language: Some("cs".to_string()),
+            autonomy: None,
             run_timeout: Duration::from_secs(120),
             capture_screens: false,
             test_frames: None,

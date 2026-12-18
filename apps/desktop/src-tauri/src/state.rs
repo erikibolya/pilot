@@ -1,0 +1,320 @@
+//! Shared state for the Pilot desktop shell.
+//!
+//! `AppState` owns the validated [`PilotConfig`], the current runtime status
+//! snapshot (shown in the Settings sidebar and driven by the future voice
+//! runtime) and the explicit-exit flag used by the tray/close handlers.
+//!
+//! Event names reserved for the shell and the upcoming voice runtime:
+//! - `pilot://status` — [`StatusSnapshot`] whenever the runtime state changes
+//! - `pilot://transcript` — live/final transcript updates (future voice loop)
+//! - `pilot://reply` — assistant reply chunks shown in the CHIP (future brain loop)
+//! - `pilot://update` — update progress notifications (future)
+//! - `pilot://toggle-listening` — `{ "enabled": bool }` emitted when listening is toggled
+//! - `pilot://check-updates` — asks the Settings window to run an update check
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pilot_settings::{PilotConfig, SecretStore};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+pub const EVENT_STATUS: &str = "pilot://status";
+pub const EVENT_TRANSCRIPT: &str = "pilot://transcript";
+pub const EVENT_REPLY: &str = "pilot://reply";
+pub const EVENT_UPDATE: &str = "pilot://update";
+pub const EVENT_TOGGLE_LISTENING: &str = "pilot://toggle-listening";
+pub const EVENT_CHECK_UPDATES: &str = "pilot://check-updates";
+
+pub const STATUS_IDLE: &str = "idle";
+pub const STATUS_LISTENING: &str = "listening";
+pub const STATUS_TRANSCRIBING: &str = "transcribing";
+pub const STATUS_THINKING: &str = "thinking";
+pub const STATUS_ACTING: &str = "acting";
+pub const STATUS_ERROR: &str = "error";
+
+/// Milliseconds since the Unix epoch (0 if the clock is earlier than 1970).
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Snapshot of the Pilot runtime state shown in the sidebar and on the tray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    /// One of `idle`, `listening`, `transcribing`, `thinking`, `acting`, `error`.
+    pub status: String,
+    /// Short human-readable detail (e.g. "Listening for speech").
+    pub detail: String,
+    /// Active brain provider spec (mirrors `config.brain.provider`).
+    pub provider: String,
+    /// Most recent final transcript (empty until the voice loop is wired).
+    pub last_transcript: String,
+    /// Most recent assistant reply (empty until the brain loop is wired).
+    pub last_reply: String,
+    /// Unix timestamp in milliseconds of the last change.
+    pub updated_at: u64,
+}
+
+impl StatusSnapshot {
+    /// Fresh `idle` snapshot for the given provider spec.
+    pub fn idle(provider: impl Into<String>) -> Self {
+        Self {
+            status: STATUS_IDLE.to_string(),
+            detail: "Ready".to_string(),
+            provider: provider.into(),
+            last_transcript: String::new(),
+            last_reply: String::new(),
+            updated_at: now_millis(),
+        }
+    }
+
+    /// True while Pilot is actively listening (microphone open).
+    pub fn is_listening(&self) -> bool {
+        self.status == STATUS_LISTENING
+    }
+}
+
+/// Application-managed state shared by tray handlers and Tauri commands.
+pub struct AppState {
+    config: Mutex<PilotConfig>,
+    status: Mutex<StatusSnapshot>,
+    listening: AtomicBool,
+    exiting: AtomicBool,
+    generation: AtomicU64,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl AppState {
+    /// Loads the persisted configuration (falling back to defaults on error),
+    /// validates it and prepares the platform secret store.
+    ///
+    /// Returns `(state, first_run)` where `first_run` is true when no config
+    /// file existed at startup (the shell then opens Settings automatically).
+    pub fn load() -> (Self, bool) {
+        let path = PilotConfig::config_path();
+        let existed = path.exists();
+        let mut config = match PilotConfig::load() {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("[pilot-desktop] could not load config ({error}); using defaults");
+                pilot_settings::default_config()
+            }
+        };
+        config.validate();
+        let provider = config.brain.provider.clone();
+        let state = Self {
+            config: Mutex::new(config),
+            status: Mutex::new(StatusSnapshot::idle(provider)),
+            listening: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            secrets: pilot_settings::secret_store(),
+        };
+        (state, !existed)
+    }
+
+    fn config_guard(&self) -> std::sync::MutexGuard<'_, PilotConfig> {
+        self.config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn status_guard(&self) -> std::sync::MutexGuard<'_, StatusSnapshot> {
+        self.status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clone of the current validated configuration.
+    pub fn config(&self) -> PilotConfig {
+        self.config_guard().clone()
+    }
+
+    /// Replaces the stored configuration with an already validated config and
+    /// keeps the status snapshot's provider in sync.
+    pub fn set_config(&self, mut config: PilotConfig) -> PilotConfig {
+        config.validate();
+        {
+            let mut guard = self.config_guard();
+            *guard = config.clone();
+        }
+        {
+            let mut status = self.status_guard();
+            status.provider = config.brain.provider.clone();
+            status.updated_at = now_millis();
+        }
+        config
+    }
+
+    /// Platform secret store (Windows Credential Manager on Windows).
+    pub fn secret_store(&self) -> &Arc<dyn SecretStore> {
+        &self.secrets
+    }
+
+    /// Clone of the shared secret store handle for blocking tasks.
+    pub fn secret_store_arc(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secrets)
+    }
+
+    /// Current runtime status snapshot.
+    pub fn status(&self) -> StatusSnapshot {
+        self.status_guard().clone()
+    }
+
+    /// True while listening is active.
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::SeqCst)
+    }
+
+    /// Updates status + listening flag for a pause/resume request.
+    pub fn apply_listening(&self, enabled: bool) -> StatusSnapshot {
+        self.listening.store(enabled, Ordering::SeqCst);
+        let mut status = self.status_guard();
+        status.status = if enabled { STATUS_LISTENING } else { STATUS_IDLE }.to_string();
+        status.detail = if enabled {
+            "Listening for speech".to_string()
+        } else {
+            "Ready".to_string()
+        };
+        status.updated_at = now_millis();
+        status.clone()
+    }
+
+    /// Applies a status transition from the runtime (used by the future voice
+    /// and brain loops) and returns the stored snapshot.
+    pub fn transition(&self, next_status: &str, detail: impl Into<String>) -> StatusSnapshot {
+        if next_status == STATUS_IDLE || next_status == STATUS_ERROR {
+            self.listening.store(false, Ordering::SeqCst);
+        } else if next_status == STATUS_LISTENING {
+            self.listening.store(true, Ordering::SeqCst);
+        }
+        let mut status = self.status_guard();
+        status.status = next_status.to_string();
+        status.detail = detail.into();
+        status.updated_at = now_millis();
+        status.clone()
+    }
+
+    /// Monotonic configuration/secret generation; bumped whenever settings or
+    /// secrets change so the voice runtime can rebuild its engines/brain.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Marks config or secret changes.
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Updates the last final transcript without changing the coarse status.
+    pub fn set_transcript(&self, text: &str) -> StatusSnapshot {
+        let mut status = self.status_guard();
+        status.last_transcript = text.to_string();
+        status.updated_at = now_millis();
+        status.clone()
+    }
+
+    /// Updates the last assistant reply without changing the coarse status.
+    pub fn set_reply(&self, text: &str) -> StatusSnapshot {
+        let mut status = self.status_guard();
+        status.last_reply = text.to_string();
+        status.updated_at = now_millis();
+        status.clone()
+    }
+
+    /// Updates only the detail line (keeps status and listening intent).
+    pub fn set_detail(&self, detail: impl Into<String>) -> StatusSnapshot {
+        let mut status = self.status_guard();
+        status.detail = detail.into();
+        status.updated_at = now_millis();
+        status.clone()
+    }
+
+    /// Marks an explicit user exit (tray Quit, updater) so close handlers and
+    /// `ExitRequested` allow the process to terminate.
+    pub fn request_exit(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns true once an explicit exit was requested.
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst)
+    }
+}
+
+/// Emits `pilot://status` with the given snapshot.
+pub fn emit_status(app: &AppHandle, snapshot: &StatusSnapshot) {
+    let _ = app.emit(EVENT_STATUS, snapshot);
+}
+
+/// Emits `pilot://toggle-listening` with `{ "enabled": bool }`.
+pub fn emit_toggle_listening(app: &AppHandle, enabled: bool) {
+    let _ = app.emit(EVENT_TOGGLE_LISTENING, serde_json::json!({ "enabled": enabled }));
+}
+
+/// Emits `pilot://check-updates` so the Settings window runs an update check.
+pub fn emit_check_updates(app: &AppHandle) {
+    let _ = app.emit(EVENT_CHECK_UPDATES, ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_snapshot_defaults() {
+        let snapshot = StatusSnapshot::idle("auto");
+        assert_eq!(snapshot.status, STATUS_IDLE);
+        assert_eq!(snapshot.provider, "auto");
+        assert!(!snapshot.is_listening());
+        assert!(snapshot.last_transcript.is_empty());
+        assert!(snapshot.updated_at > 0);
+    }
+
+    #[test]
+    fn apply_listening_toggles_status_and_flag() {
+        let (state, first_run) = AppState::load();
+        let _ = first_run;
+        assert!(!state.is_listening());
+        let listening = state.apply_listening(true);
+        assert_eq!(listening.status, STATUS_LISTENING);
+        assert!(state.is_listening());
+        let paused = state.apply_listening(false);
+        assert_eq!(paused.status, STATUS_IDLE);
+        assert!(!state.is_listening());
+    }
+
+    #[test]
+    fn transition_updates_detail_and_flag() {
+        let (state, _) = AppState::load();
+        let thinking = state.transition(STATUS_THINKING, "Planning");
+        assert_eq!(thinking.status, STATUS_THINKING);
+        assert_eq!(thinking.detail, "Planning");
+        assert!(!state.is_listening());
+        let error = state.transition(STATUS_ERROR, "Microphone missing");
+        assert_eq!(error.status, STATUS_ERROR);
+        assert!(!state.is_listening());
+    }
+
+    #[test]
+    fn set_config_validates_and_syncs_provider() {
+        let (state, _) = AppState::load();
+        let mut next = pilot_settings::default_config();
+        next.brain.provider = "  openai:gpt-4o-mini  ".to_string();
+        let stored = state.set_config(next);
+        assert_eq!(stored.brain.provider, "openai:gpt-4o-mini");
+        assert_eq!(state.status().provider, "openai:gpt-4o-mini");
+    }
+
+    #[test]
+    fn exit_flag_starts_false_and_sticks() {
+        let (state, _) = AppState::load();
+        assert!(!state.is_exiting());
+        state.request_exit();
+        assert!(state.is_exiting());
+    }
+}

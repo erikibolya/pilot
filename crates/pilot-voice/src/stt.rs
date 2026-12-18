@@ -106,7 +106,7 @@ impl SttConfig {
     }
 }
 
-fn validate_base_url(base_url: &str) -> Result<(), VoiceError> {
+pub(crate) fn validate_base_url(base_url: &str) -> Result<(), VoiceError> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(VoiceError::SttConfig(

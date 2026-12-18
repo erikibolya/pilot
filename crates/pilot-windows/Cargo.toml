@@ -11,6 +11,7 @@ pilot-client = { path = "../pilot-client" }
 pilot-lines = { path = "../pilot-lines" }
 pilot-protocol = { path = "../pilot-protocol" }
 thiserror.workspace = true
+tokio = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [

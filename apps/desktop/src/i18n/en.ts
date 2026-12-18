@@ -1,0 +1,690 @@
+/**
+ * English dictionary — source of truth for translation keys.
+ * Every visible string in the Settings UI lives here or in cs.ts.
+ */
+export const en = {
+  app: {
+    name: "Pilot",
+    beta: "BETA",
+    settings: "Pilot Settings",
+    version: "Version {version}",
+  },
+  nav: {
+    preferences: "Preferences",
+    system: "System",
+    general: "General",
+    voice: "Voice",
+    brain: "Brain & Integrations",
+    mcp: "MCP & Tools",
+    autonomy: "Autonomy & Safety",
+    appearance: "Appearance",
+    about: "About & Diagnostics",
+  },
+  header: {
+    general: {
+      title: "General",
+      subtitle: "Language, startup behaviour and updates.",
+    },
+    voice: {
+      title: "Voice",
+      subtitle: "Speech recognition engine, microphone and push-to-talk.",
+    },
+    brain: {
+      title: "Brain & Integrations",
+      subtitle: "Choose the model provider that plans and carries out your tasks.",
+    },
+    mcp: {
+      title: "MCP & Tools",
+      subtitle: "Connect coding agents to Pilot and review the exposed tools.",
+    },
+    autonomy: {
+      title: "Autonomy & Safety",
+      subtitle: "Decide what Pilot may do on its own and what always asks first.",
+    },
+    appearance: {
+      title: "Appearance",
+      subtitle: "Theme, accent colour and on-screen overlays.",
+    },
+    about: {
+      title: "About & Diagnostics",
+      subtitle: "Version, paths, diagnostics and updates.",
+    },
+  },
+  save: {
+    saving: "Saving…",
+    saved: "Saved",
+    error: "Couldn't save changes",
+    retry: "Retry",
+    loading: "Loading settings…",
+    loadError: "Pilot couldn't load your settings.",
+    loadErrorHint: "Check that the backend is running, then try again.",
+    retryLoad: "Try again",
+  },
+  status: {
+    title: "Pilot status",
+    idle: "Idle",
+    listening: "Listening",
+    transcribing: "Transcribing",
+    thinking: "Thinking",
+    acting: "Acting",
+    error: "Error",
+    pauseListening: "Pause listening",
+    resumeListening: "Resume listening",
+    pausedHint: "Microphone is off",
+    liveHint: "Microphone is live",
+    toggleError: "Couldn't change the listening state.",
+  },
+  common: {
+    add: "Add",
+    remove: "Remove",
+    copy: "Copy",
+    copied: "Copied",
+    optional: "Optional",
+    recommended: "Recommended",
+    default: "Default",
+    enabled: "Enabled",
+    disabled: "Disabled",
+    on: "On",
+    off: "Off",
+  },
+  general: {
+    language: {
+      title: "Language",
+      description: "Language of the Pilot interface. Changes apply immediately.",
+      en: "English",
+      cs: "Čeština",
+      enHint: "Interface in English",
+      csHint: "Interface in Czech",
+    },
+    startup: {
+      title: "Startup & behaviour",
+      description: "How Pilot starts and behaves when you close this window.",
+    },
+    startWithWindows: {
+      title: "Start with Windows",
+      description: "Launch Pilot in the tray when you sign in to Windows.",
+    },
+    closeToTray: {
+      title: "Close window to tray",
+      description: "Closing Settings keeps Pilot running quietly in the notification area.",
+    },
+    checkUpdatesOnStart: {
+      title: "Check for updates on start",
+      description: "Look for a newer version of Pilot when the app starts.",
+    },
+  },
+  updates: {
+    title: "Updates",
+    description:
+      "Pilot checks GitHub Releases and verifies every installer's SHA-256 checksum before installing.",
+    currentVersion: "Current version",
+    check: "Check for updates",
+    checking: "Checking for updates…",
+    idle: "Run a check to see whether a newer version is available.",
+    upToDate: {
+      title: "You're up to date",
+      description: "Pilot {latest} is the newest available version.",
+      descriptionNoLatest: "No newer release was found on GitHub.",
+    },
+    available: {
+      title: "Update available: Pilot {version}",
+      description: "A newer version is ready to download and install.",
+      releaseNotes: "Release notes",
+      install: "Download & install",
+      installing: "Downloading & installing…",
+      installSuccess: "Update installer finished. Pilot will restart when installation completes.",
+      installer: "Installer: {name}",
+      viewRelease: "View release on GitHub",
+    },
+    installError: "The update couldn't be installed.",
+    noReleases: {
+      title: "No releases published yet",
+      description: "There is no published Pilot release on GitHub yet. Check back later.",
+    },
+    error: {
+      title: "Update check failed",
+      description: "Pilot couldn't reach GitHub Releases. Check your connection and try again.",
+    },
+    github: "GitHub releases",
+    checksum: "SHA-256 verified",
+  },
+  secrets: {
+    configured: "Configured",
+    notConfigured: "Not set",
+    placeholder: "Paste API key…",
+    storedNote: "Stored securely in Windows Credential Manager — never written to config.json.",
+    save: "Save key",
+    saving: "Saving…",
+    replace: "Replace",
+    remove: "Remove",
+    cancel: "Cancel",
+    saved: "Key saved",
+    removed: "Key removed",
+    saveError: "Couldn't save the key.",
+    removeError: "Couldn't remove the key.",
+    emptyError: "Enter a key before saving.",
+    show: "Show key",
+    hide: "Hide key",
+    keys: {
+      sttCloudHttp: "API key",
+      sttCloudStream: "API key",
+      brainOpenAi: "OpenAI API key",
+      brainOpenRouter: "OpenRouter API key",
+      brainDeepSeek: "DeepSeek API key",
+      brainOpenAiCompatible: "API key (optional)",
+    },
+  },
+  voice: {
+    engine: {
+      title: "Speech recognition engine",
+      description: "Pick where your voice is transcribed. You can switch engines at any time.",
+    },
+    engines: {
+      "local-gpu": {
+        name: "Local GPU",
+        description: "faster-whisper on your NVIDIA GPU — fast, private and free.",
+      },
+      "local-cpu": {
+        name: "Local CPU",
+        description: "faster-whisper on the CPU — works on any PC without a GPU.",
+      },
+      "native-onnx": {
+        name: "Native ONNX",
+        description: "Built-in ONNX runtime — no Python or GPU setup required.",
+      },
+      "cloud-http": {
+        name: "Cloud HTTP",
+        description:
+          "OpenAI-compatible /audio/transcriptions endpoint (Groq, OpenAI or a local server).",
+      },
+      "cloud-stream": {
+        name: "Cloud streaming",
+        description: "Live partial transcripts over WebSocket with Deepgram.",
+      },
+      hybrid: {
+        name: "Hybrid",
+        description:
+          "Stream partials from the cloud, then transcribe the final sentence with your chosen engine.",
+      },
+    },
+    settings: {
+      title: "Engine settings",
+      description: "Fine-tune the selected speech recognition engine.",
+    },
+    localModel: {
+      label: "Local model",
+      hint: "Small is fast (~460 MB). Medium and Large need more VRAM.",
+      small: "Small — fastest (~460 MB)",
+      medium: "Medium — balanced (~1.5 GB)",
+      large: "Large v3 Turbo — most accurate (~1.6 GB)",
+    },
+    device: {
+      label: "Device",
+      hint: "Auto uses CUDA when available and falls back to the CPU.",
+      auto: "Auto",
+      cuda: "CUDA (GPU)",
+      cpu: "CPU",
+    },
+    language: {
+      label: "Recognition language",
+      hint: "Language the engine should expect.",
+      cs: "Czech (cs)",
+      en: "English (en)",
+    },
+    nativeNote:
+      "The native ONNX engine ships with a bundled multilingual model. Only the recognition language can be changed here.",
+    cloudHttp: {
+      baseUrl: {
+        label: "API base URL",
+        placeholder: "https://api.groq.com/openai/v1",
+        hint: "OpenAI-compatible endpoint that serves /audio/transcriptions.",
+      },
+      model: {
+        label: "Transcription model",
+        placeholder: "whisper-large-v3-turbo",
+      },
+    },
+    cloudStream: {
+      provider: {
+        label: "Provider",
+        deepgram: "Deepgram",
+      },
+      model: {
+        label: "Streaming model",
+        placeholder: "nova-3",
+      },
+      hint: "Streaming partials use a WebSocket connection. The API key is stored in Windows Credential Manager.",
+    },
+    hybrid: {
+      finalEngine: {
+        label: "Final transcription engine",
+        hint: "Used for the accurate final transcript after you stop speaking.",
+        cloudHttp: "Cloud HTTP",
+        localGpu: "Local GPU (faster-whisper)",
+        localCpu: "Local CPU (faster-whisper)",
+      },
+      streamLabel: "Streaming partials (cloud)",
+    },
+    test: {
+      button: "Test speech recognition",
+      testing: "Testing…",
+      successTitle: "Test completed",
+      errorTitle: "Test failed",
+      hint: "Checks that the selected engine configuration is accepted.",
+    },
+    activation: {
+      title: "Activation & input",
+      description: "Control how Pilot starts and stops listening.",
+    },
+    handsFree: {
+      title: "Hands-free",
+      description:
+        "Keep the microphone open and detect speech automatically with voice activity detection.",
+    },
+    pushToTalk: {
+      title: "Push-to-talk shortcut",
+      description: "Press the shortcut to start and stop recording while hands-free is off.",
+      placeholder: "f9",
+      hint: "Click the field and press the keys, for example F9 or Ctrl+Space.",
+      capturing: "Press keys…",
+      clear: "Clear shortcut",
+    },
+    streamingPartials: {
+      title: "Streaming partials",
+      description: "Show words on screen while you are still speaking (streaming engines only).",
+    },
+    vad: {
+      title: "VAD threshold",
+      description: "How loud a sound must be to count as speech. Lower is more sensitive.",
+      low: "Sensitive",
+      medium: "Balanced",
+      high: "Strict",
+    },
+    silence: {
+      title: "End-of-speech silence",
+      description: "How long Pilot waits in silence before it finishes your sentence.",
+      value: "{value} ms",
+    },
+    microphone: {
+      title: "Microphone",
+      description: "Input device used for voice commands.",
+      label: "Input device",
+      default: "Default microphone",
+      systemDefault: "System default device",
+      fallback: "The device list is unavailable — using the default microphone.",
+      loading: "Looking for microphones…",
+    },
+  },
+  brain: {
+    provider: {
+      title: "Model provider",
+      description:
+        "The brain turns your request into a step-by-step plan. Pick a provider and a model.",
+      label: "Provider",
+    },
+    model: {
+      label: "Model",
+      hint: "Use the provider/model form shown in the examples below.",
+    },
+    spec: {
+      label: "Saved provider string",
+    },
+    examples: {
+      label: "Examples",
+      opencode: "opencode:deepseek/deepseek-flash",
+      openaiCompatible: "openai-compatible:qwen2.5:7b",
+      ollama: "ollama:qwen3:8b",
+      openrouter: "openrouter:anthropic/claude-sonnet-4",
+      deepseek: "deepseek:deepseek-chat",
+      openai: "openai:gpt-4o-mini",
+      auto: "auto",
+      fake: "fake:demo",
+    },
+    providers: {
+      auto: {
+        name: "Auto",
+        description:
+          "Use OpenCode when it is running, otherwise fall back to the offline demo planner.",
+      },
+      opencode: {
+        name: "OpenCode",
+        description: "Local OpenCode service with your configured models.",
+      },
+      "openai-compatible": {
+        name: "OpenAI-compatible",
+        description:
+          "Any OpenAI-compatible /chat/completions endpoint such as LM Studio or vLLM.",
+      },
+      ollama: {
+        name: "Ollama",
+        description: "Local models served by Ollama on port 11434.",
+      },
+      openrouter: {
+        name: "OpenRouter",
+        description: "Hosted models from many vendors through a single API.",
+      },
+      deepseek: {
+        name: "DeepSeek",
+        description: "DeepSeek hosted chat models.",
+      },
+      openai: {
+        name: "OpenAI",
+        description: "OpenAI hosted models.",
+      },
+      "fake:demo": {
+        name: "Demo (offline)",
+        description: "No model calls — returns a fixed demo plan. Great for trying Pilot safely.",
+      },
+    },
+    modelPlaceholder: {
+      opencode: "deepseek/deepseek-flash",
+      "openai-compatible": "qwen2.5:7b",
+      ollama: "qwen3:8b",
+      openrouter: "anthropic/claude-sonnet-4",
+      deepseek: "deepseek-chat",
+      openai: "gpt-4o-mini",
+    },
+    opencode: {
+      section: "OpenCode connection",
+      urlLabel: "OpenCode URL",
+      urlPlaceholder: "http://127.0.0.1:28894",
+      urlHint: "Address of the local OpenCode service.",
+      passwordFileLabel: "OpenCode service.json path",
+      passwordFilePlaceholder: "%USERPROFILE%\\.config\\opencode\\service.json",
+      passwordFileHint:
+        "JSON file with the OpenCode password ({\"password\": \"…\"}). Leave empty to use the default %USERPROFILE%\\.config\\opencode\\service.json.",
+      autoNote:
+        "Used when OpenCode is detected. If it isn't running, Pilot falls back to the offline demo planner.",
+    },
+    compatNote:
+      "The endpoint URL is read from the PILOT_OPENAI_BASE_URL environment variable; the API key is loaded from the secure store.",
+    ollamaNote: "Ollama is expected at http://127.0.0.1:11434/v1. Override it with OLLAMA_BASE_URL.",
+    fakeNote: "No network or API key is needed. Pilot replies with a deterministic demo plan.",
+    autoNote: "Pilot picks the best available provider automatically — no extra credentials required.",
+    keyNote: "The key is stored in Windows Credential Manager and never written to config.json.",
+    behaviour: {
+      title: "Behaviour",
+      description: "Language, screen awareness and confirmation timing.",
+    },
+    language: {
+      label: "Assistant language",
+      hint: "Language Pilot uses for plans and replies.",
+      cs: "Czech",
+      en: "English",
+    },
+    vision: {
+      title: "Vision & screenshots",
+      description: "Attach a screenshot of the active screen to each task so Pilot can see what you see.",
+    },
+    confirmTimeout: {
+      label: "Confirmation timeout",
+      description: "How long Pilot waits for approval of a risky step before treating it as declined.",
+      value: "{value} s",
+    },
+    fastModel: {
+      label: "Fast model",
+      description: "Optional lighter model for quick routing and simple replies.",
+      placeholder: "e.g. deepseek/deepseek-flash",
+    },
+    test: {
+      button: "Test connection",
+      testing: "Testing…",
+      successTitle: "Connection check passed",
+      errorTitle: "Connection check failed",
+      hint: "Runs the provider preflight check without sending a task.",
+    },
+  },
+  mcp: {
+    requiredNote: "The MCP server talks to a running Pilot brain. Start it with pilot serve before using any tool.",
+    server: {
+      title: "MCP server",
+      description: "Expose Pilot tasks to coding agents such as Claude Code, Codex and Cursor.",
+    },
+    enabled: {
+      title: "Enable MCP server",
+      description: "Allow local MCP clients to start and inspect Pilot tasks.",
+    },
+    port: {
+      title: "Server port",
+      description: "Local port for the MCP bridge (1024–65535).",
+      invalid: "Enter a port between 1024 and 65535.",
+    },
+    allowDrive: {
+      title: "Allow drive mode",
+      description: "Let agents control the mouse and keyboard. Risky confirmations are still declined in MCP mode.",
+      warning: "Drive mode gives connected agents real control over your computer. Only enable it for agents you trust.",
+    },
+    token: {
+      title: "Access token",
+      description: "Shared secret that authenticates local MCP clients. Stored in Windows Credential Manager.",
+      configured: "Token configured",
+      notConfigured: "No token yet",
+      generate: "Generate token",
+      regenerate: "Regenerate",
+      copy: "Copy token",
+      copied: "Copied",
+      remove: "Remove token",
+      revealNote: "Copy this token now. For your security it is only shown once and cannot be displayed again.",
+      generateError: "Couldn't generate the token.",
+      copyError: "Couldn't copy the token.",
+      removeError: "Couldn't remove the token.",
+    },
+    snippets: {
+      title: "Connect an agent",
+      description: "Pick your agent and paste the snippet into its configuration.",
+      tabsLabel: "Agent configuration",
+      claude: "Claude Code",
+      codex: "Codex",
+      cursor: "Cursor",
+      claudeHint: "Run this command in a terminal:",
+      codexHint: "Add to ~/.codex/config.toml:",
+      cursorHint: "Add to .cursor/mcp.json (or ~/.cursor/mcp.json):",
+      copy: "Copy snippet",
+      copied: "Copied",
+      copyError: "Couldn't copy to the clipboard.",
+      drive: "Add \"--allow-drive\" to the args only if you enabled drive mode above.",
+      requiresBrain: "Requires a running Pilot brain (pilot serve).",
+    },
+    tools: {
+      title: "Available tools",
+      description: "Every connected agent can call these MCP tools.",
+      note: "Risky steps are never confirmed automatically in MCP mode — they are declined. Drive mode is only available when explicitly allowed above.",
+      names: {
+        pilot_run_task: "Start a natural-language task and return its task id.",
+        pilot_task_status: "Check the status and result of a running or finished task.",
+        pilot_tasks: "List recent tasks with their state and summary.",
+        pilot_stop: "Stop the task that is currently running.",
+        pilot_health: "Check whether the Pilot brain is reachable and ready.",
+      },
+    },
+  },
+  autonomy: {
+    level: {
+      title: "Autonomy level",
+      description: "Choose how much Pilot may do without asking. Every action still passes the safety gate.",
+      current: "Current level: {level} · {name}",
+      recommended: "Recommended default",
+      badge: "Level {level}",
+      runs: "Without asking",
+      confirms: "Still confirms",
+      groupsLabel: "Autonomy level",
+    },
+    levels: {
+      "0": {
+        name: "Prepare",
+        description: "Pilot only plans and shows what it would do. Nothing on your computer changes.",
+        runs: "Planning and previews only",
+        confirms: "Nothing is executed",
+      },
+      "1": {
+        name: "Confirm everything",
+        description: "Pilot may read the screen and plan. Every click, keystroke and scroll waits for your approval.",
+        runs: "Reading the screen and planning",
+        confirms: "Every action line (click, type, scroll, …)",
+      },
+      "2": {
+        name: "Cautious",
+        description: "Common clicks, scrolling and typing into ordinary fields run without asking. Sending, deleting, paying, closing apps and sign-in steps are confirmed.",
+        runs: "Clicks, scrolling and typing in ordinary fields",
+        confirms: "Sending, deleting, paying, closing apps, sign-in",
+      },
+      "3": {
+        name: "Independent",
+        description: "Pilot also handles ordinary navigation and typing on its own. Sending, deleting, paying, closing apps and system changes stay confirmed unless you opt in below.",
+        runs: "Common navigation, forms and typing",
+        confirms: "Deleting, paying, closing apps, system changes",
+      },
+      "4": {
+        name: "Full autonomy",
+        description: "Everything runs without asking, including sending and deleting. Payments, passwords and other hard limits stay off unless you enable them below.",
+        runs: "Sending, deleting and everything else",
+        confirms: "Only the limits you switch on below",
+      },
+    },
+    safety: {
+      title: "Safety switches",
+      description: "Extra permissions that only become available at higher autonomy levels.",
+    },
+    passwords: {
+      title: "Type into password fields",
+      description: "Pilot may type characters you dictate into password fields. It never reads, stores or sends your passwords.",
+      locked: "Available from level 3 (Independent).",
+      warning: "Pilot can now type into password fields. Your passwords are still never read, stored or sent to a model.",
+    },
+    send: {
+      title: "Send without confirmation",
+      description: "Submit forms, send messages and press Enter without asking first.",
+      locked: "Available from level 3 (Independent).",
+      always: "Always on at level 4 (Full autonomy).",
+      active: "Active — Pilot may send and submit without asking.",
+      inactive: "Inactive — every send and submit is confirmed.",
+    },
+    payments: {
+      title: "Allow payments",
+      description: "Let Pilot complete purchases and payment flows without asking.",
+      locked: "Available only at level 4 (Full autonomy).",
+      warning: "Pilot can complete purchases and payments without asking. Money can leave your account — this cannot be undone.",
+    },
+    notes: {
+      title: "Per-app notes",
+      description: "Tell Pilot how to behave in a specific app. Notes are passed to the planner when that app is in focus.",
+      appLabel: "App name",
+      appPlaceholder: "e.g. Microsoft Outlook",
+      noteLabel: "Note",
+      notePlaceholder: "e.g. Never send emails to external domains without asking",
+      add: "Add note",
+      remove: "Remove note for {app}",
+      empty: "No per-app notes yet. Add one above to guide Pilot in a specific app.",
+      invalid: "Enter both an app name and a note.",
+      replaces: "Saving an existing app name updates its note.",
+    },
+    audit: {
+      title: "Recent actions",
+      description: "A record of actions Pilot performed on its own appears here.",
+      empty: "No recent actions",
+      emptyHint: "When Pilot acts on its own, the audit trail shows what it did and when.",
+      loadError: "Couldn't load the audit log.",
+      refresh: "Refresh",
+    },
+    reset: {
+      title: "Reset autonomy",
+      description: "Restores level 2 (Cautious), turns off optional permissions and clears per-app notes.",
+      button: "Reset to defaults",
+      done: "Autonomy settings were reset to defaults.",
+    },
+  },
+  appearance: {
+    theme: {
+      title: "Theme",
+      description: "Choose how Pilot looks. System follows your Windows theme.",
+      dark: "Dark",
+      light: "Light",
+      system: "System",
+      darkHint: "Deep neutral surfaces",
+      lightHint: "Bright, calm surfaces",
+      systemHint: "Match Windows",
+    },
+    accent: {
+      title: "Accent colour",
+      description: "Used for highlights, focus rings and the on-screen listening overlays.",
+    },
+    accents: {
+      amber: "Amber",
+      indigo: "Indigo",
+      cyan: "Cyan",
+      violet: "Violet",
+    },
+    overlays: {
+      title: "On-screen overlays",
+      description: "How Pilot appears while it listens and acts on your computer.",
+    },
+    listeningAnimation: {
+      title: "Listening animation",
+      description: "Show the animated pill with live transcript while Pilot listens.",
+    },
+    controlFrame: {
+      title: "Control frame",
+      description: "Draw a soft glow around every monitor while Pilot is controlling the computer.",
+    },
+    controlFrameOpacity: {
+      title: "Control frame opacity",
+      description: "How strongly the glow is visible.",
+      value: "{value}%",
+    },
+    chipPosition: {
+      title: "Response chip position",
+      description: "Where Pilot shows replies on screen.",
+      bottom: "Bottom",
+      top: "Top",
+    },
+    preview: {
+      title: "Live preview",
+      description: "Preview of the overlays with the selected theme and accent.",
+      chipTitle: "Pilot",
+      chipMessage: "I've summarised yesterday's invoices and saved the report to Documents.",
+      listening: "Listening…",
+      transcript: "“show me yesterday's invoices”",
+      controlFrame: "Pilot is controlling the computer · Esc Esc to stop",
+      desktop: "Desktop preview",
+    },
+  },
+  about: {
+    hero: {
+      description: "A voice-first desktop copilot for Windows. Speak naturally and Pilot plans and carries out the steps with your permission.",
+      build: "Desktop shell · Tauri 2 · React 19",
+    },
+    paths: {
+      title: "Application",
+      description: "Where Pilot keeps its files and which platform it runs on.",
+      version: "Version",
+      configPath: "Config file",
+      dataDir: "Data directory",
+      platform: "Platform",
+      openConfigFolder: "Open config folder",
+      openReadme: "Open README",
+      openError: "Couldn't complete that action.",
+    },
+    diagnostics: {
+      title: "Diagnostics",
+      description: "A quick doctor-style summary of your Pilot installation.",
+      run: "Run diagnostics",
+      running: "Running diagnostics…",
+      error: "Diagnostics couldn't be completed.",
+      empty: "No diagnostics output was returned.",
+    },
+    links: {
+      title: "Links & updates",
+      description: "Release notes, documentation and update checks.",
+      github: "GitHub releases",
+      readme: "README",
+      linksLabel: "Project links",
+    },
+  },
+} as const;
+
+type Widen<T> = {
+  [K in keyof T]: T[K] extends string ? string : Widen<T[K]>;
+};
+
+/** Shape of a complete dictionary (values widened to string). */
+export type Dictionary = Widen<typeof en>;

@@ -57,7 +57,8 @@ if (-not (Test-Path -LiteralPath $installer)) { throw "Instalátor nevznikl: $in
 # SHA256SUMS for the in-app updater: "<sha256>  <filename>" lines.
 $files = @(
     ("Pilot-Setup-{0}.exe" -f $Version),
-    'pilot.exe'
+    'pilot.exe',
+    'pilot-desktop.exe'
 )
 $lines = @()
 foreach ($name in $files) {

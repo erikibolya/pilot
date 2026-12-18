@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "pilot-desktop"
+version = "0.2.0"
+description = "Pilot Desktop — native Tauri v2 tray shell and Settings app for Pilot"
+authors = ["Erik Ibolya"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "pilot_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "pilot-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "=2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "=2.13.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-autostart = "=2.7.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+thiserror = "=2.0.21"
+open = "=5.4.5"
+
+# Sibling crates of the main Pilot workspace (path deps resolved from crates/).
+pilot-settings = { path = "../../../crates/pilot-settings" }
+pilot-update = { path = "../../../crates/pilot-update" }
+pilot-brain = { path = "../../../crates/pilot-brain" }
+pilot-voice = { path = "../../../crates/pilot-voice" }
+pilot-client = { path = "../../../crates/pilot-client" }
+pilot-protocol = { path = "../../../crates/pilot-protocol" }
+pilot-windows = { path = "../../../crates/pilot-windows" }

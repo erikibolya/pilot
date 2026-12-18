@@ -5,8 +5,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use pilot_brain::{start_brain, BrainConfig, BrainHandle};
 use pilot_protocol::{
-    BrainToClient, ClientToBrain, ElementInfo, Mode, Platform, RiskLevel, SessionCreate,
-    SpeechKind, TaskStatus, PROTOCOL_VERSION,
+    AutonomySettings, BrainToClient, ClientToBrain, ElementInfo, Mode, Platform, RiskLevel,
+    SessionCreate, SpeechKind, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -59,6 +59,15 @@ async fn connect_and_create(
     mode: Mode,
     language: Option<&str>,
 ) -> (BrainHandle, Ws, String) {
+    connect_and_create_with_autonomy(config, mode, language, None).await
+}
+
+async fn connect_and_create_with_autonomy(
+    config: BrainConfig,
+    mode: Mode,
+    language: Option<&str>,
+    autonomy: Option<AutonomySettings>,
+) -> (BrainHandle, Ws, String) {
     let handle = start_brain(config).await.expect("start brain");
     let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
     send_client(
@@ -70,6 +79,7 @@ async fn connect_and_create(
             mode,
             private_app: None,
             language: language.map(str::to_string),
+            autonomy,
         }),
     )
     .await;
@@ -465,6 +475,7 @@ async fn protocol_mismatch_is_rejected_and_socket_closed() {
             mode: Mode::DryRun,
             private_app: None,
             language: None,
+            autonomy: None,
         }),
     )
     .await;
@@ -550,6 +561,7 @@ async fn opencode_provider_reports_hosted_service_and_auth_error_per_turn() {
             mode: Mode::DryRun,
             private_app: None,
             language: None,
+            autonomy: None,
         }),
     )
     .await;
@@ -880,6 +892,313 @@ async fn task_control_commands_update_store_without_dispatching() {
         "{logs:?}"
     );
 
+    drop(ws);
+    handle.shutdown();
+}
+
+async fn send_elements_and_text(ws: &mut Ws, session: &str, elements: Vec<ElementInfo>, text: &str) {
+    send_client(
+        ws,
+        &ClientToBrain::Elements {
+            session: session.to_string(),
+            elements,
+        },
+    )
+    .await;
+    send_client(
+        ws,
+        &ClientToBrain::UserText {
+            session: session.to_string(),
+            text: text.to_string(),
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_autonomy_changes_gate_behavior_for_same_script() {
+    let elements = vec![ElementInfo {
+        index: 2,
+        name: "Send".to_string(),
+        role: "Button".to_string(),
+        is_password: false,
+    }];
+    let script = "plan: press #2\ndone \"\"";
+
+    // Level 2 (same as the default): the Send button asks for confirmation.
+    let (mut handle, mut ws, session) = connect_and_create_with_autonomy(
+        fake_config(),
+        Mode::Background,
+        Some("cs"),
+        Some(AutonomySettings {
+            level: 2,
+            ..AutonomySettings::default()
+        }),
+    )
+    .await;
+    send_elements_and_text(&mut ws, &session, elements.clone(), script).await;
+    let confirm_id = loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::ConfirmationRequest {
+                confirm_id,
+                summary,
+                risk,
+                ..
+            } => {
+                assert!(summary.contains("Send"), "{summary}");
+                assert_eq!(risk, RiskLevel::High);
+                break confirm_id;
+            }
+            BrainToClient::Commands { .. } => panic!("level 2 must confirm risky send"),
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => panic!("level 2 task finished before confirmation"),
+            _ => {}
+        }
+    };
+    send_client(
+        &mut ws,
+        &ClientToBrain::ConfirmationReply {
+            session: session.clone(),
+            confirm_id,
+            approved: false,
+        },
+    )
+    .await;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            BrainToClient::Commands { .. } => panic!("denied send must not dispatch"),
+            _ => {}
+        }
+    }
+    drop(ws);
+    handle.shutdown();
+
+    // Level 4: the same script dispatches the Send button directly.
+    let (mut handle, mut ws, session) = connect_and_create_with_autonomy(
+        fake_config(),
+        Mode::Background,
+        Some("cs"),
+        Some(AutonomySettings {
+            level: 4,
+            ..AutonomySettings::default()
+        }),
+    )
+    .await;
+    send_elements_and_text(&mut ws, &session, elements, script).await;
+    let mut dispatched = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Commands { commands, .. } => {
+                assert_eq!(commands.len(), 1);
+                assert_eq!(commands[0].line, "press #2");
+                dispatched = true;
+            }
+            BrainToClient::ConfirmationRequest { .. } => {
+                panic!("level 4 must not confirm sending")
+            }
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(dispatched, "level 4 must dispatch press #2");
+    drop(ws);
+    handle.shutdown();
+
+    // Level 1: even an ordinary click is escalated to confirm_all.
+    let (mut handle, mut ws, session) = connect_and_create_with_autonomy(
+        fake_config(),
+        Mode::Drive,
+        Some("cs"),
+        Some(AutonomySettings {
+            level: 1,
+            ..AutonomySettings::default()
+        }),
+    )
+    .await;
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "plan: click 10 20\ndone \"\"".to_string(),
+        },
+    )
+    .await;
+    let confirm_id = loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::ConfirmationRequest {
+                confirm_id,
+                summary,
+                ..
+            } => {
+                assert!(
+                    summary.starts_with("Povolit akci? kliknout na 10, 20"),
+                    "{summary}"
+                );
+                break confirm_id;
+            }
+            BrainToClient::Commands { .. } => panic!("level 1 must confirm ordinary click"),
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => panic!("level 1 task finished before confirmation"),
+            _ => {}
+        }
+    };
+    send_client(
+        &mut ws,
+        &ClientToBrain::ConfirmationReply {
+            session: session.clone(),
+            confirm_id,
+            approved: false,
+        },
+    )
+    .await;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            BrainToClient::Commands { .. } => panic!("denied click must not dispatch"),
+            _ => {}
+        }
+    }
+    drop(ws);
+    handle.shutdown();
+
+    // Level 0: acting commands are denied with the autonomy_prepare code.
+    let (mut handle, mut ws, session) = connect_and_create_with_autonomy(
+        fake_config(),
+        Mode::Drive,
+        Some("cs"),
+        Some(AutonomySettings {
+            level: 0,
+            ..AutonomySettings::default()
+        }),
+    )
+    .await;
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "plan: click 10 20\ndone \"\"".to_string(),
+        },
+    )
+    .await;
+    let mut saw_deny_log = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Log { message, .. } if message.contains("autonomy_prepare") => {
+                assert!(message.contains("Prepare"), "{message}");
+                saw_deny_log = true;
+            }
+            BrainToClient::Commands { .. } => panic!("level 0 must not dispatch commands"),
+            BrainToClient::ConfirmationRequest { .. } => panic!("level 0 must deny, not confirm"),
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_deny_log,
+        "level 0 must log the autonomy_prepare denial"
+    );
+    drop(ws);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn instant_commands_respect_session_autonomy() {
+    // Default level 2 asks about ctrl+w; covered elsewhere. Level 4 allows it.
+    let (mut handle, mut ws, session) = connect_and_create_with_autonomy(
+        fake_config(),
+        Mode::Drive,
+        Some("cs"),
+        Some(AutonomySettings {
+            level: 4,
+            ..AutonomySettings::default()
+        }),
+    )
+    .await;
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "press ctrl+w".to_string(),
+        },
+    )
+    .await;
+    let mut dispatched = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Commands { commands, .. } => {
+                assert_eq!(commands.len(), 1);
+                assert_eq!(commands[0].line, "press ctrl+w");
+                dispatched = true;
+            }
+            BrainToClient::ConfirmationRequest { .. } => {
+                panic!("level 4 instant command must not confirm ctrl+w")
+            }
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                summary,
+                ..
+            } => {
+                assert_eq!(summary, "Hotovo.");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(dispatched, "level 4 instant command must dispatch");
+    drop(ws);
+    handle.shutdown();
+
+    // Level 0 denies the same instant command.
+    let (mut handle, mut ws, session) = connect_and_create_with_autonomy(
+        fake_config(),
+        Mode::Drive,
+        Some("cs"),
+        Some(AutonomySettings {
+            level: 0,
+            ..AutonomySettings::default()
+        }),
+    )
+    .await;
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "press ctrl+w".to_string(),
+        },
+    )
+    .await;
+    let mut saw_deny_log = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Log { message, .. } if message.contains("autonomy_prepare") => {
+                saw_deny_log = true;
+            }
+            BrainToClient::Commands { .. } => panic!("level 0 must not dispatch instant command"),
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_deny_log, "level 0 must log autonomy_prepare");
     drop(ws);
     handle.shutdown();
 }

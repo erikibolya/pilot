@@ -9,6 +9,10 @@ installer/.build/
 installer/icon.ico
 installer/vendor/
 /target/
+/.tools/
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
 
 # runtime
 config.json

@@ -1,0 +1,196 @@
+/**
+ * Typed contracts shared by the Pilot Settings frontend and the Tauri shell.
+ *
+ * Field names mirror `pilot_settings::PilotConfig` (serde snake_case) so the
+ * same JSON shape travels over Tauri IPC and the browser-preview mock.
+ */
+
+export const APP_VERSION = "0.2.0";
+export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
+export const README_URL = "https://github.com/erikibolya/pilot#readme";
+
+export const LANGUAGES = ["en", "cs"] as const;
+export type AppLanguage = (typeof LANGUAGES)[number];
+
+export const STT_ENGINES = [
+  "local-gpu",
+  "local-cpu",
+  "native-onnx",
+  "cloud-http",
+  "cloud-stream",
+  "hybrid",
+] as const;
+export type SttEngineKind = (typeof STT_ENGINES)[number];
+
+export const LOCAL_MODELS = ["small", "medium", "large-v3-turbo"] as const;
+export type LocalModel = (typeof LOCAL_MODELS)[number];
+
+export const LOCAL_DEVICES = ["auto", "cuda", "cpu"] as const;
+export type LocalDevice = (typeof LOCAL_DEVICES)[number];
+
+export const BRAIN_PROVIDERS = [
+  "auto",
+  "opencode",
+  "openai-compatible",
+  "ollama",
+  "openrouter",
+  "deepseek",
+  "openai",
+  "fake:demo",
+] as const;
+export type BrainProviderKind = (typeof BRAIN_PROVIDERS)[number];
+
+export const THEMES = ["dark", "light", "system"] as const;
+export type ThemePreference = (typeof THEMES)[number];
+
+export const ACCENTS = ["amber", "indigo", "cyan", "violet"] as const;
+export type AccentName = (typeof ACCENTS)[number];
+
+export const CHIP_POSITIONS = ["bottom", "top"] as const;
+export type ChipPosition = (typeof CHIP_POSITIONS)[number];
+
+export const AUTONOMY_LEVELS = [0, 1, 2, 3, 4] as const;
+export type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
+
+export interface GeneralConfig {
+  language: AppLanguage;
+  start_with_windows: boolean;
+  close_to_tray: boolean;
+  check_updates_on_start: boolean;
+}
+
+export interface VoiceConfig {
+  engine: SttEngineKind;
+  language: string;
+  local_model: LocalModel;
+  local_device: LocalDevice;
+  streaming_partials: boolean;
+  hands_free: boolean;
+  push_to_talk_key: string;
+  vad_threshold: number;
+  silence_ms: number;
+  microphone_device: string;
+  cloud_http_base_url: string;
+  cloud_http_model: string;
+  cloud_stream_provider: string;
+  cloud_stream_model: string;
+  hybrid_final_engine: SttEngineKind;
+}
+
+export interface BrainConfig {
+  provider: string;
+  opencode_url: string;
+  opencode_password_file: string;
+  language: string;
+  vision: boolean;
+  confirm_timeout_secs: number;
+  fast_model: string;
+}
+
+/** One per-app note (`pilot_settings::AppNote`). */
+export interface AppNote {
+  app: string;
+  note: string;
+}
+
+export interface AutonomyConfig {
+  level: AutonomyLevel;
+  allow_passwords: boolean;
+  allow_payments: boolean;
+  allow_send_without_confirm: boolean;
+  per_app_notes: AppNote[];
+}
+
+export interface AppearanceConfig {
+  theme: ThemePreference;
+  accent: AccentName;
+  chip_position: ChipPosition;
+  listening_animation: boolean;
+  control_frame: boolean;
+  control_frame_opacity: number;
+}
+
+export interface McpConfig {
+  enabled: boolean;
+  port: number;
+  allow_drive: boolean;
+}
+
+export interface PilotConfig {
+  version: number;
+  general: GeneralConfig;
+  voice: VoiceConfig;
+  brain: BrainConfig;
+  autonomy: AutonomyConfig;
+  appearance: AppearanceConfig;
+  mcp: McpConfig;
+}
+
+export type PilotRuntimeStatus =
+  | "idle"
+  | "listening"
+  | "transcribing"
+  | "thinking"
+  | "acting"
+  | "error";
+
+export interface StatusSnapshot {
+  status: PilotRuntimeStatus;
+  detail: string;
+  provider: string;
+  last_transcript: string;
+  last_reply: string;
+  updated_at: number;
+}
+
+export interface ReleaseInfo {
+  version: string;
+  tag: string;
+  name: string;
+  notes: string;
+  html_url: string;
+  installer_name?: string | null;
+}
+
+export interface UpdateCheckResult {
+  status: "up_to_date" | "available" | "no_releases";
+  current: string;
+  latest?: string;
+  release?: ReleaseInfo;
+}
+
+export interface AppInfo {
+  version: string;
+  config_path: string;
+  data_dir: string;
+  platform: string;
+}
+
+/** Secret store keys used by the Settings UI. */
+export const SECRET_KEYS = {
+  sttCloudHttp: "stt_cloud_http_api_key",
+  sttCloudStream: "stt_cloud_stream_api_key",
+  brainOpenAi: "brain_openai_api_key",
+  brainOpenRouter: "brain_openrouter_api_key",
+  brainDeepSeek: "brain_deepseek_api_key",
+  brainOpenAiCompatible: "brain_openai_compatible_api_key",
+  mcpToken: "mcp_token",
+} as const;
+
+export type SecretKey = (typeof SECRET_KEYS)[keyof typeof SECRET_KEYS];
+
+export function cloneConfig(config: PilotConfig): PilotConfig {
+  return structuredClone(config);
+}
+
+export function isSttEngine(value: unknown): value is SttEngineKind {
+  return typeof value === "string" && (STT_ENGINES as readonly string[]).includes(value);
+}
+
+export function isLanguage(value: unknown): value is AppLanguage {
+  return typeof value === "string" && (LANGUAGES as readonly string[]).includes(value);
+}
+
+export function isValidSecretKey(key: string): boolean {
+  return /^[a-z0-9_.-]{1,64}$/.test(key);
+}

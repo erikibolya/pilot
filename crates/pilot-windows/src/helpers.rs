@@ -4,8 +4,9 @@
 //! be unit tested on every platform without creating windows or sending input.
 
 // Only the Windows backend consumes these helpers; the non-Windows stub build
-// keeps them compiled so the pure unit tests still run everywhere.
-#![cfg_attr(not(windows), allow(dead_code))]
+// keeps them compiled so the pure unit tests still run everywhere, and some
+// legacy chip layout helpers are only exercised by those tests.
+#![allow(dead_code)]
 
 /// Chip font size in logical pixels at 96 DPI.
 pub const CHIP_FONT_PX: i32 = 34;

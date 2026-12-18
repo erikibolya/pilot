@@ -1387,6 +1387,7 @@ mod tests {
             mode: pilot_protocol::Mode::DryRun,
             language: "cs".to_string(),
             history: Vec::new(),
+            autonomy: pilot_protocol::AutonomySettings::default(),
         }
     }
 

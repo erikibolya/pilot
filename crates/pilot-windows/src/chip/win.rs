@@ -6,62 +6,117 @@
 //! thread with a classic `GetMessageW` loop. Callers only post messages to that
 //! thread through a channel plus `PostMessageW(WM_APP_WAKE)`, so `show_text`
 //! and `hide` never block and never touch the desktop focus.
+//!
+//! Visuals are rendered in software into a premultiplied BGRA DIB and
+//! presented with `UpdateLayeredWindow(ULW_ALPHA)`: a dark-glass rounded card
+//! with a subtle vertical gradient, 1 px hairline border, soft shadow/amber
+//! glow, an amber accent bar on the left and 30 px semibold Segoe UI text.
+//! Fade-in / fade-out animations run on a 16 ms timer; the auto-hide duration
+//! (`chip_duration_ms`) is unchanged and starts the fade-out.
 
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetDC, GetDeviceCaps, GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_WORDBREAK, FF_DONTCARE, FW_BOLD,
-    LOGPIXELSX, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
-    VARIABLE_PITCH,
-};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::helpers::{
-    chip_duration_ms, chip_duration_secs, chip_layout, chip_text_max_width, rgb, sanitize_scale,
-    scale_px, to_wide, to_wide_nul, ChipLayout, CHIP_FONT_PX,
+    chip_duration_ms, chip_duration_secs, sanitize_scale, scale_px, to_wide_nul,
+};
+use crate::render::{
+    ease_out_cubic, measure_wrapped, present_layered, primary_work_area, primary_screen_size,
+    render_wrapped_exact, screen_scale, Canvas, TextAlign, TextMask, WEIGHT_SEMIBOLD,
 };
 
 const CLASS_NAME: &str = "PilotChipOverlayWnd";
-const FONT_FACE: &str = "Segoe UI";
 /// Wake-up message posted by `Chip::show_text` / `Chip::hide` / `Drop`.
 const WM_APP_WAKE: u32 = WM_APP + 1;
 /// Auto-hide timer id.
 const TIMER_ID: usize = 1;
-/// Overall opacity of the layered window (0..=255).
-const CHIP_ALPHA: u8 = 240;
+/// Fade animation timer id (~60 fps).
+const TIMER_ANIM: usize = 2;
+const ANIM_INTERVAL_MS: u32 = 16;
 
-const COLOR_BACKGROUND: u32 = rgb(22, 25, 32);
-const COLOR_BORDER: u32 = rgb(76, 86, 108);
-const COLOR_TEXT: u32 = rgb(246, 247, 250);
+// ---- Visual metrics (logical pixels at 96 DPI) -----------------------------
+/// Chip text size (Segoe UI semibold).
+const TEXT_PX: i32 = 30;
+/// Corner radius of the glass card.
+const RADIUS: i32 = 22;
+/// Vertical padding inside the card.
+const PAD_V: i32 = 20;
+/// Right padding after the text.
+const PAD_RIGHT: i32 = 34;
+/// Distance from the card's left edge to the amber accent bar.
+const ACCENT_LEFT: i32 = 20;
+/// Width of the amber accent bar.
+const ACCENT_WIDTH: i32 = 4;
+/// Gap between the accent bar and the text.
+const ACCENT_GAP: i32 = 14;
+/// Minimum card height (keeps the accent bar and single-line text balanced).
+const MIN_CARD_HEIGHT: i32 = 40;
+/// Narrowest card width.
+const MIN_CARD_WIDTH: i32 = 240;
+/// Maximum card width as a fraction of the primary screen width.
+const MAX_CARD_FRACTION: f32 = 0.62;
+/// Gap between the card and the bottom of the work area (above the taskbar).
+const BOTTOM_MARGIN: i32 = 110;
+/// Shadow / glow margin around the card inside the layered window.
+const GLOW_MARGIN: i32 = 22;
+/// Fade-in and fade-out durations in milliseconds.
+const FADE_IN_MS: f32 = 150.0;
+const FADE_OUT_MS: f32 = 120.0;
+
+const SURFACE_TOP: [u8; 3] = [25, 28, 37];
+const SURFACE_BOTTOM: [u8; 3] = [16, 18, 25];
+/// Dark glass opacity (~238/255).
+const SURFACE_ALPHA: f32 = 238.0 / 255.0;
+const BORDER_COLOR: [u8; 3] = [70, 78, 96];
+const TEXT_COLOR: [u8; 3] = [246, 247, 250];
+const ACCENT_COLOR: [u8; 3] = [255, 176, 32];
 
 /// Commands from the public handle to the UI thread.
 enum ChipMsg {
     Show(String),
     Hide,
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fade {
+    None,
+    In { from: f32 },
+    Out { from: f32 },
+}
+
+struct ChipVisual {
+    window_x: i32,
+    window_y: i32,
+    window_width: i32,
+    window_height: i32,
+    card_left: i32,
+    card_top: i32,
+    card_width: i32,
+    card_height: i32,
+    text_x: i32,
+    text_y: i32,
+    glow: i32,
+    scale: f32,
 }
 
 /// State owned by the UI thread and stored in `GWLP_USERDATA`.
@@ -71,13 +126,14 @@ enum ChipMsg {
 struct UiState {
     rx: Receiver<ChipMsg>,
     hwnd: HWND,
-    text: Vec<u16>,
+    canvas: Option<Canvas>,
+    text: String,
+    layout: Option<ChipVisual>,
+    mask: Option<TextMask>,
     visible: bool,
-    scale: f32,
-    font_px: i32,
-    pad_h: i32,
-    pad_v: i32,
-    radius: i32,
+    alpha: f32,
+    fading: Fade,
+    fade_started: Instant,
 }
 
 /// A handle to the speech chip overlay thread.
@@ -126,7 +182,7 @@ impl Chip {
         }
     }
 
-    /// Hide the chip right away.
+    /// Hide the chip right away (fades out over ~120 ms).
     pub fn hide(&self) {
         if self.tx.send(ChipMsg::Hide).is_ok() {
             self.wake();
@@ -185,7 +241,8 @@ pub fn show_chip_blocking(text: &str, seconds: f32) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn chip_thread(rx: Receiver<ChipMsg>, ready_tx: Sender<Result<isize, String>>) {
-    let hwnd = match create_window() {
+    // SAFETY: called on the dedicated chip UI thread.
+    let hwnd = match unsafe { create_window() } {
         Ok(hwnd) => hwnd,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
@@ -193,26 +250,27 @@ fn chip_thread(rx: Receiver<ChipMsg>, ready_tx: Sender<Result<isize, String>>) {
         }
     };
 
-    // SAFETY: `hwnd` is a valid window created on this thread. We store a
-    // stable pointer to the boxed state in GWLP_USERDATA; the box lives until
-    // after the message loop ends.
     let mut state = Box::new(UiState {
         rx,
         hwnd,
-        text: Vec::new(),
+        canvas: None,
+        text: String::new(),
+        layout: None,
+        mask: None,
         visible: false,
-        scale: 1.0,
-        font_px: scale_px(CHIP_FONT_PX, 1.0),
-        pad_h: 0,
-        pad_v: 0,
-        radius: 0,
+        alpha: 0.0,
+        fading: Fade::None,
+        fade_started: Instant::now(),
     });
+    // SAFETY: `state` is boxed and outlives the message loop; the pointer is
+    // only read from window messages on this thread.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state) as *mut UiState as isize);
     }
 
     if ready_tx.send(Ok(hwnd as isize)).is_err() {
         // The spawner disappeared before receiving the handle; tear down.
+        // SAFETY: `hwnd` was created on this thread and is no longer used.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
@@ -236,64 +294,54 @@ fn chip_thread(rx: Receiver<ChipMsg>, ready_tx: Sender<Result<isize, String>>) {
     // process so concurrent `Chip` instances can share it without races.
 }
 
-fn create_window() -> Result<HWND, String> {
-    // SAFETY: every pointer passed to Win32 points to a live local buffer for
-    // the duration of the call; all handles are checked before use.
-    unsafe {
-        let hinstance = GetModuleHandleW(null());
-        let class = to_wide_nul(CLASS_NAME);
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: class.as_ptr(),
-            hIconSm: null_mut(),
-        };
-        if RegisterClassExW(&wc) == 0 {
-            let err = GetLastError();
-            if err != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(format!("nelze registrovat třídu overlay (chyba {err})"));
-            }
+// SAFETY: registers the window class and creates the hidden layered popup on
+// the calling UI thread; handles are released on failure.
+unsafe fn create_window() -> Result<HWND, String> {
+    let hinstance = GetModuleHandleW(null());
+    let class = to_wide_nul(CLASS_NAME);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: null_mut(),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: null_mut(),
+    };
+    if RegisterClassExW(&wc) == 0 {
+        let err = GetLastError();
+        if err != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(format!("nelze registrovat třídu overlay (chyba {err})"));
         }
-
-        let ex_style =
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-        let hwnd = CreateWindowExW(
-            ex_style,
-            class.as_ptr(),
-            class.as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            null_mut(),
-            null_mut(),
-            hinstance,
-            null(),
-        );
-        if hwnd.is_null() {
-            let err = GetLastError();
-            UnregisterClassW(class.as_ptr(), hinstance);
-            return Err(format!("nelze vytvořit okno overlay (chyba {err})"));
-        }
-
-        // Alpha-blend the whole layered window (no colour key).
-        if SetLayeredWindowAttributes(hwnd, 0, CHIP_ALPHA, LWA_ALPHA) == 0 {
-            let err = GetLastError();
-            DestroyWindow(hwnd);
-            UnregisterClassW(class.as_ptr(), hinstance);
-            return Err(format!("nelze nastavit průhlednost overlay (chyba {err})"));
-        }
-        Ok(hwnd)
     }
+
+    let ex_style =
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+    let hwnd = CreateWindowExW(
+        ex_style,
+        class.as_ptr(),
+        class.as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        null_mut(),
+        null_mut(),
+        hinstance,
+        null(),
+    );
+    if hwnd.is_null() {
+        let err = GetLastError();
+        UnregisterClassW(class.as_ptr(), hinstance);
+        return Err(format!("nelze vytvořit okno overlay (chyba {err})"));
+    }
+    Ok(hwnd)
 }
 
 // SAFETY: `hwnd` is a valid window created on this thread. The pointer is
@@ -315,19 +363,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == TIMER_ID => {
             if !state.is_null() {
-                hide_now(&mut *state);
+                (*state).begin_fade_out();
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_ANIM => {
+            if !state.is_null() {
+                (*state).tick_anim();
             }
             0
         }
         WM_PAINT => {
-            if state.is_null() {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                if !hdc.is_null() {
-                    EndPaint(hwnd, &ps);
-                }
-            } else {
-                paint(hwnd, &*state);
+            // UpdateLayeredWindow presents the pixels; just validate the region.
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                EndPaint(hwnd, &ps);
             }
             0
         }
@@ -356,87 +407,310 @@ unsafe fn process_messages(state: &mut UiState) {
     for msg in messages {
         match msg {
             ChipMsg::Quit => {
+                KillTimer(state.hwnd, TIMER_ID);
+                KillTimer(state.hwnd, TIMER_ANIM);
                 DestroyWindow(state.hwnd);
                 break;
             }
-            ChipMsg::Hide => hide_now(state),
+            ChipMsg::Hide => state.begin_fade_out(),
             ChipMsg::Show(text) => {
                 if text.trim().is_empty() {
-                    hide_now(state);
+                    state.begin_fade_out();
                 } else {
-                    show_text_now(state, &text);
+                    state.show_text_now(&text);
                 }
             }
         }
     }
 }
 
-// SAFETY: `state.hwnd` is a live window owned by the current thread.
-unsafe fn apply_geometry(state: &UiState, layout: &ChipLayout) {
-    let hwnd = state.hwnd;
-    SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        layout.x,
-        layout.y,
-        layout.width,
-        layout.height,
-        SWP_NOACTIVATE,
+// ---------------------------------------------------------------------------
+// Layout & animation
+// ---------------------------------------------------------------------------
+
+/// Measure `text` and compute the visual layout for the current screen, work
+/// area and DPI scale. Returns the layout plus the cached text coverage mask.
+// SAFETY: queries system metrics / work area and rasterises a GDI text mask.
+unsafe fn build_visual(text: &str) -> (ChipVisual, Option<TextMask>) {
+    let trimmed = text.trim();
+    let scale = sanitize_scale(screen_scale());
+    let font_px = scale_px(TEXT_PX, scale);
+    let screen = primary_screen_size();
+    let work = primary_work_area();
+    let glow = scale_px(GLOW_MARGIN, scale);
+    let inset_left = scale_px(ACCENT_LEFT + ACCENT_WIDTH + ACCENT_GAP, scale);
+    let pad_right = scale_px(PAD_RIGHT, scale);
+    let pad_v = scale_px(PAD_V, scale);
+    let min_w = scale_px(MIN_CARD_WIDTH, scale);
+    let max_w = (((screen.0.max(1) as f32) * MAX_CARD_FRACTION).round() as i32).max(min_w);
+    let text_area_w = (max_w - inset_left - pad_right).max(40);
+
+    let (measured_w, measured_h) =
+        measure_wrapped(trimmed, font_px, WEIGHT_SEMIBOLD, text_area_w, TextAlign::Left);
+    let card_w = (measured_w.max(1) + inset_left + pad_right).clamp(min_w, max_w);
+    let card_h = (measured_h.max(font_px) + 2 * pad_v)
+        .max(2 * pad_v + scale_px(MIN_CARD_HEIGHT, scale));
+    let window_w = card_w + 2 * glow;
+    let window_h = card_h + 2 * glow;
+
+    let (work_l, work_t, work_r, work_b) = work;
+    let work_w = (work_r - work_l).max(1);
+    let mut window_x = work_l + ((work_w - window_w) / 2).max(0);
+    if window_x + window_w > work_r {
+        window_x = (work_r - window_w).max(work_l);
+    }
+    if window_x < work_l {
+        window_x = work_l;
+    }
+    let card_y_abs = (work_b - scale_px(BOTTOM_MARGIN, scale) - card_h).max(work_t);
+    let window_y = card_y_abs - glow;
+
+    let mask = render_wrapped_exact(
+        trimmed,
+        font_px,
+        WEIGHT_SEMIBOLD,
+        measured_w.max(1) + 2,
+        measured_h.max(1) + 2,
+        TextAlign::Left,
     );
-    let diameter = (layout.radius * 2).max(2);
-    let rgn = CreateRoundRectRgn(
-        0,
-        0,
-        layout.width + 1,
-        layout.height + 1,
-        diameter,
-        diameter,
-    );
-    if !rgn.is_null() {
-        // On success the system owns the region and frees it with the window
-        // or when a new region replaces it; on failure we still own it.
-        if SetWindowRgn(hwnd, rgn, 1) == 0 {
-            DeleteObject(rgn);
+    let mask_h = mask.as_ref().map(|m| m.height).unwrap_or(measured_h.max(1));
+    let card_left = glow;
+    let card_top = glow;
+    let text_x = card_left + inset_left;
+    let text_y = card_top + (card_h - mask_h) / 2;
+
+    let visual = ChipVisual {
+        window_x,
+        window_y,
+        window_width: window_w,
+        window_height: window_h,
+        card_left,
+        card_top,
+        card_width: card_w,
+        card_height: card_h,
+        text_x,
+        text_y,
+        glow,
+        scale,
+    };
+    (visual, mask)
+}
+
+impl UiState {
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn show_text_now(&mut self, text: &str) {
+        let (visual, mask) = build_visual(text);
+        let recreate = match self.canvas.as_ref() {
+            Some(canvas) => {
+                canvas.width() != visual.window_width || canvas.height() != visual.window_height
+            }
+            None => true,
+        };
+        if recreate {
+            self.canvas = Canvas::new(visual.window_width, visual.window_height).ok();
+        }
+        if self.canvas.is_none() {
+            return;
+        }
+        self.text = text.trim().to_string();
+        self.layout = Some(visual);
+        self.mask = mask;
+
+        // Auto-hide timing is unchanged: chip_duration_ms from the last show.
+        KillTimer(self.hwnd, TIMER_ID);
+        SetTimer(self.hwnd, TIMER_ID, chip_duration_ms(&self.text), None);
+
+        if !self.visible {
+            self.visible = true;
+            self.alpha = 0.0;
+            self.fading = Fade::In { from: 0.0 };
+            self.fade_started = Instant::now();
+            self.render_frame();
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            self.start_anim_timer();
+        } else {
+            match self.fading {
+                Fade::Out { .. } => {
+                    self.fading = Fade::In { from: self.alpha };
+                    self.fade_started = Instant::now();
+                    self.start_anim_timer();
+                }
+                Fade::In { .. } => {}
+                Fade::None => self.alpha = 1.0,
+            }
+            self.render_frame();
         }
     }
-}
 
-// SAFETY: `state.hwnd` is a live window owned by the current thread.
-unsafe fn show_text_now(state: &mut UiState, text: &str) {
-    let wide = to_wide(text);
-    if wide.is_empty() {
-        hide_now(state);
-        return;
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn start_anim_timer(&self) {
+        SetTimer(self.hwnd, TIMER_ANIM, ANIM_INTERVAL_MS, None);
     }
-    let (layout, scale) = compute_layout(&wide);
-    state.text = wide;
-    state.scale = scale;
-    state.font_px = layout.font_px;
-    state.pad_h = layout.pad_h;
-    state.pad_v = layout.pad_v;
-    state.radius = layout.radius;
 
-    let hwnd = state.hwnd;
-    apply_geometry(state, &layout);
-    KillTimer(hwnd, TIMER_ID);
-    SetTimer(hwnd, TIMER_ID, chip_duration_ms(text), None);
-    if !state.visible {
-        state.visible = true;
-        // Show without activating: never call SetForegroundWindow here.
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn begin_fade_out(&mut self) {
+        KillTimer(self.hwnd, TIMER_ID);
+        if !self.visible {
+            return;
+        }
+        if matches!(self.fading, Fade::Out { .. }) {
+            return;
+        }
+        if self.alpha <= 0.01 {
+            self.finish_hide();
+            return;
+        }
+        self.fading = Fade::Out { from: self.alpha };
+        self.fade_started = Instant::now();
+        self.start_anim_timer();
     }
-    InvalidateRect(hwnd, null(), 0);
-}
 
-// SAFETY: `state.hwnd` is a live window owned by the current thread.
-unsafe fn hide_now(state: &mut UiState) {
-    let hwnd = state.hwnd;
-    KillTimer(hwnd, TIMER_ID);
-    if state.visible {
-        state.visible = false;
-        ShowWindow(hwnd, SW_HIDE);
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn finish_hide(&mut self) {
+        KillTimer(self.hwnd, TIMER_ID);
+        KillTimer(self.hwnd, TIMER_ANIM);
+        if self.visible {
+            self.visible = false;
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.alpha = 0.0;
+        self.fading = Fade::None;
+        self.text.clear();
+        self.mask = None;
     }
-    state.text.clear();
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn tick_anim(&mut self) {
+        let elapsed = self.fade_started.elapsed().as_millis() as f32;
+        match self.fading {
+            Fade::None => {
+                KillTimer(self.hwnd, TIMER_ANIM);
+            }
+            Fade::In { from } => {
+                let t = (elapsed / FADE_IN_MS).clamp(0.0, 1.0);
+                self.alpha = from + (1.0 - from) * ease_out_cubic(t);
+                if t >= 1.0 {
+                    self.alpha = 1.0;
+                    self.fading = Fade::None;
+                    KillTimer(self.hwnd, TIMER_ANIM);
+                }
+                if self.visible {
+                    self.render_frame();
+                }
+            }
+            Fade::Out { from } => {
+                let t = (elapsed / FADE_OUT_MS).clamp(0.0, 1.0);
+                self.alpha = from * (1.0 - ease_out_cubic(t));
+                if t >= 1.0 {
+                    self.finish_hide();
+                    return;
+                }
+                if self.visible {
+                    self.render_frame();
+                }
+            }
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live layered window owned by the current thread.
+    unsafe fn render_frame(&mut self) {
+        let (Some(canvas), Some(layout)) = (self.canvas.as_mut(), self.layout.as_ref()) else {
+            return;
+        };
+        let s = layout.scale;
+        canvas.clear();
+
+        let l = layout.card_left as f32;
+        let t = layout.card_top as f32;
+        let r = l + layout.card_width as f32;
+        let b = t + layout.card_height as f32;
+        let radius = (scale_px(RADIUS, s) as f32)
+            .min((b - t) * 0.5)
+            .min((r - l) * 0.5);
+
+        // Soft drop shadow + subtle amber glow around the glass card.
+        canvas.glow_rounded_rect(
+            l,
+            t,
+            r,
+            b,
+            radius,
+            layout.glow as f32 * 0.85,
+            [0, 0, 0],
+            0.38,
+            2.0,
+        );
+        canvas.glow_rounded_rect(l, t, r, b, radius, 15.0 * s, ACCENT_COLOR, 0.10, 2.0);
+
+        // Dark glass surface with a vertical gradient and hairline border.
+        canvas.fill_rounded_rect_v(
+            l,
+            t,
+            r,
+            b,
+            radius,
+            SURFACE_TOP,
+            SURFACE_BOTTOM,
+            SURFACE_ALPHA,
+        );
+        canvas.stroke_rounded_rect(
+            l + 0.8 * s,
+            t + 0.8 * s,
+            r - 0.8 * s,
+            b - 0.8 * s,
+            (radius - 0.8 * s).max(0.0),
+            1.2 * s,
+            [255, 255, 255],
+            0.06,
+        );
+        canvas.stroke_rounded_rect(l, t, r, b, radius, 1.25 * s, BORDER_COLOR, 0.95);
+
+        // Amber accent bar on the left with a soft glow.
+        let bar_w = (ACCENT_WIDTH as f32 * s).max(2.0);
+        let bar_h = ((b - t) * 0.56).clamp(22.0 * s, 54.0 * s);
+        let bar_x = l + ACCENT_LEFT as f32 * s;
+        let bar_y = t + ((b - t) - bar_h) * 0.5;
+        canvas.glow_rounded_rect(
+            bar_x,
+            bar_y,
+            bar_x + bar_w,
+            bar_y + bar_h,
+            bar_w * 0.5,
+            7.0 * s,
+            ACCENT_COLOR,
+            0.42,
+            2.0,
+        );
+        canvas.fill_rounded_rect_v(
+            bar_x,
+            bar_y,
+            bar_x + bar_w,
+            bar_y + bar_h,
+            bar_w * 0.5,
+            [255, 204, 102],
+            [244, 146, 24],
+            1.0,
+        );
+
+        // 30 px semibold white text.
+        if let Some(mask) = self.mask.as_ref() {
+            canvas.composite_mask(layout.text_x, layout.text_y, mask, TEXT_COLOR, 0.98);
+        }
+
+        if self.alpha < 1.0 {
+            canvas.scale_alpha(self.alpha);
+        }
+        present_layered(self.hwnd, canvas, layout.window_x, layout.window_y);
+    }
 }
 
 // SAFETY: `state.hwnd` is a live window owned by the current thread.
@@ -444,237 +718,17 @@ unsafe fn relayout(state: &mut UiState) {
     if !state.visible || state.text.is_empty() {
         return;
     }
-    let wide = state.text.clone();
-    let (layout, scale) = compute_layout(&wide);
-    state.scale = scale;
-    state.font_px = layout.font_px;
-    state.pad_h = layout.pad_h;
-    state.pad_v = layout.pad_v;
-    state.radius = layout.radius;
-    apply_geometry(state, &layout);
-    InvalidateRect(state.hwnd, null(), 0);
-}
-
-// ---------------------------------------------------------------------------
-// Layout & painting
-// ---------------------------------------------------------------------------
-
-/// Scale factor of the screen DC relative to 96 DPI. `GetDeviceCaps` is
-/// DPI-virtualised for DPI-unaware callers, so it always matches the
-/// coordinate space returned by `GetSystemMetrics` / `SystemParametersInfoW`.
-// SAFETY: uses only the screen DC, which is released before returning.
-unsafe fn screen_scale() -> f32 {
-    let screen_dc = GetDC(null_mut());
-    if screen_dc.is_null() {
-        return 1.0;
-    }
-    let dpi = GetDeviceCaps(screen_dc, LOGPIXELSX as i32);
-    ReleaseDC(null_mut(), screen_dc);
-    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-    sanitize_scale(scale)
-}
-
-// SAFETY: creates and deletes its own GDI objects; no message dispatch.
-unsafe fn measure_text(wide: &[u16], scale: f32, max_text_w: i32) -> (i32, i32) {
-    let font_px = scale_px(CHIP_FONT_PX, scale);
-    if wide.is_empty() {
-        return (0, 0);
-    }
-    let mem_dc = CreateCompatibleDC(null_mut());
-    if mem_dc.is_null() {
-        return (max_text_w.min(160), font_px);
-    }
-    let face = to_wide_nul(FONT_FACE);
-    let font = CreateFontW(
-        -font_px,
-        0,
-        0,
-        0,
-        FW_BOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (VARIABLE_PITCH | FF_DONTCARE) as u32,
-        face.as_ptr(),
-    );
-    // GDI maps a missing face to the closest installed font; keep a stock font
-    // as a hard fallback if creation itself fails.
-    let created = !font.is_null();
-    let font = if created {
-        font
-    } else {
-        GetStockObject(DEFAULT_GUI_FONT)
-    };
-    let old = SelectObject(mem_dc, font);
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: max_text_w.max(40),
-        bottom: 0,
-    };
-    DrawTextW(
-        mem_dc,
-        wide.as_ptr(),
-        wide.len() as i32,
-        &mut rc,
-        DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX,
-    );
-    SelectObject(mem_dc, old);
-    if created {
-        DeleteObject(font);
-    }
-    DeleteDC(mem_dc);
-    let width = (rc.right - rc.left).max(0);
-    let height = (rc.bottom - rc.top).max(0);
-    if height <= 0 {
-        (width, font_px)
-    } else {
-        (width, height)
-    }
-}
-
-// SAFETY: queries system metrics / work area and measures text with temporary
-// GDI objects.
-unsafe fn compute_layout(wide: &[u16]) -> (ChipLayout, f32) {
-    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1);
-    let mut work_rc = RECT::default();
-    let ok = SystemParametersInfoW(
-        SPI_GETWORKAREA,
-        0,
-        (&mut work_rc as *mut RECT).cast::<c_void>(),
-        0,
-    );
-    let work = if ok != 0 && work_rc.right > work_rc.left && work_rc.bottom > work_rc.top {
-        (work_rc.left, work_rc.top, work_rc.right, work_rc.bottom)
-    } else {
-        (0, 0, screen_w, screen_h)
-    };
-    let scale = screen_scale();
-    let max_text_w = chip_text_max_width(screen_w, scale);
-    let (text_w, text_h) = measure_text(wide, scale, max_text_w);
-    let layout = chip_layout(screen_w, work, text_w, text_h, scale);
-    (layout, scale)
-}
-
-// SAFETY: `hwnd` is a live window; GDI handles are checked and released.
-unsafe fn paint(hwnd: HWND, state: &UiState) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    if !hdc.is_null() {
-        paint_client(hdc, hwnd, state);
-        EndPaint(hwnd, &ps);
-    }
-}
-
-// SAFETY: draws into `hdc` using a memory DC / bitmap pair that is released
-// before returning.
-unsafe fn paint_client(hdc: windows_sys::Win32::Graphics::Gdi::HDC, hwnd: HWND, state: &UiState) {
-    let mut rc = RECT::default();
-    if GetClientRect(hwnd, &mut rc) == 0 {
-        return;
-    }
-    let width = rc.right - rc.left;
-    let height = rc.bottom - rc.top;
-    if width <= 0 || height <= 0 {
-        return;
-    }
-    let mem_dc = CreateCompatibleDC(hdc);
-    if mem_dc.is_null() {
-        return;
-    }
-    let bmp = CreateCompatibleBitmap(hdc, width, height);
-    if bmp.is_null() {
-        DeleteDC(mem_dc);
-        return;
-    }
-    let old_bmp = SelectObject(mem_dc, bmp);
-
-    // Dark background.
-    let bg = CreateSolidBrush(COLOR_BACKGROUND);
-    if !bg.is_null() {
-        FillRect(mem_dc, &rc, bg);
-        DeleteObject(bg);
-    }
-
-    // Subtle rounded border (the region already clips the outer corners).
-    let pen_w = (state.scale.round() as i32).max(1);
-    let pen = CreatePen(PS_SOLID, pen_w, COLOR_BORDER);
-    if !pen.is_null() {
-        let inset = (pen_w / 2).max(1);
-        let old_pen = SelectObject(mem_dc, pen);
-        let null_brush = GetStockObject(NULL_BRUSH);
-        let old_brush = SelectObject(mem_dc, null_brush);
-        let diameter = (state.radius * 2).max(2);
-        RoundRect(
-            mem_dc,
-            inset,
-            inset,
-            width - inset,
-            height - inset,
-            diameter,
-            diameter,
-        );
-        SelectObject(mem_dc, old_brush);
-        SelectObject(mem_dc, old_pen);
-        DeleteObject(pen);
-    }
-
-    // Big white bold text, centred and word-wrapped.
-    if !state.text.is_empty() {
-        let face = to_wide_nul(FONT_FACE);
-        let font = CreateFontW(
-            -state.font_px,
-            0,
-            0,
-            0,
-            FW_BOLD as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (VARIABLE_PITCH | FF_DONTCARE) as u32,
-            face.as_ptr(),
-        );
-        let created = !font.is_null();
-        let font = if created {
-            font
-        } else {
-            GetStockObject(DEFAULT_GUI_FONT)
-        };
-        let old_font = SelectObject(mem_dc, font);
-        SetBkMode(mem_dc, TRANSPARENT as i32);
-        SetTextColor(mem_dc, COLOR_TEXT);
-        let mut text_rc = RECT {
-            left: state.pad_h,
-            top: state.pad_v,
-            right: width - state.pad_h,
-            bottom: height - state.pad_v,
-        };
-        if text_rc.right > text_rc.left && text_rc.bottom > text_rc.top {
-            DrawTextW(
-                mem_dc,
-                state.text.as_ptr(),
-                state.text.len() as i32,
-                &mut text_rc,
-                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
-            );
+    let (visual, mask) = build_visual(&state.text);
+    let recreate = match state.canvas.as_ref() {
+        Some(canvas) => {
+            canvas.width() != visual.window_width || canvas.height() != visual.window_height
         }
-        SelectObject(mem_dc, old_font);
-        if created {
-            DeleteObject(font);
-        }
+        None => true,
+    };
+    if recreate {
+        state.canvas = Canvas::new(visual.window_width, visual.window_height).ok();
     }
-
-    BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(mem_dc);
+    state.layout = Some(visual);
+    state.mask = mask;
+    state.render_frame();
 }

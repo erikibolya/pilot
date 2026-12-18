@@ -11,13 +11,14 @@ members = [
     "crates/pilot-capture",
     "crates/pilot-mcp",
     "crates/pilot-voice",
+    "crates/pilot-settings",
     "crates/pilot-update",
     "crates/pilot-app",
     "crates/pilot-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["Erik Ibolya"]

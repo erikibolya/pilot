@@ -19,8 +19,8 @@ use pilot_core::{
 use pilot_gate::GateDecision;
 use pilot_lines::Command;
 use pilot_protocol::{
-    BrainToClient, ClientToBrain, CommandLine, ElementInfo, FrameImage, Mode, SessionCreated,
-    SpeechKind, TaskStatus, PROTOCOL_VERSION,
+    AutonomySettings, BrainToClient, ClientToBrain, CommandLine, ElementInfo, FrameImage, Mode,
+    SessionCreated, SpeechKind, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -41,6 +41,7 @@ struct SessionMeta {
     id: String,
     mode: Mode,
     language: String,
+    autonomy: AutonomySettings,
 }
 
 struct ActiveTask {
@@ -60,6 +61,7 @@ struct TaskContext {
     session: String,
     task_id: String,
     mode: Mode,
+    autonomy: AutonomySettings,
     confirm_timeout: Duration,
     tx: mpsc::UnboundedSender<TaskMsg>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
@@ -341,6 +343,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         id: format!("s{number}"),
         mode: create.mode,
         language: resolve_language(create.language.as_deref(), &state.config.language),
+        autonomy: create.autonomy.unwrap_or_default().clamped(),
     };
     let created = BrainToClient::SessionCreated(SessionCreated {
         session: meta.id.clone(),
@@ -540,6 +543,7 @@ async fn handle_client_message(
                 mode: meta.mode,
                 language: meta.language.clone(),
                 history: history_snapshot,
+                autonomy: meta.autonomy.clone(),
             };
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let context = TaskContext {
@@ -547,6 +551,7 @@ async fn handle_client_message(
                 session: meta.id.clone(),
                 task_id: task_id.clone(),
                 mode: meta.mode,
+                autonomy: meta.autonomy.clone(),
                 confirm_timeout: state.config.confirm_timeout,
                 tx: task_tx.clone(),
                 pending: pending.clone(),
@@ -652,7 +657,8 @@ async fn run_task(
 ) {
     let elements = context.elements.lock().await.clone();
     let instruction = request.instruction.clone();
-    let mut processor = TurnProcessor::new(context.mode, elements.clone());
+    let mut processor = TurnProcessor::new(context.mode, elements.clone())
+        .with_autonomy(Some(context.autonomy.clone()));
     let mut stream: PlanStream = match instant {
         Some(script) => {
             let item: Result<String, PlannerError> = Ok(script);
@@ -1055,6 +1061,7 @@ mod tests {
                 mode: Mode::DryRun,
                 private_app: None,
                 language: Some("cs".to_string()),
+                autonomy: None,
             }),
         )
         .await;

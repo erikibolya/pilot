@@ -68,6 +68,17 @@ pub fn mode_description(mode: Mode) -> &'static str {
     }
 }
 
+/// Czech explanation of what the autonomy level permits and confirms.
+pub fn autonomy_description(level: u8) -> &'static str {
+    match level.min(4) {
+        0 => "Pilot jen připravuje plán a nic neprovádí",
+        1 => "všechny akce potvrzuje uživatel",
+        2 => "běžné akce jdou, nevratné akce, platby a hesla se potvrzují",
+        3 => "odesílání jde bez potvrzení, mazání a platby se potvrzují",
+        _ => "plná autonomie podle přepínačů – platby a hesla jen se zapnutým oprávněním",
+    }
+}
+
 fn language_label(code: &str) -> &str {
     match code {
         "cs" | "cz" => "čeština",
@@ -137,6 +148,15 @@ pub fn build_user_prompt_with_frames(
         language
     ));
     out.push_str(&format!("Aktuální režim: {}.\n", mode_description(mode)));
+
+    let autonomy = request.autonomy.clamped();
+    out.push_str("\n--- AUTONOMIE ---\n");
+    out.push_str(&format!(
+        "Stupeň {} ({}): {}.\n",
+        autonomy.level,
+        autonomy.level_name(),
+        autonomy_description(autonomy.level)
+    ));
 
     out.push_str("\n--- OBRAZOVKA ---\n");
     if let Some(primary) = frames.first() {
@@ -214,6 +234,7 @@ pub fn build_prompt_with_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pilot_protocol::AutonomySettings;
 
     fn request(instruction: &str) -> PlanRequest {
         PlanRequest {
@@ -221,6 +242,7 @@ mod tests {
             mode: Mode::Background,
             language: "cs".to_string(),
             history: Vec::new(),
+            autonomy: AutonomySettings::default(),
         }
     }
 
@@ -336,5 +358,45 @@ mod tests {
         let prompt = build_prompt(&req, &[], "", Mode::DryRun);
         assert!(prompt.contains("angličtina (en)"));
         assert!(prompt.contains("dry-run"));
+    }
+
+    #[test]
+    fn prompt_autonomy_section_changes_with_level() {
+        let mut req = request("Klikni");
+
+        let cautious = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(cautious.contains("--- AUTONOMIE ---"), "{cautious}");
+        assert!(cautious.contains("Stupeň 2 (cautious)"), "{cautious}");
+        assert!(cautious.contains("běžné akce jdou"), "{cautious}");
+
+        let cases = [
+            (0u8, "prepare", "jen připravuje plán"),
+            (1, "confirm-everything", "všechny akce potvrzuje uživatel"),
+            (2, "cautious", "běžné akce jdou"),
+            (3, "independent", "odesílání jde bez potvrzení"),
+            (4, "full", "plná autonomie"),
+        ];
+        let mut prompts = Vec::new();
+        for (level, name, needle) in cases {
+            req.autonomy = AutonomySettings {
+                level,
+                ..AutonomySettings::default()
+            };
+            let prompt = build_prompt(&req, &[], "", Mode::Drive);
+            assert!(prompt.contains("--- AUTONOMIE ---"), "level {level}");
+            assert!(prompt.contains(&format!("Stupeň {level} ({name})")), "level {level}: {prompt}");
+            assert!(prompt.contains(needle), "level {level}: {prompt}");
+            prompts.push(prompt);
+        }
+        assert_ne!(prompts[0], prompts[2]);
+        assert_ne!(prompts[2], prompts[4]);
+
+        // Out-of-range levels are clamped to Full in the prompt too.
+        req.autonomy = AutonomySettings {
+            level: 99,
+            ..AutonomySettings::default()
+        };
+        let clamped = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(clamped.contains("Stupeň 4 (full)"), "{clamped}");
     }
 }

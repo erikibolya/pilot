@@ -24,6 +24,11 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
@@ -76,4 +81,5 @@ jobs:
           files: |
             dist/Pilot-Setup-${{ steps.version.outputs.version }}.exe
             dist/pilot.exe
+            dist/pilot-desktop.exe
             dist/SHA256SUMS

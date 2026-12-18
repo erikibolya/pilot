@@ -15,9 +15,101 @@
 //! * Key combinations that close things, delete permanently, lock the PC or
 //!   open the Run dialog ask first.
 //! * Opening a `mailto:` draft asks first.
+//!
+//! With a [`GatePolicy`] derived from the user's autonomy settings the gate
+//! additionally enforces the autonomy level: prepare denies all acting
+//! commands, confirm-everything escalates every allowed action, independent
+//! lets sending through, and full drops destructive confirmations unless an
+//! explicit opt-in switch is still required (payments, passwords).
 
 use pilot_lines::{Button, Command, CommandKind, PointTarget};
-use pilot_protocol::{ElementInfo, Mode, RiskLevel};
+use pilot_protocol::{AutonomySettings, ElementInfo, Mode, RiskLevel};
+
+/// Autonomy policy used by the safety gate.
+///
+/// Mirrors the effective permissions from `pilot-settings` without depending
+/// on it; levels are clamped to 0..=4 when evaluated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatePolicy {
+    /// Autonomy level 0..=4; default 2 (Cautious).
+    pub level: u8,
+    /// Explicit opt-in allowing work with password fields (level >= 3).
+    pub allow_passwords: bool,
+    /// Explicit opt-in allowing payments (level == 4).
+    pub allow_payments: bool,
+    /// Reserved explicit send flag (the level already enables sending at >= 3).
+    pub allow_send_without_confirm: bool,
+}
+
+impl Default for GatePolicy {
+    fn default() -> Self {
+        Self {
+            level: 2,
+            allow_passwords: false,
+            allow_payments: false,
+            allow_send_without_confirm: false,
+        }
+    }
+}
+
+impl GatePolicy {
+    /// Build a gate policy from protocol autonomy settings.
+    pub fn from_settings(settings: &AutonomySettings) -> Self {
+        let clamped = settings.clamped();
+        Self {
+            level: clamped.level,
+            allow_passwords: clamped.allow_passwords,
+            allow_payments: clamped.allow_payments,
+            allow_send_without_confirm: clamped.allow_send_without_confirm,
+        }
+    }
+
+    fn effective_level(&self) -> u8 {
+        self.level.min(4)
+    }
+
+    /// Whether Pilot may perform any desktop-changing action at all.
+    pub fn allow_actions(&self) -> bool {
+        self.effective_level() >= 1
+    }
+
+    /// Whether every acting command must be confirmed first.
+    pub fn confirm_all(&self) -> bool {
+        self.effective_level() == 1
+    }
+
+    /// Whether destructive actions still need confirmation (true below Full).
+    pub fn confirm_destructive(&self) -> bool {
+        self.effective_level() != 4
+    }
+
+    /// Whether sending may proceed without confirmation (level >= 3).
+    pub fn can_send_without_confirm(&self) -> bool {
+        self.effective_level() >= 3
+    }
+
+    /// Whether password fields may be used (level >= 3 and explicit opt-in).
+    pub fn can_use_passwords(&self) -> bool {
+        self.effective_level() >= 3 && self.allow_passwords
+    }
+
+    /// Whether payments are allowed (level == 4 and explicit opt-in).
+    pub fn can_pay(&self) -> bool {
+        self.effective_level() == 4 && self.allow_payments
+    }
+}
+
+impl From<&AutonomySettings> for GatePolicy {
+    fn from(settings: &AutonomySettings) -> Self {
+        Self::from_settings(settings)
+    }
+}
+
+impl From<AutonomySettings> for GatePolicy {
+    fn from(settings: AutonomySettings) -> Self {
+        Self::from_settings(&settings)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
@@ -67,8 +159,19 @@ impl<'a> GateContext<'a> {
     }
 }
 
-/// Evaluate one command. Pure function: no I/O, no clock.
+/// Evaluate one command with the default (Cautious) policy. Pure function: no
+/// I/O, no clock.
 pub fn evaluate(command: &Command, ctx: &GateContext<'_>) -> GateDecision {
+    evaluate_with_policy(command, ctx, &GatePolicy::default())
+}
+
+/// Evaluate one command against an autonomy policy. Pure function: no I/O, no
+/// clock.
+pub fn evaluate_with_policy(
+    command: &Command,
+    ctx: &GateContext<'_>,
+    policy: &GatePolicy,
+) -> GateDecision {
     match ctx.mode {
         Mode::DryRun if command.is_acting() || command.is_ink() => {
             return GateDecision::DryRun {
@@ -84,6 +187,15 @@ pub fn evaluate(command: &Command, ctx: &GateContext<'_>) -> GateDecision {
         _ => {}
     }
 
+    // Level 0 (Prepare): the planner may describe a plan, but nothing acts.
+    if command.is_acting() && !policy.allow_actions() {
+        return GateDecision::Deny {
+            code: "autonomy_prepare",
+            message: "Autonomie je na stupni Prepare – Pilot jen připravuje plán a nic neprovádí."
+                .to_string(),
+        };
+    }
+
     // Element-based commands must reference an element from this turn's table.
     if let Some(index) = command.element_index() {
         let Some(element) = ctx.element(index) else {
@@ -94,20 +206,33 @@ pub fn evaluate(command: &Command, ctx: &GateContext<'_>) -> GateDecision {
         };
         if command.is_acting() {
             if element.is_password {
+                if policy.can_use_passwords() {
+                    return GateDecision::Allow;
+                }
                 return GateDecision::Deny {
                     code: "secure_field",
                     message: "Do pole s heslem Pilot nezasahuje.".to_string(),
                 };
             }
-            if is_risky_label(&element.name) {
+            let payment = is_payment_label(&element.name);
+            let send = is_send_label(&element.name);
+            let destructive = is_destructive_label(&element.name)
+                || (is_risky_label(&element.name) && !payment && !send);
+            if payment && !policy.can_pay() {
                 return GateDecision::Confirm {
                     summary: format!(
-                        "Opravdu „{}“? Tahle akce může být nevratná.",
+                        "Zaplatit / objednat „{}“? Platby nejsou povolené bez potvrzení.",
                         display_name(element)
                     ),
                     risk: RiskLevel::High,
-                    reason: "risky_element",
+                    reason: "payment",
                 };
+            }
+            if send && !policy.can_send_without_confirm() {
+                return risky_confirm(element);
+            }
+            if destructive && policy.confirm_destructive() {
+                return risky_confirm(element);
             }
         }
         // Ink on an element is always safe; continue to generic checks.
@@ -123,6 +248,9 @@ pub fn evaluate(command: &Command, ctx: &GateContext<'_>) -> GateDecision {
                 | Command::Focus { .. }
         )
     {
+        if policy.can_use_passwords() {
+            return GateDecision::Allow;
+        }
         return GateDecision::Confirm {
             summary: "Píšu do pole s heslem. Opravdu to chceš?".to_string(),
             risk: RiskLevel::High,
@@ -130,51 +258,82 @@ pub fn evaluate(command: &Command, ctx: &GateContext<'_>) -> GateDecision {
         };
     }
 
-    match command {
+    let decision = match command {
         Command::Type { text, .. } => {
             if ctx.mode == Mode::Drive && text.chars().count() > 1000 {
-                return GateDecision::Deny {
+                GateDecision::Deny {
                     code: "type_too_long",
                     message: "V Drive režimu lze napsat nejvýš 1000 znaků na řádek.".to_string(),
-                };
+                }
+            } else {
+                GateDecision::Allow
             }
-            GateDecision::Allow
         }
-        Command::Press { keys } => evaluate_keys(keys),
-        Command::Open { target } => evaluate_open(target),
+        Command::Press { keys } => evaluate_keys(keys, policy),
+        Command::Open { target } => evaluate_open(target, policy),
         _ => GateDecision::Allow,
+    };
+
+    // Level 1 (Confirm everything): every acting command that would otherwise
+    // run must be confirmed, even when it is not inherently risky.
+    if matches!(decision, GateDecision::Allow) && policy.confirm_all() && command.is_acting() {
+        return GateDecision::Confirm {
+            summary: format!("Povolit akci? {}", describe(command, ctx)),
+            risk: RiskLevel::Medium,
+            reason: "confirm_all",
+        };
+    }
+    decision
+}
+
+fn risky_confirm(element: &ElementInfo) -> GateDecision {
+    GateDecision::Confirm {
+        summary: format!(
+            "Opravdu „{}“? Tahle akce může být nevratná.",
+            display_name(element)
+        ),
+        risk: RiskLevel::High,
+        reason: "risky_element",
     }
 }
 
-fn evaluate_keys(keys: &str) -> GateDecision {
+fn evaluate_keys(keys: &str, policy: &GatePolicy) -> GateDecision {
     let combo = normalize_combo(keys);
-    let confirm = |summary: &str, risk: RiskLevel, reason: &'static str| GateDecision::Confirm {
-        summary: summary.to_string(),
-        risk,
-        reason,
+    let risky = |summary: &str, risk: RiskLevel, reason: &'static str| {
+        if policy.confirm_destructive() {
+            GateDecision::Confirm {
+                summary: summary.to_string(),
+                risk,
+                reason,
+            }
+        } else {
+            GateDecision::Allow
+        }
     };
     match combo.as_str() {
-        "alt+f4" => confirm(
+        "alt+f4" => risky(
             "Zavřít okno nebo aplikaci?",
             RiskLevel::High,
             "close_window",
         ),
-        "ctrl+w" | "ctrl+f4" => confirm(
+        "ctrl+w" | "ctrl+f4" => risky(
             "Zavřít kartu nebo dokument?",
             RiskLevel::Medium,
             "close_tab",
         ),
-        "ctrl+shift+w" => confirm("Zavřít celé okno?", RiskLevel::Medium, "close_window"),
-        "shift+delete" | "ctrl+shift+delete" => confirm(
+        "ctrl+shift+w" => risky("Zavřít celé okno?", RiskLevel::Medium, "close_window"),
+        "shift+delete" | "ctrl+shift+delete" => risky(
             "Smazat bez koše? Tohle se nedá vrátit.",
             RiskLevel::High,
             "delete",
         ),
-        "win+l" | "super+l" | "meta+l" => confirm("Uzamknout počítač?", RiskLevel::Medium, "lock"),
-        "win+r" | "super+r" | "meta+r" => {
-            confirm("Otevřít dialog Spustit?", RiskLevel::High, "run_dialog")
-        }
-        "ctrl+alt+delete" | "alt+ctrl+delete" => confirm(
+        "win+l" | "super+l" | "meta+l" => risky("Uzamknout počítač?", RiskLevel::Medium, "lock"),
+        "win+r" | "super+r" | "meta+r" => risky(
+            "Otevřít dialog Spustit?",
+            RiskLevel::High,
+            "run_dialog",
+        ),
+        "ctrl+alt+delete" | "alt+ctrl+delete" => risky(
             "Otevřít zabezpečenou obrazovku?",
             RiskLevel::Medium,
             "secure_screen",
@@ -183,9 +342,12 @@ fn evaluate_keys(keys: &str) -> GateDecision {
     }
 }
 
-fn evaluate_open(target: &str) -> GateDecision {
+fn evaluate_open(target: &str, policy: &GatePolicy) -> GateDecision {
     let lower = target.trim().to_ascii_lowercase();
     if lower.starts_with("mailto:") {
+        if policy.can_send_without_confirm() {
+            return GateDecision::Allow;
+        }
         return GateDecision::Confirm {
             summary: format!("Otevřít koncept e-mailu „{}“?", truncate(target, 60)),
             risk: RiskLevel::Medium,
@@ -213,21 +375,83 @@ fn normalize_combo(keys: &str) -> String {
     parts.join("+")
 }
 
-/// Irreversible-sounding words in Czech and English (stems include common
-/// inflections: smazat/smaž, odeslat/odešli, zaplatit/zaplať, …).
-const RISK_TOKENS: &[&str] = &[
-    "delete",
-    "remove",
-    "send",
+/// Payment-sounding words in Czech and English.
+const PAYMENT_TOKENS: &[&str] = &[
     "pay",
     "payment",
+    "payments",
+    "paid",
     "buy",
     "purchase",
     "checkout",
     "order",
+    "orders",
+    "donate",
+    "donation",
+    "subscription",
+    "subscribe",
+    "paypal",
+    "billing",
+];
+
+const PAYMENT_PREFIXES: &[&str] = &[
+    "paym",
+    "paypal",
+    "zaplat",
+    "platb",
+    "platit",
+    "placen",
+    "koup",
+    "objedn",
+    "předplat",
+    "predplat",
+    "přispě",
+    "prispe",
+    "checkout",
+    "purchase",
+    "donat",
+    "subscri",
+    "billing",
+];
+
+/// Sending/sharing-sounding words in Czech and English.
+const SEND_TOKENS: &[&str] = &[
+    "send",
+    "sends",
+    "submit",
+    "publish",
+    "share",
+    "sharing",
+    "tweet",
+];
+
+const SEND_PREFIXES: &[&str] = &[
+    "odesl",
+    "odešl",
+    "poslat",
+    "posli",
+    "pošli",
+    "posíl",
+    "zverejn",
+    "zveřejn",
+    "sdíl",
+    "sdil",
+    "nasdíl",
+    "nasdil",
+    "submit",
+    "publish",
+    "share",
+];
+
+/// Destructive/irreversible-sounding words in Czech and English.
+const DESTRUCTIVE_TOKENS: &[&str] = &[
+    "delete",
+    "remove",
+    "erase",
+    "destroy",
+    "wipe",
     "uninstall",
     "overwrite",
-    "publish",
     "call",
     "format",
     "restart",
@@ -236,30 +460,26 @@ const RISK_TOKENS: &[&str] = &[
     "close",
     "exit",
     "reset",
+    "lock",
+    "logout",
+    "kill",
 ];
 
-const RISK_PREFIXES: &[&str] = &[
+const DESTRUCTIVE_PREFIXES: &[&str] = &[
     "smaz",
     "smaž",
     "odstran",
     "vymaz",
     "vymaž",
-    "odesl",
-    "odešl",
-    "posli",
-    "pošli",
-    "poslat",
-    "zaplat",
-    "koup",
-    "objedn",
     "odinstal",
     "přepis",
     "prepis",
     "přepiš",
-    "zverejn",
-    "zveřejn",
+    "přeps",
+    "preps",
     "zavol",
     "vypin",
+    "vypín",
     "vypn",
     "restart",
     "ukonč",
@@ -267,30 +487,51 @@ const RISK_PREFIXES: &[&str] = &[
     "zavř",
     "zavr",
     "overwrit",
-    "publish",
     "uninstall",
-    "checkout",
-    "payment",
     "delete",
     "remove",
-    "send",
+    "erase",
+    "destroy",
+    "shutdown",
+    "format",
+    "reset",
+    "logout",
 ];
 
-/// Does this accessibility name look like an action that cannot be undone?
-pub fn is_risky_label(label: &str) -> bool {
+fn label_matches(label: &str, tokens: &[&str], prefixes: &[&str]) -> bool {
     let lower = label.to_lowercase();
     for token in lower.split(|c: char| !c.is_alphanumeric()) {
         if token.is_empty() {
             continue;
         }
-        if RISK_TOKENS.contains(&token) {
+        if tokens.contains(&token) {
             return true;
         }
-        if RISK_PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
+        if prefixes.iter().any(|prefix| token.starts_with(prefix)) {
             return true;
         }
     }
     false
+}
+
+/// Does this accessibility name look like a payment or checkout action?
+pub fn is_payment_label(label: &str) -> bool {
+    label_matches(label, PAYMENT_TOKENS, PAYMENT_PREFIXES)
+}
+
+/// Does this accessibility name look like a send/submit/publish/share action?
+pub fn is_send_label(label: &str) -> bool {
+    label_matches(label, SEND_TOKENS, SEND_PREFIXES)
+}
+
+/// Does this accessibility name look like a destructive/irreversible action?
+pub fn is_destructive_label(label: &str) -> bool {
+    label_matches(label, DESTRUCTIVE_TOKENS, DESTRUCTIVE_PREFIXES)
+}
+
+/// Does this accessibility name look like an action that cannot be undone?
+pub fn is_risky_label(label: &str) -> bool {
+    is_payment_label(label) || is_send_label(label) || is_destructive_label(label)
 }
 
 fn display_name(element: &ElementInfo) -> String {
@@ -613,5 +854,472 @@ mod tests {
             "kliknout 2× pravým na 5, 6"
         );
         assert_eq!(describe(&cmd("say \"Ahoj\""), &ctx), "říct „Ahoj“");
+    }
+
+    fn level_policy(level: u8) -> GatePolicy {
+        GatePolicy {
+            level,
+            ..GatePolicy::default()
+        }
+    }
+
+    fn policy_eval(line: &str, mode: Mode, policy: &GatePolicy) -> GateDecision {
+        let mut table = elements();
+        table.push(ElementInfo::new(5, "Zaplatit objednávku"));
+        table.push(ElementInfo::new(6, "Odeslat zprávu"));
+        table.push(ElementInfo::new(7, "Pay now"));
+        table.push(ElementInfo::new(8, "Zavřít okno"));
+        table.push(ElementInfo::new(9, "Search"));
+        let ctx = GateContext::new(mode).with_elements(&table);
+        evaluate_with_policy(&cmd(line), &ctx, policy)
+    }
+
+    #[test]
+    fn gate_policy_from_settings_matches_protocol_defaults() {
+        let default = GatePolicy::from_settings(&AutonomySettings::default());
+        assert_eq!(default, GatePolicy::default());
+        assert_eq!(default.level, 2);
+        assert!(default.allow_actions());
+        assert!(!default.confirm_all());
+        assert!(default.confirm_destructive());
+        assert!(!default.can_send_without_confirm());
+        assert!(!default.can_use_passwords());
+        assert!(!default.can_pay());
+
+        let settings = AutonomySettings {
+            level: 3,
+            allow_passwords: true,
+            allow_payments: true,
+            allow_send_without_confirm: false,
+        };
+        let from_ref = GatePolicy::from(&settings);
+        let from_owned: GatePolicy = settings.clone().into();
+        assert_eq!(from_ref, GatePolicy::from_settings(&settings));
+        assert_eq!(from_owned, from_ref);
+        assert!(from_ref.allow_actions());
+        assert!(from_ref.can_send_without_confirm());
+        assert!(from_ref.can_use_passwords());
+        assert!(!from_ref.can_pay(), "payments need level 4");
+
+        let clamped = GatePolicy::from_settings(&AutonomySettings {
+            level: 200,
+            allow_passwords: true,
+            allow_payments: true,
+            allow_send_without_confirm: true,
+        });
+        assert_eq!(clamped.level, 4);
+        assert!(!clamped.confirm_destructive());
+        assert!(clamped.can_pay());
+        assert!(clamped.can_use_passwords());
+    }
+
+    #[test]
+    fn autonomy_levels_gate_click_send_delete_and_payment() {
+        for level in 0..=4u8 {
+            let policy = level_policy(level);
+
+            let click = policy_eval("click 10 20", Mode::Drive, &policy);
+            match level {
+                0 => match click {
+                    GateDecision::Deny { code, .. } => assert_eq!(code, "autonomy_prepare"),
+                    other => panic!("level 0 click: {other:?}"),
+                },
+                1 => match click {
+                    GateDecision::Confirm {
+                        reason,
+                        risk,
+                        summary,
+                    } => {
+                        assert_eq!(reason, "confirm_all");
+                        assert_eq!(risk, RiskLevel::Medium);
+                        assert!(summary.starts_with("Povolit akci? kliknout na 10, 20"), "{summary}");
+                    }
+                    other => panic!("level 1 click: {other:?}"),
+                },
+                _ => assert_eq!(click, GateDecision::Allow, "level {level} click"),
+            }
+
+            let send = policy_eval("press #2", Mode::Background, &policy);
+            match level {
+                0 => match send {
+                    GateDecision::Deny { code, .. } => assert_eq!(code, "autonomy_prepare"),
+                    other => panic!("level 0 send: {other:?}"),
+                },
+                1 | 2 => match send {
+                    GateDecision::Confirm { reason, risk, .. } => {
+                        assert_eq!(reason, "risky_element", "level {level} send");
+                        assert_eq!(risk, RiskLevel::High);
+                    }
+                    other => panic!("level {level} send: {other:?}"),
+                },
+                _ => assert_eq!(send, GateDecision::Allow, "level {level} send"),
+            }
+
+            let delete = policy_eval("press #4", Mode::Background, &policy);
+            match level {
+                0 => match delete {
+                    GateDecision::Deny { code, .. } => assert_eq!(code, "autonomy_prepare"),
+                    other => panic!("level 0 delete: {other:?}"),
+                },
+                1..=3 => match delete {
+                    GateDecision::Confirm { reason, risk, .. } => {
+                        assert_eq!(reason, "risky_element", "level {level} delete");
+                        assert_eq!(risk, RiskLevel::High);
+                    }
+                    other => panic!("level {level} delete: {other:?}"),
+                },
+                _ => assert_eq!(delete, GateDecision::Allow, "level 4 delete"),
+            }
+
+            // Payments stay confirmed at every level unless Full + opt-in.
+            let payment = policy_eval("press #5", Mode::Background, &policy);
+            if level == 0 {
+                match payment {
+                    GateDecision::Deny { code, .. } => assert_eq!(code, "autonomy_prepare"),
+                    other => panic!("level 0 payment: {other:?}"),
+                }
+            } else {
+                match payment {
+                    GateDecision::Confirm {
+                        reason,
+                        risk,
+                        summary,
+                    } => {
+                        assert_eq!(reason, "payment", "level {level}");
+                        assert_eq!(risk, RiskLevel::High);
+                        assert!(summary.contains("Zaplatit / objednat"), "{summary}");
+                        assert!(summary.contains("Platby nejsou povolené"), "{summary}");
+                    }
+                    other => panic!("level {level} payment: {other:?}"),
+                }
+            }
+        }
+
+        let full_pay = GatePolicy {
+            level: 4,
+            allow_payments: true,
+            ..GatePolicy::default()
+        };
+        assert_eq!(
+            policy_eval("press #5", Mode::Background, &full_pay),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            policy_eval("press #7", Mode::Background, &full_pay),
+            GateDecision::Allow
+        );
+        // The opt-in alone never lowers the level requirement.
+        let independent_pay = GatePolicy {
+            level: 3,
+            allow_payments: true,
+            ..GatePolicy::default()
+        };
+        match policy_eval("press #5", Mode::Background, &independent_pay) {
+            GateDecision::Confirm { reason, .. } => assert_eq!(reason, "payment"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn autonomy_levels_handle_czech_send_payment_and_destructive_labels() {
+        let level2 = level_policy(2);
+        let level3 = level_policy(3);
+        let level4 = level_policy(4);
+
+        for index in [6u32, 8] {
+            let line = format!("press #{index}");
+            match policy_eval(&line, Mode::Background, &level2) {
+                GateDecision::Confirm { risk, .. } => assert_eq!(risk, RiskLevel::High),
+                other => panic!("level 2 {line}: {other:?}"),
+            }
+        }
+        match policy_eval("press #6", Mode::Background, &level3) {
+            GateDecision::Allow => {}
+            other => panic!("level 3 send: {other:?}"),
+        }
+        match policy_eval("press #8", Mode::Background, &level3) {
+            GateDecision::Confirm { .. } => {}
+            other => panic!("level 3 delete: {other:?}"),
+        }
+        assert_eq!(
+            policy_eval("press #8", Mode::Background, &level4),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn password_elements_require_independent_level_and_opt_in() {
+        for level in 0..=4u8 {
+            for allow_passwords in [false, true] {
+                let policy = GatePolicy {
+                    level,
+                    allow_passwords,
+                    ..GatePolicy::default()
+                };
+                for line in ["press #3", "type #3 \"tajne\"", "focus #3"] {
+                    let decision = policy_eval(line, Mode::Background, &policy);
+                    if level == 0 {
+                        match decision {
+                            GateDecision::Deny { code, .. } => {
+                                assert_eq!(code, "autonomy_prepare", "{line}")
+                            }
+                            other => panic!("{line}: {other:?}"),
+                        }
+                    } else if level >= 3 && allow_passwords {
+                        assert_eq!(decision, GateDecision::Allow, "{line}");
+                    } else {
+                        match decision {
+                            GateDecision::Deny { code, .. } => {
+                                assert_eq!(code, "secure_field", "{line}")
+                            }
+                            other => panic!("{line}: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secure_focus_typing_requires_opt_in_from_level_three() {
+        let table = elements();
+        let ctx = GateContext::new(Mode::Background)
+            .with_elements(&table)
+            .secure_focus(true);
+        for level in 0..=4u8 {
+            for allow_passwords in [false, true] {
+                let policy = GatePolicy {
+                    level,
+                    allow_passwords,
+                    ..GatePolicy::default()
+                };
+                let allowed = level >= 3 && allow_passwords;
+                for line in ["type \"tajne\"", "press enter", "press #1", "focus #1"] {
+                    let decision = evaluate_with_policy(&cmd(line), &ctx, &policy);
+                    if level == 0 {
+                        match decision {
+                            GateDecision::Deny { code, .. } => {
+                                assert_eq!(code, "autonomy_prepare", "{line}")
+                            }
+                            other => panic!("level 0 {line}: {other:?}"),
+                        }
+                    } else if allowed {
+                        assert_eq!(decision, GateDecision::Allow, "level {level} {line}");
+                    } else {
+                        match decision {
+                            GateDecision::Confirm { reason, risk, .. } => {
+                                assert_eq!(reason, "credentials", "level {level} {line}");
+                                assert_eq!(risk, RiskLevel::High);
+                            }
+                            other => panic!("level {level} {line}: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_everything_escalates_every_acting_command() {
+        let policy = level_policy(1);
+        for line in [
+            "click 10 20",
+            "move 1 2",
+            "double 3 4",
+            "drag 1 2 3 4",
+            "scroll 1 2 0 3",
+            "type \"ahoj\"",
+            "press enter",
+            "press #1",
+            "focus #1",
+            "hold shift",
+            "release shift",
+            "open \"notepad\"",
+        ] {
+            match policy_eval(line, Mode::Drive, &policy) {
+                GateDecision::Confirm {
+                    reason,
+                    risk,
+                    summary,
+                } => {
+                    assert_eq!(reason, "confirm_all", "{line}");
+                    assert_eq!(risk, RiskLevel::Medium, "{line}");
+                    assert!(summary.starts_with("Povolit akci? "), "{line}: {summary}");
+                }
+                other => panic!("{line}: unexpected {other:?}"),
+            }
+        }
+        // Non-acting commands are not escalated at level 1.
+        for line in [
+            "wait 10",
+            "inspect 0 0 100 100",
+            "point 1 2 \"Tady\"",
+            "circle 10 20 30",
+            "say \"Ahoj\"",
+        ] {
+            assert_eq!(policy_eval(line, Mode::Drive, &policy), GateDecision::Allow, "{line}");
+        }
+    }
+
+    #[test]
+    fn dry_run_and_guide_mode_rules_win_over_every_autonomy_level() {
+        for level in 0..=4u8 {
+            let policy = level_policy(level);
+            match policy_eval("click 10 20", Mode::DryRun, &policy) {
+                GateDecision::DryRun { would } => assert_eq!(would, "kliknout na 10, 20"),
+                other => panic!("level {level} dry-run: {other:?}"),
+            }
+            match policy_eval("click 10 20", Mode::Guide, &policy) {
+                GateDecision::Deny { code, .. } => assert_eq!(code, "guide_never_acts"),
+                other => panic!("level {level} guide: {other:?}"),
+            }
+            assert_eq!(
+                policy_eval("point 1 2 \"Tady\"", Mode::Guide, &policy),
+                GateDecision::Allow,
+                "level {level} guide ink"
+            );
+            assert_eq!(
+                policy_eval("say \"Ahoj\"", Mode::Guide, &policy),
+                GateDecision::Allow,
+                "level {level} guide speech"
+            );
+        }
+    }
+
+    #[test]
+    fn risky_keys_follow_destructive_policy_and_confirm_all_handles_the_rest() {
+        let level1 = level_policy(1);
+        let level2 = level_policy(2);
+        let level3 = level_policy(3);
+        let level4 = level_policy(4);
+        for (line, reason) in [
+            ("press alt+f4", "close_window"),
+            ("press ctrl+w", "close_tab"),
+            ("press shift+delete", "delete"),
+            ("press ctrl+shift+w", "close_window"),
+            ("press win+l", "lock"),
+            ("press win+r", "run_dialog"),
+            ("press ctrl+alt+delete", "secure_screen"),
+        ] {
+            for policy in [&level1, &level2, &level3] {
+                match policy_eval(line, Mode::Drive, policy) {
+                    GateDecision::Confirm { reason: got, .. } => {
+                        assert_eq!(got, reason, "{line} at level {}", policy.level)
+                    }
+                    other => panic!("{line} at level {}: {other:?}", policy.level),
+                }
+            }
+            assert_eq!(
+                policy_eval(line, Mode::Drive, &level4),
+                GateDecision::Allow,
+                "{line} at level 4"
+            );
+        }
+        match policy_eval("press enter", Mode::Drive, &level1) {
+            GateDecision::Confirm { reason, .. } => assert_eq!(reason, "confirm_all"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            policy_eval("press enter", Mode::Drive, &level2),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn mail_draft_open_follows_send_policy() {
+        let line = "open \"mailto:hello@example.com\"";
+        match policy_eval(line, Mode::Drive, &level_policy(1)) {
+            GateDecision::Confirm { reason, risk, .. } => {
+                assert_eq!(reason, "open_mail_draft");
+                assert_eq!(risk, RiskLevel::Medium);
+            }
+            other => panic!("level 1: {other:?}"),
+        }
+        match policy_eval(line, Mode::Drive, &level_policy(2)) {
+            GateDecision::Confirm { reason, .. } => assert_eq!(reason, "open_mail_draft"),
+            other => panic!("level 2: {other:?}"),
+        }
+        assert_eq!(
+            policy_eval(line, Mode::Drive, &level_policy(3)),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            policy_eval(line, Mode::Drive, &level_policy(4)),
+            GateDecision::Allow
+        );
+        match policy_eval("open \"notepad\"", Mode::Drive, &level_policy(1)) {
+            GateDecision::Confirm { reason, .. } => assert_eq!(reason, "confirm_all"),
+            other => panic!("level 1 open: {other:?}"),
+        }
+        assert_eq!(
+            policy_eval("open \"notepad\"", Mode::Drive, &level_policy(2)),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn label_classifiers_cover_czech_and_english_without_false_positives() {
+        for label in [
+            "Zaplatit objednávku",
+            "Zaplatit",
+            "Platba kartou",
+            "Koupit",
+            "Objednat",
+            "Předplatit",
+            "Přispět",
+            "Pay now",
+            "Payment",
+            "Checkout",
+            "Buy",
+            "Order",
+            "Subscribe",
+            "Subscription",
+            "Donate",
+        ] {
+            assert!(is_payment_label(label), "payment: {label}");
+        }
+        for label in ["Search", "Payload", "Uložit", "Poslední soubor", ""] {
+            assert!(!is_payment_label(label), "not payment: {label}");
+        }
+
+        for label in [
+            "Send",
+            "Odeslat zprávu",
+            "Odešli",
+            "Poslat",
+            "Pošli",
+            "Submit",
+            "Publish",
+            "Zveřejnit",
+            "Share",
+            "Sdílet",
+        ] {
+            assert!(is_send_label(label), "send: {label}");
+        }
+        for label in ["Search", "Poslední soubor", "Callback URL", "Uložit", ""] {
+            assert!(!is_send_label(label), "not send: {label}");
+        }
+
+        for label in [
+            "Smazat vše",
+            "Odstranit",
+            "Vymazat",
+            "Delete file",
+            "Remove",
+            "Zavřít okno",
+            "Zavolat",
+            "Restart",
+            "Vypnout",
+            "Shutdown",
+            "Uninstall",
+            "Přepsat",
+            "Call",
+        ] {
+            assert!(is_destructive_label(label), "destructive: {label}");
+        }
+        for label in ["Search", "Callback", "Callback URL", "Poslední soubor", "Uložit", ""] {
+            assert!(!is_destructive_label(label), "not destructive: {label}");
+        }
+        assert!(!is_risky_label("Payload"));
     }
 }

@@ -1,0 +1,20 @@
+//! Non-Windows stub for the control frame overlay.
+
+#![allow(dead_code)]
+
+use super::ControlFrameState;
+
+const UNAVAILABLE: &str = "Pilot Windows backend je dostupný jen na Windows";
+
+/// A handle to the control frame overlay thread (stub on non-Windows).
+pub struct ControlFrame;
+
+impl ControlFrame {
+    pub fn spawn() -> Result<ControlFrame, String> {
+        Err(UNAVAILABLE.to_string())
+    }
+
+    pub fn show(&self, _state: ControlFrameState) {}
+
+    pub fn hide(&self) {}
+}

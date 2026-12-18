@@ -13,7 +13,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-pilot-app = { path = "../pilot-app" }
 pilot-brain = { path = "../pilot-brain" }
 pilot-client = { path = "../pilot-client" }
 pilot-lines = { path = "../pilot-lines" }

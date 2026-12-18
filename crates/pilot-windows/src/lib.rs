@@ -29,12 +29,20 @@
 mod helpers;
 
 mod chip;
+mod confirm;
+mod control_frame;
 mod executor;
 mod ink;
+mod listening;
+#[cfg(windows)]
+mod render;
 mod stop;
 
 pub use chip::{show_chip_blocking, Chip};
+pub use confirm::{ConfirmBar, ConfirmDecision};
+pub use control_frame::{ControlFrame, ControlFrameState};
 pub use executor::WindowsExecutor;
+pub use listening::ListeningOverlay;
 pub use stop::StopWatcher;
 
 /// True on a real Windows build.
@@ -51,6 +59,9 @@ const _: fn() = || {
     assert_send::<Chip>();
     assert_send::<WindowsExecutor>();
     assert_send_sync::<StopWatcher>();
+    assert_send_sync::<ListeningOverlay>();
+    assert_send_sync::<ControlFrame>();
+    assert_send_sync::<ConfirmBar>();
 };
 
 #[cfg(test)]

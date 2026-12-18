@@ -4,17 +4,24 @@
 //!   - `Chip::spawn() -> Result<Chip, String>`, `Chip::show_text(&self, text)`
 //!   - `show_chip_blocking(text, seconds) -> Result<(), String>`
 //!   - `WindowsExecutor::new(mode, private_app) -> Result<Self, String>` + `pilot_client::Executor`
+//!   - `WindowsExecutor::release_all(&mut self)`
+//!   - `StopWatcher::start() -> Result<StopWatcher, String>`,
+//!     `stop_requested(&self) -> bool`, `reset(&self)`
 //!   - `windows_available() -> bool`
 //!
 //! `WindowsExecutor` enforces the client modes itself:
 //!   - `DryRun`: echoes `[dry-run] <line>` and never touches the desktop.
-//!   - `Guide`: refuses acting commands, reports ink commands without drawing.
+//!   - `Guide`: refuses acting commands; draws ink commands on the
+//!     click-through overlay.
 //!   - `Background`: acts only on numbered `#N` elements through Windows UI
 //!     Automation (snapshot, press, focus, targeted type); raw coordinate/key
 //!     commands are refused with a message pointing to `--mode drive`.
 //!   - `Drive`: real mouse/keyboard input via `SendInput`, `Open` via
-//!     `ShellExecuteW`, and `#N` element commands through UI Automation too.
+//!     `ShellExecuteW`, `#N` element commands through UI Automation and ink
+//!     commands on the overlay.
 //!   - Password fields are never operated on, in any mode.
+//!   - Held keys/buttons (`hold`, `hold mouse`) are released by `release_all`
+//!     and when the executor drops.
 //!
 //! On non-Windows targets the same public API exists but every fallible entry
 //! point returns a clear error and `windows_available()` is `false`.
@@ -23,21 +30,27 @@ mod helpers;
 
 mod chip;
 mod executor;
+mod ink;
+mod stop;
 
 pub use chip::{show_chip_blocking, Chip};
 pub use executor::WindowsExecutor;
+pub use stop::StopWatcher;
 
 /// True on a real Windows build.
 pub fn windows_available() -> bool {
     cfg!(windows)
 }
 
-// The CLI stores the chip in a `Presenter` (which requires `Send`) and passes
-// the executor into client sessions; keep those bounds checked at compile time.
+// The CLI stores the chip in a `Presenter` (which requires `Send`), passes the
+// executor into client sessions and shares the stop watcher across threads;
+// keep those bounds checked at compile time.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
     assert_send::<Chip>();
     assert_send::<WindowsExecutor>();
+    assert_send_sync::<StopWatcher>();
 };
 
 #[cfg(test)]
@@ -65,5 +78,6 @@ mod tests {
         assert!(Chip::spawn().is_err());
         assert!(show_chip_blocking("ahoj", 1.0).is_err());
         assert!(WindowsExecutor::new(Mode::Drive, None).is_err());
+        assert!(StopWatcher::start().is_err());
     }
 }

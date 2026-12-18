@@ -26,7 +26,10 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
     }
 
     // --- scroll up / down [N] --------------------------------------------
-    if let Some(rest) = strip_prefix_any(&lower, &["scroll ", "roluj ", "posuň ", "posun ", "scrolluj "]) {
+    if let Some(rest) = strip_prefix_any(
+        &lower,
+        &["scroll ", "roluj ", "posuň ", "posun ", "scrolluj "],
+    ) {
         let rest = rest.trim();
         let (direction, amount_text) = if let Some(after) = rest.strip_prefix("up") {
             (1, after)
@@ -34,7 +37,10 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
             (-1, after)
         } else if let Some(after) = rest.strip_prefix("nahoru") {
             (1, after)
-        } else if let Some(after) = rest.strip_prefix("dolů").or_else(|| rest.strip_prefix("dolu")) {
+        } else if let Some(after) = rest
+            .strip_prefix("dolů")
+            .or_else(|| rest.strip_prefix("dolu"))
+        {
             (-1, after)
         } else {
             return None;
@@ -47,14 +53,13 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
         if amount_text.is_empty() {
             return Some(vec![format!("scroll 960 540 0 {}", 3 * direction)]);
         }
-        if matches!(amount_text, "a bit" | "a little" | "trochu" | "kousek" | "malo" | "málo") {
+        if matches!(
+            amount_text,
+            "a bit" | "a little" | "trochu" | "kousek" | "malo" | "málo"
+        ) {
             return Some(vec![format!("scroll 960 540 0 {}", 1 * direction)]);
         }
-        let count: i32 = amount_text
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()?;
+        let count: i32 = amount_text.split_whitespace().next()?.parse().ok()?;
         if !(1..=20).contains(&count) {
             return None;
         }
@@ -64,7 +69,12 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
     // --- tab switching ----------------------------------------------------
     if matches!(
         lower.as_str(),
-        "next tab" | "další karta" | "další tab" | "další kartu" | "přepni další kartu" | "přepni na další kartu"
+        "next tab"
+            | "další karta"
+            | "další tab"
+            | "další kartu"
+            | "přepni další kartu"
+            | "přepni na další kartu"
     ) {
         return Some(vec!["press ctrl+tab".to_string()]);
     }
@@ -88,24 +98,23 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
     ) {
         return Some(vec!["press ctrl+=".to_string()]);
     }
-    if matches!(
-        lower.as_str(),
-        "zoom out" | "oddal" | "oddálit" | "zmenši"
-    ) {
+    if matches!(lower.as_str(), "zoom out" | "oddal" | "oddálit" | "zmenši") {
         return Some(vec!["press ctrl+-".to_string()]);
     }
 
     // --- press <key combo> ------------------------------------------------
     for prefix in ["press ", "stiskni ", "zmáčkni ", "zmackni "] {
-        if let Some(rest) = cleaned.strip_prefix(prefix).or_else(|| {
-            lower
-                .starts_with(prefix)
-                .then(|| &cleaned[prefix.len()..])
-        }) {
+        if let Some(rest) = cleaned
+            .strip_prefix(prefix)
+            .or_else(|| lower.starts_with(prefix).then(|| &cleaned[prefix.len()..]))
+        {
             let combo = rest.trim();
             if !combo.is_empty()
                 && combo.split_whitespace().count() == 1
-                && combo.chars().all(|c| c.is_alphanumeric() || matches!(c, '+' | '-' | '=' | '_' | '[' | ']' | ',' | '.' | '/'))
+                && combo.chars().all(|c| {
+                    c.is_alphanumeric()
+                        || matches!(c, '+' | '-' | '=' | '_' | '[' | ']' | ',' | '.' | '/')
+                })
             {
                 return Some(vec![format!("press {}", combo.to_lowercase())]);
             }
@@ -143,8 +152,15 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
             }
             let lower_text = text.to_lowercase();
             let compound = [
-                " odešli", " odešlu", " pošli", " and send", " a odeslat", " a odesli", " a zmáčkni",
-                " a klikni", " then ",
+                " odešli",
+                " odešlu",
+                " pošli",
+                " and send",
+                " a odeslat",
+                " a odesli",
+                " a zmáčkni",
+                " a klikni",
+                " then ",
             ];
             if compound.iter().any(|needle| lower_text.contains(needle)) {
                 return None;
@@ -167,7 +183,10 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
             }
             // Conservative: only plain names/URLs/folders, not compound requests.
             let lower_target = target.to_lowercase();
-            let compound = [" and ", " then ", " pak ", " potom ", " a ", " send", " odešli", " smaž", " delete"];
+            let compound = [
+                " and ", " then ", " pak ", " potom ", " a ", " send", " odešli", " smaž",
+                " delete",
+            ];
             if compound.iter().any(|needle| lower_target.contains(needle)) {
                 return None;
             }
@@ -234,28 +253,67 @@ mod tests {
 
     #[test]
     fn scroll_commands_in_czech_and_english() {
-        assert_eq!(instant_commands("scroll down"), Some(vec!["scroll 960 540 0 -3".into()]));
-        assert_eq!(instant_commands("scroll up 2"), Some(vec!["scroll 960 540 0 6".into()]));
-        assert_eq!(instant_commands("scroll down a bit"), Some(vec!["scroll 960 540 0 -1".into()]));
-        assert_eq!(instant_commands("roluj dolů 3"), Some(vec!["scroll 960 540 0 -9".into()]));
-        assert_eq!(instant_commands("posuň nahoru"), Some(vec!["scroll 960 540 0 3".into()]));
+        assert_eq!(
+            instant_commands("scroll down"),
+            Some(vec!["scroll 960 540 0 -3".into()])
+        );
+        assert_eq!(
+            instant_commands("scroll up 2"),
+            Some(vec!["scroll 960 540 0 6".into()])
+        );
+        assert_eq!(
+            instant_commands("scroll down a bit"),
+            Some(vec!["scroll 960 540 0 -1".into()])
+        );
+        assert_eq!(
+            instant_commands("roluj dolů 3"),
+            Some(vec!["scroll 960 540 0 -9".into()])
+        );
+        assert_eq!(
+            instant_commands("posuň nahoru"),
+            Some(vec!["scroll 960 540 0 3".into()])
+        );
         assert_eq!(instant_commands("scroll sideways"), None);
     }
 
     #[test]
     fn tabs_and_zoom() {
-        assert_eq!(instant_commands("next tab"), Some(vec!["press ctrl+tab".into()]));
-        assert_eq!(instant_commands("previous tab"), Some(vec!["press ctrl+shift+tab".into()]));
-        assert_eq!(instant_commands("další karta"), Some(vec!["press ctrl+tab".into()]));
-        assert_eq!(instant_commands("zoom in"), Some(vec!["press ctrl+=".into()]));
-        assert_eq!(instant_commands("zoom out!"), Some(vec!["press ctrl+-".into()]));
+        assert_eq!(
+            instant_commands("next tab"),
+            Some(vec!["press ctrl+tab".into()])
+        );
+        assert_eq!(
+            instant_commands("previous tab"),
+            Some(vec!["press ctrl+shift+tab".into()])
+        );
+        assert_eq!(
+            instant_commands("další karta"),
+            Some(vec!["press ctrl+tab".into()])
+        );
+        assert_eq!(
+            instant_commands("zoom in"),
+            Some(vec!["press ctrl+=".into()])
+        );
+        assert_eq!(
+            instant_commands("zoom out!"),
+            Some(vec!["press ctrl+-".into()])
+        );
     }
 
     #[test]
     fn presses_types_clicks_and_opens() {
-        assert_eq!(instant_commands("press ctrl+t"), Some(vec!["press ctrl+t".into()]));
-        assert_eq!(instant_commands("stiskni ctrl+shift+t"), Some(vec!["press ctrl+shift+t".into()]));
-        assert_eq!(instant_commands("type hello"), Some(vec!["type \"hello\"".into()]));
+        assert_eq!(
+            instant_commands("press ctrl+t"),
+            Some(vec!["press ctrl+t".into()])
+        );
+        assert_eq!(
+            instant_commands("stiskni ctrl+shift+t"),
+            Some(vec!["press ctrl+shift+t".into()])
+        );
+        assert_eq!(
+            instant_commands("type hello"),
+            Some(vec!["type \"hello\"".into()])
+        );
         assert_eq!(
             instant_commands("napiš \"ahoj světe\""),
             Some(vec!["type \"ahoj světe\"".into()])
@@ -264,17 +322,35 @@ mod tests {
             instant_commands("type say \"hi\""),
             Some(vec!["type \"say \\\"hi\\\"\"".into()])
         );
-        assert_eq!(instant_commands("click 100 200"), Some(vec!["click 100 200".into()]));
-        assert_eq!(instant_commands("double click 10 20"), Some(vec!["double 10 20".into()]));
-        assert_eq!(instant_commands("klikni pravým 5 6"), Some(vec!["click 5 6 right".into()]));
-        assert_eq!(instant_commands("open notepad"), Some(vec!["open \"notepad\"".into()]));
-        assert_eq!(instant_commands("otevři the Downloads folder"), Some(vec!["open \"Downloads folder\"".into()]));
+        assert_eq!(
+            instant_commands("click 100 200"),
+            Some(vec!["click 100 200".into()])
+        );
+        assert_eq!(
+            instant_commands("double click 10 20"),
+            Some(vec!["double 10 20".into()])
+        );
+        assert_eq!(
+            instant_commands("klikni pravým 5 6"),
+            Some(vec!["click 5 6 right".into()])
+        );
+        assert_eq!(
+            instant_commands("open notepad"),
+            Some(vec!["open \"notepad\"".into()])
+        );
+        assert_eq!(
+            instant_commands("otevři the Downloads folder"),
+            Some(vec!["open \"Downloads folder\"".into()])
+        );
     }
 
     #[test]
     fn complex_requests_go_to_the_model() {
         assert_eq!(instant_commands(""), None);
-        assert_eq!(instant_commands("scroll down and then close the window"), None);
+        assert_eq!(
+            instant_commands("scroll down and then close the window"),
+            None
+        );
         assert_eq!(instant_commands("click the Send button"), None);
         assert_eq!(instant_commands("open the file and send it"), None);
         assert_eq!(instant_commands("napiš dlouhý e-mail a odešli ho"), None);
@@ -294,8 +370,7 @@ mod tests {
             "open notepad",
         ] {
             for line in instant_commands(text).unwrap() {
-                pilot_lines::parse_line(&line)
-                    .unwrap_or_else(|e| panic!("{text} -> {line}: {e}"));
+                pilot_lines::parse_line(&line).unwrap_or_else(|e| panic!("{text} -> {line}: {e}"));
             }
         }
     }

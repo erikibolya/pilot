@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{BSTR, IUnknown};
+use windows::core::{IUnknown, BSTR};
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_DISABLE_OLE1DDE,
@@ -66,6 +66,38 @@ const ROLE_TABLE: [(i32, &str); 10] = [
     (UIA_HyperlinkControlTypeId.0, "odkaz"),
 ];
 
+/// Bounding rectangle of an element in virtual-screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ElementRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ElementRect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.width() > 0 && self.height() > 0
+    }
+
+    /// Centre point of a non-empty rectangle, used for guide marks.
+    pub fn center(&self) -> Option<(i32, i32)> {
+        if self.is_valid() {
+            Some((self.left + self.width() / 2, self.top + self.height() / 2))
+        } else {
+            None
+        }
+    }
+}
+
 /// One element kept in the executor's snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
@@ -79,6 +111,8 @@ pub struct SnapshotEntry {
     pub is_password: bool,
     /// UIA runtime id of the element; empty when the provider has none.
     pub runtime_id: Vec<i32>,
+    /// Bounding rectangle on screen when the snapshot was taken.
+    pub rect: Option<ElementRect>,
 }
 
 /// Snapshot of the foreground window's control view, owned by the executor.
@@ -184,6 +218,12 @@ pub fn password_error(index: u32) -> String {
     format!("Prvek #{index} je pole s heslem; Pilot do zabezpečeného pole nezasahuje.")
 }
 
+/// Error used when a snapshotted element has no usable on-screen bounds for
+/// pointing (for example the provider returned an empty rectangle).
+pub fn missing_rect_error(index: u32) -> String {
+    format!("Prvek #{index} nemá v aktuálním snímku obrazovky určenou polohu.")
+}
+
 // ---------------------------------------------------------------------------
 // COM lifetime
 // ---------------------------------------------------------------------------
@@ -253,12 +293,7 @@ fn runtime_id_of(element: &IUIAutomationElement) -> Vec<i32> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let bounds = unsafe {
-        (
-            SafeArrayGetLBound(psa, 1),
-            SafeArrayGetUBound(psa, 1),
-        )
-    };
+    let bounds = unsafe { (SafeArrayGetLBound(psa, 1), SafeArrayGetUBound(psa, 1)) };
     if let (Ok(lower), Ok(upper)) = bounds {
         let mut index = lower;
         while index <= upper && out.len() < 64 {
@@ -284,6 +319,7 @@ struct ElementMeta {
     role: &'static str,
     control_type: i32,
     is_password: bool,
+    rect: Option<ElementRect>,
 }
 
 fn read_meta(element: &IUIAutomationElement) -> Option<ElementMeta> {
@@ -304,11 +340,22 @@ fn read_meta(element: &IUIAutomationElement) -> Option<ElementMeta> {
     let is_password = unsafe { element.CurrentIsPassword() }
         .map(|value| value.as_bool())
         .unwrap_or(false);
+    // SAFETY: read-only property call on a live element.
+    let rect = unsafe { element.CurrentBoundingRectangle() }
+        .ok()
+        .map(|rc| ElementRect {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        })
+        .filter(ElementRect::is_valid);
     Some(ElementMeta {
         name,
         role,
         control_type,
         is_password,
+        rect,
     })
 }
 
@@ -366,6 +413,7 @@ fn walk_and_emit(
                 control_type: meta.control_type,
                 is_password: meta.is_password,
                 runtime_id: runtime_id_of(&element),
+                rect: meta.rect,
             };
             if !emit(entry) {
                 break;
@@ -554,16 +602,16 @@ pub fn press_element(snapshot: &ElementSnapshot, entry: &SnapshotEntry) -> Resul
     run_with_element(snapshot, entry, |element| {
         // SAFETY: pattern calls on a live element; unavailable patterns simply
         // fail pattern lookup and we try the next one.
-        if let Ok(pattern) =
-            unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-        {
+        if let Ok(pattern) = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        } {
             if unsafe { pattern.Invoke() }.is_ok() {
                 return Ok(());
             }
         }
-        if let Ok(pattern) =
-            unsafe { element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
-        {
+        if let Ok(pattern) = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        } {
             if unsafe { pattern.Toggle() }.is_ok() {
                 return Ok(());
             }
@@ -669,9 +717,18 @@ mod tests {
 
     #[test]
     fn role_table_covers_actionable_controls_only() {
-        assert_eq!(role_for_control_type(UIA_ButtonControlTypeId.0), Some("tlačítko"));
-        assert_eq!(role_for_control_type(UIA_EditControlTypeId.0), Some("textové pole"));
-        assert_eq!(role_for_control_type(UIA_DocumentControlTypeId.0), Some("dokument"));
+        assert_eq!(
+            role_for_control_type(UIA_ButtonControlTypeId.0),
+            Some("tlačítko")
+        );
+        assert_eq!(
+            role_for_control_type(UIA_EditControlTypeId.0),
+            Some("textové pole")
+        );
+        assert_eq!(
+            role_for_control_type(UIA_DocumentControlTypeId.0),
+            Some("dokument")
+        );
         assert_eq!(
             role_for_control_type(UIA_CheckBoxControlTypeId.0),
             Some("zaškrtávací políčko")
@@ -711,7 +768,10 @@ mod tests {
     #[test]
     fn names_are_trimmed_collapsed_and_shortened() {
         assert_eq!(shorten_name("  Uložit   změny \n", 60), "Uložit změny");
-        assert_eq!(shorten_name("Příliš\tžluťoučký\nkůň", 60), "Příliš žluťoučký kůň");
+        assert_eq!(
+            shorten_name("Příliš\tžluťoučký\nkůň", 60),
+            "Příliš žluťoučký kůň"
+        );
         assert_eq!(shorten_name("", 60), "");
         assert_eq!(shorten_name("   \r\n\t ", 60), "");
 
@@ -796,6 +856,12 @@ mod tests {
                     control_type: UIA_ButtonControlTypeId.0,
                     is_password: false,
                     runtime_id: vec![1, 2],
+                    rect: Some(ElementRect {
+                        left: 100,
+                        top: 200,
+                        right: 180,
+                        bottom: 232,
+                    }),
                 },
                 SnapshotEntry {
                     index: 2,
@@ -804,6 +870,7 @@ mod tests {
                     control_type: UIA_EditControlTypeId.0,
                     is_password: true,
                     runtime_id: vec![1, 3],
+                    rect: None,
                 },
             ],
         };
@@ -811,5 +878,49 @@ mod tests {
         assert_eq!(snapshot.get(1).map(|e| e.name.as_str()), Some("Uložit"));
         assert!(snapshot.get(2).unwrap().is_password);
         assert_eq!(snapshot.get(3), None);
+        assert_eq!(
+            snapshot.get(1).unwrap().rect.unwrap().center(),
+            Some((140, 216))
+        );
+    }
+
+    #[test]
+    fn element_rect_center_requires_positive_bounds() {
+        let rect = ElementRect {
+            left: 10,
+            top: 20,
+            right: 110,
+            bottom: 60,
+        };
+        assert_eq!(rect.width(), 100);
+        assert_eq!(rect.height(), 40);
+        assert!(rect.is_valid());
+        assert_eq!(rect.center(), Some((60, 40)));
+        for invalid in [
+            ElementRect {
+                left: 10,
+                top: 10,
+                right: 10,
+                bottom: 20,
+            },
+            ElementRect {
+                left: 10,
+                top: 10,
+                right: 20,
+                bottom: 10,
+            },
+            ElementRect {
+                left: 30,
+                top: 30,
+                right: 10,
+                bottom: 10,
+            },
+        ] {
+            assert!(!invalid.is_valid());
+            assert_eq!(invalid.center(), None);
+        }
+        let msg = missing_rect_error(7);
+        assert!(msg.contains("#7"), "{msg}");
+        assert!(msg.contains("polohu"), "{msg}");
     }
 }

@@ -70,19 +70,46 @@ uživatel (text / později hlas)
   s běžící OpenCode službou vrátí plán (jen dry-run, nic neklikne).
 - `pilot serve` + `pilot run --text "..." --mode dry-run` funguje přes WS.
 
-### Fáze 2 — parity s Freefallem (další sessions)
-- **Oči:** screenshoty (multi-monitor) + vision prompt; UIA element table
-  v `Background` režimu už je základně hotová (aktivní okno); change-gated kontinuální snímání.
-- **Hlas:** push-to-talk (F9/⌃Space), lokální STT (whisper.cpp / ONNX Parakeet),
-  volitelně cloud STT; hlas vstupuje do stejného brain protokolu.
-- **Instant commands** bez modelu (scroll, next tab, click, type, open…).
-- **Decision model** (OpenAI Decisions / structured / lokální heuristiky).
-- **Režimy:** Guide kreslení na overlay, Background přes UIA (základ hotový, jen aktivní okno), Drive consent flow,
-  Esc twice / takeover / uvolnění držených kláves.
-- **MCP server** (`pilot mcp`: observe/run_task/task_status/act/stop/set_mode).
-- **Per-app poznámky**, task list v UI, tray/okno nastavení, updater.
-- **Live mode** (Gemini Live full-duplex), browser CDP/extension most.
-- **CI** (fmt, clippy, test Windows/Linux), release build, instalátor.
+### Fáze 2A — oči, Guide ink, bezpečnostní stop, MCP (tento běh)
+- **Vision pipe:** `pilot-capture` (GDI screenshot primárního monitoru → JPEG), protokol
+  `ClientToBrain::Frames`, klient posílá snímek před úkolem (jen když `capture_screens`),
+  brain ho drží v session a předává planneru; `opencode:` vision přes session files API
+  (`/api/session` + `/api/session/{id}/prompt` + polling `message`), OpenAI-compatible
+  vision přes `image_url` data URL; prompt popisuje monitor a souřadnice.
+- **Guide kreslení:** `pilot-windows` overlay pro `point` / `circle` / `arrow` / `highlight` /
+  `clear` (jen Guide/Drive, v Dry-run se nic nekreslí) + label; prvky `#N` využívají rect z UIA.
+- **Esc twice + úklid drženého vstupu:** low-level hook na dvojitý Esc (do 1 s) → Stop úkolu;
+  `WindowsExecutor` při Drop/stop uvolní držené klávesy a tlačítka myši.
+- **MCP server:** nový crate `pilot-mcp` + `pilot mcp` (stdio JSON-RPC 2.0): `pilot_run_task`,
+  `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`; přes stejný brain/gate.
+
+### Fáze 2B — co ještě chybí po 2A (backlog, seřazeno podle hodnoty)
+1. **Hlasový vstup (největší chybějící kus původního voice-pilotu):**
+   - push-to-talk klávesa (F9 / Ctrl+Space) přes `RegisterHotKey` nebo low-level hook,
+   - sběr mikrofonu (WASAPI/winmm) do 16 kHz PCM + VAD (ticho = konec věty),
+   - STT: cloud přes OpenAI-compatible `/audio/transcriptions` (OpenAI, Groq, DeepSeek ASR
+     podle klíčů) a lokální přes whisper.cpp / ONNX Parakeet,
+   - `pilot listen`: smyčka poslouchám → přepis → `run_text` (text jde do chipu, ne do TTS),
+   - indikátor nahrávání (existující overlay styl z Python verze) a klávesa pro Stop.
+2. **Vision dokončení:** multi-monitor snímky (offset + scale do souřadnic pro klik),
+   Private mode (jen okno aplikace), change-gated kontinuální snímání, screenshot-aware
+   UIA doplnění.
+3. **Režimy a bezpečnost:** `--private-app` skutečně binduje PID + creation time a omezuje
+   Background/UIA na jednu aplikaci; takeover (pohyb myši/klávesy přeruší Drive akci);
+   Esc twice napojené v klientovi na `ClientToBrain::Stop`; Drive consent obrazovka;
+   audit log akcí.
+4. **Rozhodovací model:** `Decider` providery (OpenAI Decisions / structured JSON /
+   lokální heuristiky) pro „je to pro mě?“, „je krok hotový?“, „je akce riskantní?“.
+5. **Produkt/UI:** tray ikona, okno nastavení (provider, model, režim, hlas, klávesa),
+   onboarding + consent (co vidí OpenCode/cloud), historie úkolů a odpovědí (chipy),
+   per-app poznámky, `pilot.toml` config, updater, autostart.
+6. **MCP rozšíření:** `pilot_observe`, `pilot_act`, `pilot_decide`, `pilot_set_mode`;
+   HTTP MCP s bearer tokenem (jen 127.0.0.1).
+7. **Live / browser:** realtime hlas (Gemini Live / OpenAI Realtime) s možností přerušení,
+   browser CDP/extension most pro čtení a ovládání stránek.
+8. **Kvalita a vydání:** clippy/fmt v CI, Windows E2E s fixture oknem, benchmarky latencí
+   (capture → model → akce), release pipeline (tag → build `pilot.exe`/MSI),
+   instalátor a onboarding.
 
 ### Fáze 3 — produkt
 - Instalátor/MSI, automatické aktualizace, onboarding, consent obrazovka,
@@ -102,41 +129,52 @@ uživatel (text / později hlas)
 ## 6. Ranní testovací checklist
 
 ```bash
-cd /d/dev/voice-pilot
+cd /d/dev/pilot
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --workspace
-cargo build --release -p pilot-cli
-target/release/pilot.exe doctor
-target/release/pilot.exe chip "Ahoj, jsem Pilot" --seconds 4
-target/release/pilot.exe ask "ahoj" --provider fake:demo
-target/release/pilot.exe ask "ahoj" --provider fake:demo --mode drive --allow-drive --fake
-# s běžícím OpenCode (nebo nech default auto):
-target/release/pilot.exe ask "Co je na obrazovce?" --mode dry-run
+./dist/pilot.exe doctor
+./dist/pilot.exe chip "Ahoj, jsem Pilot" --seconds 4
+./dist/pilot.exe ask "ahoj" --provider fake:demo
+./dist/pilot.exe ask 'plan: point 300 300 "Tady"\ncircle 500 400 80\ndone "Hotovo"' --provider fake:demo --mode guide --no-chip
+./dist/pilot.exe ask "ahoj" --provider fake:demo --mode drive --allow-drive --fake
+# s běžícím OpenCode (vidí i screenshot obrazovky):
+./dist/pilot.exe ask "Co vidíš na obrazovce? Odpověz jednou větou." --provider opencode:deepseek/deepseek-flash --mode dry-run
 # server + klient zvlášť:
-target/release/pilot.exe serve --provider fake:demo
-target/release/pilot.exe run --brain ws://127.0.0.1:8765/v1/session --text "scroll down" --mode dry-run --fake
+./dist/pilot.exe serve --provider fake:demo
+./dist/pilot.exe run --brain ws://127.0.0.1:8765/v1/session --text "scroll down" --mode dry-run --fake
+# app okno s Check for updates a CLI updater:
+./dist/pilot.exe app
+./dist/pilot.exe update --check
+# nainstalovaná verze (Start menu → Pilot / příkaz pilot):
+pilot doctor
 ```
 
-## 7. Stav po nočním buildu (18. 12. 2026)
+## 7. Stav (18. 12. 2026 — noční build + fáze 2A + instalátor/updater)
 
-- **Fáze 0 i Fáze 1 hotové**; navíc UIA (Background elementy) a instant commands.
-- `cargo test --workspace`: **117 testů zelených** (protocol 4, lines 9, gate 10, core 13,
-  client 15, brain 20+13 WS, cli e2e 5, windows 28).
-- `cargo build --release -p pilot-cli` i `scripts/build-release.ps1` → `dist/pilot.exe` (6,3 MB).
-- Ověřeno ručně: `doctor`, `chip`, `ask` s `fake:demo` (dry-run/instant/plan), `ask` s
-  reálným `opencode:deepseek/deepseek-flash` (dry-run), `serve` + `run` přes WebSocket,
-  `scripts/demo.ps1`; UIA snapshot + element akce agent ověřil na řídicím okně (tlačítko,
-  běžný edit, password edit).
-- GitHub repo přejmenováno na `erikibolya/pilot`; lokální remote přepnut. Commity jsou
-  lokálně na branchi `feat/rust-pilot-rewrite`, **nepushnuté** (čeká na schválení).
+- **Hotové:** fáze 0, 1, 2A (vision pipeline, Guide ink overlay, Esc twice + úklid
+  drženého vstupu, MCP server, hlasový vstup `pilot listen` s cloud STT), vlastní
+  instalátor (Inno Setup) + okno `pilot app` s **Check for updates** + CLI `pilot update`
+  + release workflow na tag `v*.*.*`.
+- **Workspace 13 crate**, `cargo test --workspace`: **225 testů zelených**, 1 ignored
+  (živý capture test) – protocol 5, lines 9, gate 10, core 13, client 16, brain 27+13 WS,
+  cli e2e 5, windows 43, capture 6, voice 25, mcp 9, update 31+1 doctest, app 12.
+- Ověřeno ručně: `doctor`, `chip`, `ask` s `fake:demo`, **vision s reálným OpenCode**
+  (`Pilot: Na obrazovce je okno s chatem…`), Guide ink příkazy, MCP stdio handshake a
+  `pilot_health`, `update --check` (zatím bez GitHub Releases), app okno, instalátor
+  `dist/Pilot-Setup-0.1.0.exe`.
+- GitHub repo `erikibolya/pilot`; složka přejmenována na `D:\dev\pilot`. Commity na
+  branchi `feat/rust-pilot-rewrite` a `dev`, pushnuto na GitHub (`main` nedotčen – čeká
+  na výslovné schválení vydání).
 - `cargo check --workspace --target x86_64-unknown-linux-gnu` lokálně nejde kvůli chybějícímu
   `x86_64-linux-gnu-gcc` pro `ring`; CI na `ubuntu-latest` ho má.
 
-## 8. Známá omezení fáze 1
+## 8. Známá omezení (stav po fázi 2A)
 
-- Žádný mikrofon/STT ani hotkey v Rust verzi zatím (vstup je `--text` / `ask`).
-- Žádné screenshoty/vision v promptu (model dostane jen text + element table).
-- CHIP je jen textový overlay; Guide kreslení, tray a nastavení jsou fáze 2.
-- `Background` režim: UIA jen aktivní okno, bez `--private-app` filtru; `Guide` kreslení na overlay zatím není.
+- Vision: jen primární monitor, bez change-gatingu, screenshot celé obrazovky (bez Private mode).
+- Hlas: cloud/OpenAI-compatible STT (funguje i s lokálním whisper.cpp serverem), ale
+  whisper model není přibalený v instalátoru; hotkey je toggle (ne držení).
+- `Background` režim: UIA jen aktivní okno, `--private-app` je zatím jen popisek; bez takeover.
+- Guide/Dry-run: ink overlay je hotový, chybí tray/nastavení/onboarding, decision model
+  providery, per-app poznámky, live režim, browser CDP, benchmarky.
 - Původní Python aplikace (diktování, Gemini Live, TTS) zůstává v repu funkční
   jako referentní implementace.

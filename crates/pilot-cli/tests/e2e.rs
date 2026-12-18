@@ -39,7 +39,10 @@ impl RecordingPresenter {
     }
 
     fn speech_texts(&self) -> Vec<&str> {
-        self.speeches.iter().map(|(text, _)| text.as_str()).collect()
+        self.speeches
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect()
     }
 }
 
@@ -79,7 +82,11 @@ async fn dry_run_plan_streams_speech_and_never_executes() {
     assert_eq!(outcome.summary, "Hotovo");
     assert_eq!(presenter.speech_texts(), vec!["Ahoj", "Hotovo"]);
     assert!(executor.executed.is_empty(), "dry-run must not execute");
-    assert!(presenter.all_logs().contains("click 10 20"), "logs: {}", presenter.all_logs());
+    assert!(
+        presenter.all_logs().contains("click 10 20"),
+        "logs: {}",
+        presenter.all_logs()
+    );
     handle.shutdown();
 }
 
@@ -113,8 +120,8 @@ async fn drive_fake_executes_planned_commands() {
 async fn run_confirmation(confirmer: &dyn Confirmer, executed: &[&str]) {
     let mut handle = start_brain(brain_config()).await.unwrap();
     let cfg = ClientConfig::new(handle.url(), Platform::Fake, Mode::Background);
-    let mut executor = FakeExecutor::new(Mode::Background)
-        .with_elements(vec![ElementInfo::new(2, "Send")]);
+    let mut executor =
+        FakeExecutor::new(Mode::Background).with_elements(vec![ElementInfo::new(2, "Send")]);
     let mut presenter = RecordingPresenter::default();
 
     let outcome = tokio::time::timeout(
@@ -134,9 +141,17 @@ async fn run_confirmation(confirmer: &dyn Confirmer, executed: &[&str]) {
     assert_eq!(outcome.status, TaskStatus::Done);
     assert_eq!(executor.executed, executed);
     if executed.is_empty() {
-        assert!(presenter.all_logs().contains("Zamítnuto"), "logs: {}", presenter.all_logs());
+        assert!(
+            presenter.all_logs().contains("Zamítnuto"),
+            "logs: {}",
+            presenter.all_logs()
+        );
     } else {
-        assert!(presenter.all_logs().contains("Potvrzeno"), "logs: {}", presenter.all_logs());
+        assert!(
+            presenter.all_logs().contains("Potvrzeno"),
+            "logs: {}",
+            presenter.all_logs()
+        );
     }
     handle.shutdown();
 }
@@ -167,6 +182,9 @@ async fn fake_planner_default_answers_czech_greeting() {
     .expect("run_text failed");
 
     assert_eq!(outcome.status, TaskStatus::Done);
-    assert!(presenter.speech_texts().iter().any(|text| text.contains("Ahoj")));
+    assert!(presenter
+        .speech_texts()
+        .iter()
+        .any(|text| text.contains("Ahoj")));
     handle.shutdown();
 }

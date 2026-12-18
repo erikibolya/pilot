@@ -19,8 +19,8 @@ use pilot_core::{
 use pilot_gate::GateDecision;
 use pilot_lines::Command;
 use pilot_protocol::{
-    BrainToClient, ClientToBrain, CommandLine, ElementInfo, Mode, SessionCreated, SpeechKind,
-    TaskStatus, PROTOCOL_VERSION,
+    BrainToClient, ClientToBrain, CommandLine, ElementInfo, FrameImage, Mode, SessionCreated,
+    SpeechKind, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -66,6 +66,7 @@ struct TaskContext {
     tasks: Arc<Mutex<TaskStore>>,
     history: Arc<Mutex<Vec<(String, String)>>>,
     elements: Arc<Mutex<Vec<ElementInfo>>>,
+    frames: Arc<Mutex<Vec<FrameImage>>>,
 }
 
 impl TaskContext {
@@ -263,7 +264,11 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn record_history(history: &Arc<Mutex<Vec<(String, String)>>>, instruction: &str, reply: &str) {
+async fn record_history(
+    history: &Arc<Mutex<Vec<(String, String)>>>,
+    instruction: &str,
+    reply: &str,
+) {
     let mut history = history.lock().await;
     history.push((instruction.to_string(), reply.to_string()));
     const KEEP: usize = 6;
@@ -351,6 +356,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let (mut sink, mut receiver) = socket.split();
     let (task_tx, mut task_rx) = mpsc::unbounded_channel::<TaskMsg>();
     let elements: Arc<Mutex<Vec<ElementInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames: Arc<Mutex<Vec<FrameImage>>> = Arc::new(Mutex::new(Vec::new()));
     let tasks: Arc<Mutex<TaskStore>> = Arc::new(Mutex::new(TaskStore::new()));
     let history: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
@@ -392,6 +398,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                                     &meta,
                                     &state,
                                     &elements,
+                                    &frames,
                                     &tasks,
                                     &history,
                                     &pending,
@@ -449,6 +456,7 @@ async fn handle_client_message(
     meta: &SessionMeta,
     state: &AppState,
     elements: &Arc<Mutex<Vec<ElementInfo>>>,
+    frames: &Arc<Mutex<Vec<FrameImage>>>,
     tasks: &Arc<Mutex<TaskStore>>,
     history: &Arc<Mutex<Vec<(String, String)>>>,
     pending: &Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
@@ -459,21 +467,30 @@ async fn handle_client_message(
 ) -> Flow {
     match message {
         ClientToBrain::SessionCreate(_) => {
-            if send_log(sink, &meta.id, "warn", "Session už je vytvořená.").await.is_err() {
+            if send_log(sink, &meta.id, "warn", "Session už je vytvořená.")
+                .await
+                .is_err()
+            {
                 return Flow::Close;
             }
             Flow::Continue
         }
         ClientToBrain::UserText { session, text } => {
             if session != meta.id {
-                if send_log(sink, &meta.id, "warn", "Neznámá session – text ignoruji.").await.is_err() {
+                if send_log(sink, &meta.id, "warn", "Neznámá session – text ignoruji.")
+                    .await
+                    .is_err()
+                {
                     return Flow::Close;
                 }
                 return Flow::Continue;
             }
             let instruction = text.trim().to_string();
             if instruction.is_empty() {
-                if send_log(sink, &meta.id, "info", "Prázdný text – ignoruji.").await.is_err() {
+                if send_log(sink, &meta.id, "info", "Prázdný text – ignoruji.")
+                    .await
+                    .is_err()
+                {
                     return Flow::Close;
                 }
                 return Flow::Continue;
@@ -486,7 +503,10 @@ async fn handle_client_message(
                 *active = None;
             }
             if active.is_some() {
-                if send_log(sink, &meta.id, "warn", "Ještě běží předchozí úkol.").await.is_err() {
+                if send_log(sink, &meta.id, "warn", "Ještě běží předchozí úkol.")
+                    .await
+                    .is_err()
+                {
                     return Flow::Close;
                 }
                 return Flow::Continue;
@@ -533,6 +553,7 @@ async fn handle_client_message(
                 tasks: tasks.clone(),
                 history: history.clone(),
                 elements: elements.clone(),
+                frames: frames.clone(),
             };
             let handle = tokio::spawn(run_task(context, cancel_rx, request, instant));
             *active = Some(ActiveTask {
@@ -548,7 +569,15 @@ async fn handle_client_message(
             approved,
         } => {
             if session != meta.id {
-                if send_log(sink, &meta.id, "warn", "Neznámá session – potvrzení ignoruji.").await.is_err() {
+                if send_log(
+                    sink,
+                    &meta.id,
+                    "warn",
+                    "Neznámá session – potvrzení ignoruji.",
+                )
+                .await
+                .is_err()
+                {
                     return Flow::Close;
                 }
                 return Flow::Continue;
@@ -558,9 +587,15 @@ async fn handle_client_message(
             }
             Flow::Continue
         }
-        ClientToBrain::Elements { session, elements: fresh } => {
+        ClientToBrain::Elements {
+            session,
+            elements: fresh,
+        } => {
             if session != meta.id {
-                if send_log(sink, &meta.id, "warn", "Neznámá session – prvky ignoruji.").await.is_err() {
+                if send_log(sink, &meta.id, "warn", "Neznámá session – prvky ignoruji.")
+                    .await
+                    .is_err()
+                {
                     return Flow::Close;
                 }
                 return Flow::Continue;
@@ -568,9 +603,33 @@ async fn handle_client_message(
             *elements.lock().await = fresh;
             Flow::Continue
         }
+        ClientToBrain::Frames {
+            session,
+            frames: fresh,
+        } => {
+            if session != meta.id {
+                if send_log(sink, &meta.id, "warn", "Neznámá session – snímky ignoruji.")
+                    .await
+                    .is_err()
+                {
+                    return Flow::Close;
+                }
+                return Flow::Continue;
+            }
+            *frames.lock().await = fresh;
+            Flow::Continue
+        }
         ClientToBrain::Stop { session } => {
             if session != meta.id {
-                if send_log(sink, &meta.id, "warn", "Neznámá session – zastavení ignoruji.").await.is_err() {
+                if send_log(
+                    sink,
+                    &meta.id,
+                    "warn",
+                    "Neznámá session – zastavení ignoruji.",
+                )
+                .await
+                .is_err()
+                {
                     return Flow::Close;
                 }
                 return Flow::Continue;
@@ -604,7 +663,10 @@ async fn run_task(
                 let store = context.tasks.lock().await;
                 render_tasks(&store)
             };
-            context.backend.plan_turn(request, elements, tasks_summary)
+            let frames = context.frames.lock().await.clone();
+            context
+                .backend
+                .plan_turn(request, elements, tasks_summary, frames)
         }
     };
     let mut last_speech: Option<String> = None;
@@ -806,10 +868,9 @@ async fn handle_command(
             });
             EventFlow::Continue
         }
-        GateDecision::Confirm {
-            summary, risk, ..
-        } => {
-            let expires_in_ms = u64::try_from(context.confirm_timeout.as_millis()).unwrap_or(u64::MAX);
+        GateDecision::Confirm { summary, risk, .. } => {
+            let expires_in_ms =
+                u64::try_from(context.confirm_timeout.as_millis()).unwrap_or(u64::MAX);
             context.emit(BrainToClient::TaskUpdate {
                 session: context.session.clone(),
                 task_id: context.task_id.clone(),
@@ -867,5 +928,246 @@ async fn handle_command(
             context.log("warn", format!("{message} ({code})"));
             EventFlow::Continue
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    use futures_util::stream;
+    use pilot_protocol::{FrameImage, Platform, SessionCreate};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+    type TestWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+    #[derive(Default)]
+    struct CountingBackend {
+        turns: StdMutex<Vec<Vec<FrameImage>>>,
+    }
+
+    impl CountingBackend {
+        fn turns(&self) -> Vec<Vec<FrameImage>> {
+            self.turns.lock().unwrap().clone()
+        }
+    }
+
+    impl PlanBackend for CountingBackend {
+        fn name(&self) -> String {
+            "test:counting".to_string()
+        }
+
+        fn plan_turn(
+            &self,
+            _request: PlanRequest,
+            _elements: Vec<ElementInfo>,
+            _tasks_summary: String,
+            frames: Vec<FrameImage>,
+        ) -> PlanStream {
+            self.turns.lock().unwrap().push(frames);
+            let item: Result<String, PlannerError> =
+                Ok("say \"Vidím\"\ndone \"Hotovo\"\n".to_string());
+            Box::pin(stream::once(async move { item }))
+        }
+    }
+
+    fn frame(monitor: u32, width: u32, data: &str) -> FrameImage {
+        FrameImage {
+            monitor,
+            monitors: 2,
+            width,
+            height: 32,
+            mime: "image/jpeg".into(),
+            data_base64: data.into(),
+        }
+    }
+
+    async fn send_client(ws: &mut TestWs, message: &ClientToBrain) {
+        let text = serde_json::to_string(message).expect("serialize");
+        ws.send(Message::text(text)).await.expect("send ws");
+    }
+
+    async fn recv_msg(ws: &mut TestWs) -> BrainToClient {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("timed out waiting for brain message")
+                .expect("ws closed")
+                .expect("ws error");
+            match frame {
+                Message::Text(text) => {
+                    return serde_json::from_str(text.as_str()).expect("parse BrainToClient")
+                }
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected ws frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn wait_for_done(ws: &mut TestWs) -> String {
+        loop {
+            match recv_msg(ws).await {
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Done,
+                    summary,
+                    ..
+                } => return summary,
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                BrainToClient::TaskUpdate {
+                    status: TaskStatus::Failed,
+                    summary,
+                    ..
+                } => panic!("task failed: {summary}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_are_stored_per_session_replaced_and_passed_to_planner() {
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:counting".to_string(),
+            language: "cs".to_string(),
+            confirm_timeout: Duration::from_secs(2),
+            opencode_url: "http://127.0.0.1:1".to_string(),
+            opencode_password_file: std::env::temp_dir().join(format!(
+                "pilot-brain-frame-test-missing-{}.json",
+                std::process::id()
+            )),
+        };
+        let counting = Arc::new(CountingBackend::default());
+        let backend: Arc<dyn PlanBackend> = counting.clone();
+        let mut handle = start(config, "test:counting".to_string(), backend)
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode: Mode::DryRun,
+                private_app: None,
+                language: Some("cs".to_string()),
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+
+        // Turn 1: frames sent before user text reach the planner.
+        let first = frame(1, 1920, "AAAA");
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![first.clone()],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "co vidíš?".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo");
+        assert_eq!(counting.turns(), vec![vec![first.clone()]]);
+
+        // Turn 2: no new frames -> the stored frame is still used.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "ještě jednou".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo");
+        assert_eq!(
+            counting.turns(),
+            vec![vec![first.clone()], vec![first.clone()]]
+        );
+
+        // Turn 3: frames are replaced and an instant command skips the planner.
+        let second = frame(1, 800, "BBBB");
+        let third = frame(2, 640, "CCCC");
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![second.clone(), third.clone()],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "scroll down".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo.");
+        assert_eq!(
+            counting.turns().len(),
+            2,
+            "instant command must skip planner"
+        );
+
+        // Turn 4: the planner now sees the replaced frames.
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "třetí".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo");
+        assert_eq!(
+            counting.turns(),
+            vec![
+                vec![first.clone()],
+                vec![first.clone()],
+                vec![second, third],
+            ]
+        );
+
+        // Unknown session frames are ignored with a warning.
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: "s999".to_string(),
+                frames: vec![],
+            },
+        )
+        .await;
+        loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::Log { level, message, .. } => {
+                    assert_eq!(level, "warn");
+                    assert!(message.contains("Neznámá session"), "{message}");
+                    break;
+                }
+                BrainToClient::TaskUpdate { .. }
+                | BrainToClient::State { .. }
+                | BrainToClient::Speech { .. } => {}
+                other => panic!("expected unknown-session warning, got {other:?}"),
+            }
+        }
+
+        drop(ws);
+        handle.shutdown();
     }
 }

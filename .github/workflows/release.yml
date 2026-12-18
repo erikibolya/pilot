@@ -1,165 +1,79 @@
-name: Vydání
+name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  installer:
+  release-windows:
+    name: Build Windows release and installer
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Závislosti pro ikonu
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install PySide6-Essentials pillow
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: Inno Setup
-        run: choco install innosetup --no-progress -y
-
-      - name: Přibalený Python a kola (včetně google-genai)
-        run: powershell -ExecutionPolicy Bypass -File tools/vendor_deps.ps1
-
-      - name: Ověření, že kola obsahují živý režim
+      - name: Install Inno Setup
         shell: pwsh
         run: |
-          $povinne = @(
-            "google_genai-*.whl",
-            "google_auth-*.whl",
-            "websockets-*.whl",
-            "pydantic-*.whl"
-          )
-          foreach ($vzor in $povinne) {
-            if (-not (Get-ChildItem "installer/vendor/wheels" -Filter $vzor)) {
-              throw "v přibalených kolech chybí $vzor"
-            }
-          }
-          "Kola obsahují google-genai i přenosové závislosti."
+          choco install innosetup -y --no-progress
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after choco install" }
+          Write-Host "ISCC: $iscc"
 
-      - name: Sestavení instalátoru
-        run: powershell -ExecutionPolicy Bypass -File tools/build_installer.ps1 -Version ${{ github.ref_name }}
-
-      - name: Ověření, že instalátor existuje
+      - name: Determine version
+        id: version
         shell: pwsh
         run: |
-          $f = Get-ChildItem dist/voice-pilot-*-setup.exe
-          if (-not $f) { throw "instalátor se nevytvořil" }
-          "Velikost: {0:N1} MB" -f ($f.Length / 1MB)
-
-      - name: Čistá instalace bez systémového Pythonu + živý smoke check
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem dist/voice-pilot-*-setup.exe |
-                   Sort-Object LastWriteTime -Descending | Select-Object -First 1
-
-          # Simulace čistého Windows: vyřaď systémový Python z PATH. Instalátor
-          # i aplikace musí použít jen přibalený python\python.exe.
-          $env:PATH = ($env:PATH -split ";" | Where-Object { $_ -and $_ -notmatch "python" }) -join ";"
-          $systemPython = Get-Command python -ErrorAction SilentlyContinue
-          if ($systemPython) {
-            Write-Host "Pozn.: v PATH zbyl $($systemPython.Source); aplikace ho nesmí použít."
-          }
-
-          $app = Join-Path $env:LOCALAPPDATA "VoicePilot"
-          $installLog = Join-Path $app "install.log"
-          $setupLog = Join-Path $env:RUNNER_TEMP "installer-setup.log"
-
-          Start-Process -FilePath $setup.FullName `
-            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$setupLog" `
-            -Wait
-
-          if (-not (Test-Path $installLog)) { throw "bootstrap nevytvořil install.log" }
-          Get-Content $installLog | Select-Object -Last 25 | Write-Host
-          $text = Get-Content $installLog -Raw
-          if ($text -match "CHYBA:") { throw "bootstrap skončil chybou, viz install.log" }
-          if ($text -notmatch "Hotovo\.") { throw "bootstrap nedoběhl do konce" }
-
-          $py = Join-Path $app "python\python.exe"
-          $run = Join-Path $app "run.py"
-          if (-not (Test-Path $py)) { throw "přibalený Python chybí" }
-
-          # 1) Importy živého režimu z přibaleného Pythonu — odhalí chybějící
-          #    kolo i chybějící DLL (sounddevice/PortAudio, pydantic_core).
-          $prefix = & $py -c "import sys; print(sys.prefix)"
-          Write-Host "Python prefix: $prefix"
-          if ($prefix -notlike "$app*") { throw "nepoužívá se přibalený Python: $prefix" }
-
-          # Import musí běžet z nainstalované aplikace, ne z checkoutu:
-          # `python -c` přidá do sys.path aktuální adresář, a tím by mohl
-          # načíst pilot.live z repa místo z $app.
-          Push-Location $app
-          try {
-            & $py -c "import google.genai; import pilot.live; from google.genai import types; print('import ok')"
-            if ($LASTEXITCODE -ne 0) { throw "import google.genai / pilot.live selhal" }
-            $pilotCesta = & $py -c "import pilot.live as m; print(m.__file__)"
-            Write-Host "pilot.live: $pilotCesta"
-            if ($pilotCesta -notlike "$app*") {
-              throw "pilot.live se nenačetl z instalace: $pilotCesta"
-            }
-          } finally {
-            Pop-Location
-          }
-
-          # 2) Bez klíče musí --live-check skončit 1 se srozumitelnou hláškou.
-          Remove-Item Env:GEMINI_API_KEY -ErrorAction SilentlyContinue
-          $bezKlice = & $py $run --live-check 2>&1
-          $kod = $LASTEXITCODE
-          $bezKlice | Write-Host
-          if ($kod -ne 1) { throw "bez klíče má --live-check skončit 1 (bylo $kod)" }
-          if (($bezKlice -join "`n") -notmatch "chybí Gemini API klíč") {
-            throw "bez klíče chybí srozumitelná hláška"
-          }
-
-          # 3) S klíčem --live-check projde (klíč se nikam neukládá).
-          $env:GEMINI_API_KEY = "ci-placeholder-not-a-real-key"
-          $sKlicem = & $py $run --live-check 2>&1
-          $kod = $LASTEXITCODE
-          $sKlicem | Write-Host
-          if ($kod -ne 0) { throw "--live-check s klíčem selhal (kód $kod)" }
-          if (($sKlicem -join "`n") -notmatch "google-genai") {
-            throw "--live-check nehlásí verzi google-genai"
-          }
-
-          # 4) Vstupní bod --live se načte a nastartuje. Se zástupným klíčem
-          #    se Gemini nepřipojí a reconnect loop by mohl běžet pořád;
-          #    proto startujeme s pevným limitem a timeout bereme jako
-          #    úspěch, pokud v logu není import nebo chybějící DLL.
-          $liveOut = Join-Path $env:RUNNER_TEMP "live-smoke.out.log"
-          $liveErr = Join-Path $env:RUNNER_TEMP "live-smoke.err.log"
-          $liveProc = Start-Process -FilePath $py -ArgumentList @($run, "--live") `
-            -WorkingDirectory $app -PassThru -NoNewWindow `
-            -RedirectStandardOutput $liveOut -RedirectStandardError $liveErr
-
-          $hotovo = $liveProc.WaitForExit(45000)
-          if (-not $hotovo) {
-            Stop-Process -Id $liveProc.Id -Force -ErrorAction SilentlyContinue
-            Write-Host "--live startoval 45 s, ukončen (zástupný klíč se k Gemini nepřipojí)."
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            Write-Host "--live skončil sám (kód $($liveProc.ExitCode))."
+            $m = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')
+            $v = $m.Groups[1].Value
           }
-          Start-Sleep -Seconds 1
-          $live = @()
-          foreach ($soubor in @($liveOut, $liveErr)) {
-            if (Test-Path $soubor) { $live += Get-Content $soubor }
-          }
-          $live | Write-Host
-          if (($live -join "`n") -match "ModuleNotFoundError|ImportError|DLL load failed") {
-            throw "--live spadl na import nebo DLL"
-          }
-          Remove-Item Env:GEMINI_API_KEY -ErrorAction SilentlyContinue
+          Write-Host "Version: $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
 
-          "Čistá instalace a živý smoke check prošly."
-
-      - name: Vydání
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build release binary
         shell: pwsh
-        run: gh release create ${{ github.ref_name }} dist/voice-pilot-*-setup.exe --generate-notes --title ${{ github.ref_name }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
+
+      - name: Generate icon if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path installer\pilot.ico)) {
+            python scripts/make_icon.py
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version ${{ steps.version.outputs.version }}
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          name: Pilot ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/Pilot-Setup-${{ steps.version.outputs.version }}.exe
+            dist/pilot.exe
+            dist/SHA256SUMS

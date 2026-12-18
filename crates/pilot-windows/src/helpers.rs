@@ -22,6 +22,84 @@ pub const CHIP_BOTTOM_MARGIN: i32 = 96;
 /// Maximum chip width as a fraction of the primary screen width.
 pub const CHIP_MAX_WIDTH_FRACTION: f32 = 0.65;
 
+/// `dwExtraInfo` value attached to every synthetic input event sent through
+/// `SendInput` by this crate. The low-level Esc watcher ignores events carrying
+/// this tag so Pilot never stops itself.
+pub const INJECTED_EXTRA_INFO: usize = 0x5049_4C54;
+
+/// One keyboard key currently held down by the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldKey {
+    pub vk: u16,
+    pub extended: bool,
+}
+
+/// A release event planned for still-held input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldAction {
+    KeyUp(HeldKey),
+    MouseUp(pilot_lines::Button),
+}
+
+/// Pure-data tracker of keys and mouse buttons held through `hold` /
+/// `hold mouse`. Used to release everything cleanly when the session ends or
+/// the user aborts with Esc.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldState {
+    keys: Vec<HeldKey>,
+    buttons: Vec<pilot_lines::Button>,
+}
+
+impl HeldState {
+    /// Remember that `key` is held; repeated holds are idempotent.
+    pub fn press_key(&mut self, key: HeldKey) {
+        if !self.keys.contains(&key) {
+            self.keys.push(key);
+        }
+    }
+
+    /// Forget `key` after it was released.
+    pub fn release_key(&mut self, key: HeldKey) {
+        self.keys.retain(|held| *held != key);
+    }
+
+    /// Remember that `button` is held; repeated holds are idempotent.
+    pub fn press_button(&mut self, button: pilot_lines::Button) {
+        if !self.buttons.contains(&button) {
+            self.buttons.push(button);
+        }
+    }
+
+    /// Forget `button` after it was released.
+    pub fn release_button(&mut self, button: pilot_lines::Button) {
+        self.buttons.retain(|held| *held != button);
+    }
+
+    /// True when nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+
+    /// Release plan for everything still held, clearing the tracker.
+    ///
+    /// Mouse buttons are released first (in a fixed order), then keys in
+    /// reverse order of pressing, mirroring a clean modifier unwind.
+    pub fn take_releases(&mut self) -> Vec<HeldAction> {
+        use pilot_lines::Button;
+        let mut actions = Vec::with_capacity(self.keys.len() + self.buttons.len());
+        for button in [Button::Left, Button::Right, Button::Middle] {
+            if self.buttons.contains(&button) {
+                actions.push(HeldAction::MouseUp(button));
+            }
+        }
+        self.buttons.clear();
+        for key in self.keys.drain(..).rev() {
+            actions.push(HeldAction::KeyUp(key));
+        }
+        actions
+    }
+}
+
 /// Base chip display time in seconds.
 pub const CHIP_BASE_SECS: f32 = 4.0;
 /// Extra display time per character.
@@ -173,7 +251,10 @@ mod tests {
         assert_eq!(chip_duration_ms("Ahoj"), 4240);
         assert!((chip_duration_secs("Hotovo.") - 4.42).abs() < 1e-4);
         // Czech diacritics count as single characters.
-        assert_eq!(chip_duration_secs("ěščřžýáíé"), chip_duration_secs("aaaaaaaaa"));
+        assert_eq!(
+            chip_duration_secs("ěščřžýáíé"),
+            chip_duration_secs("aaaaaaaaa")
+        );
         // Long text is clamped to 12 seconds.
         let long = "x".repeat(500);
         assert_eq!(chip_duration_secs(&long), 12.0);
@@ -263,6 +344,54 @@ mod tests {
         assert_eq!(scaled.height, 44 + 60);
         // Odd width -> centered with at most 1 px difference.
         assert!((scaled.x * 2 + scaled.width - 1920).abs() <= 1);
+    }
+
+    #[test]
+    fn held_state_tracks_keys_and_buttons_as_pure_data() {
+        use pilot_lines::Button;
+        let mut held = HeldState::default();
+        assert!(held.is_empty());
+
+        let ctrl = HeldKey {
+            vk: 0xA2,
+            extended: false,
+        };
+        let shift = HeldKey {
+            vk: 0xA0,
+            extended: false,
+        };
+        held.press_key(ctrl);
+        held.press_key(ctrl); // idempotent
+        held.press_key(shift);
+        held.press_button(Button::Left);
+        held.press_button(Button::Left);
+        held.press_button(Button::Right);
+        assert!(!held.is_empty());
+
+        // Releasing a key removes only that key.
+        held.release_key(shift);
+        held.release_button(Button::Right);
+        assert_eq!(
+            held.take_releases(),
+            vec![HeldAction::MouseUp(Button::Left), HeldAction::KeyUp(ctrl),]
+        );
+        // Taking releases clears the tracker so a second cleanup is empty.
+        assert!(held.is_empty());
+        assert!(held.take_releases().is_empty());
+
+        // Keys unwind in reverse press order; unknown releases are harmless.
+        held.release_key(ctrl);
+        held.press_key(ctrl);
+        held.press_key(shift);
+        held.press_button(Button::Middle);
+        assert_eq!(
+            held.take_releases(),
+            vec![
+                HeldAction::MouseUp(Button::Middle),
+                HeldAction::KeyUp(shift),
+                HeldAction::KeyUp(ctrl),
+            ]
+        );
     }
 
     #[test]

@@ -82,7 +82,8 @@ pub fn parse_named_key(name: &str) -> Option<KeySpec> {
         "right" | "arrowright" | "rightarrow" => simple(VK_RIGHT, true),
         _ => {
             let digits = lower.strip_prefix('f')?;
-            if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let number: u16 = digits.parse().ok()?;
@@ -346,7 +347,15 @@ mod tests {
 
     #[test]
     fn bad_combinations_have_clear_errors() {
-        for bad in ["", "   ", "ctrl+", "ctrl+shift+", "ctrl+a+", "ctrl++shift", "++"] {
+        for bad in [
+            "",
+            "   ",
+            "ctrl+",
+            "ctrl+shift+",
+            "ctrl+a+",
+            "ctrl++shift",
+            "++",
+        ] {
             let err = parse_key_combo(bad).unwrap_err();
             assert!(!err.is_empty(), "{bad:?}");
         }

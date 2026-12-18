@@ -78,8 +78,7 @@ pub fn evaluate(command: &Command, ctx: &GateContext<'_>) -> GateDecision {
         Mode::Guide if command.is_acting() => {
             return GateDecision::Deny {
                 code: "guide_never_acts",
-                message: "V režimu Guide Pilot nikdy nekliká ani nepíše, jen ukazuje."
-                    .to_string(),
+                message: "V režimu Guide Pilot nikdy nekliká ani nepíše, jen ukazuje.".to_string(),
             };
         }
         _ => {}
@@ -155,23 +154,31 @@ fn evaluate_keys(keys: &str) -> GateDecision {
         reason,
     };
     match combo.as_str() {
-        "alt+f4" => confirm("Zavřít okno nebo aplikaci?", RiskLevel::High, "close_window"),
-        "ctrl+w" | "ctrl+f4" => {
-            confirm("Zavřít kartu nebo dokument?", RiskLevel::Medium, "close_tab")
-        }
+        "alt+f4" => confirm(
+            "Zavřít okno nebo aplikaci?",
+            RiskLevel::High,
+            "close_window",
+        ),
+        "ctrl+w" | "ctrl+f4" => confirm(
+            "Zavřít kartu nebo dokument?",
+            RiskLevel::Medium,
+            "close_tab",
+        ),
         "ctrl+shift+w" => confirm("Zavřít celé okno?", RiskLevel::Medium, "close_window"),
-        "shift+delete" | "ctrl+shift+delete" => {
-            confirm("Smazat bez koše? Tohle se nedá vrátit.", RiskLevel::High, "delete")
-        }
-        "win+l" | "super+l" | "meta+l" => {
-            confirm("Uzamknout počítač?", RiskLevel::Medium, "lock")
-        }
+        "shift+delete" | "ctrl+shift+delete" => confirm(
+            "Smazat bez koše? Tohle se nedá vrátit.",
+            RiskLevel::High,
+            "delete",
+        ),
+        "win+l" | "super+l" | "meta+l" => confirm("Uzamknout počítač?", RiskLevel::Medium, "lock"),
         "win+r" | "super+r" | "meta+r" => {
             confirm("Otevřít dialog Spustit?", RiskLevel::High, "run_dialog")
         }
-        "ctrl+alt+delete" | "alt+ctrl+delete" => {
-            confirm("Otevřít zabezpečenou obrazovku?", RiskLevel::Medium, "secure_screen")
-        }
+        "ctrl+alt+delete" | "alt+ctrl+delete" => confirm(
+            "Otevřít zabezpečenou obrazovku?",
+            RiskLevel::Medium,
+            "secure_screen",
+        ),
         _ => GateDecision::Allow,
     }
 }
@@ -209,16 +216,64 @@ fn normalize_combo(keys: &str) -> String {
 /// Irreversible-sounding words in Czech and English (stems include common
 /// inflections: smazat/smaž, odeslat/odešli, zaplatit/zaplať, …).
 const RISK_TOKENS: &[&str] = &[
-    "delete", "remove", "send", "pay", "payment", "buy", "purchase", "checkout", "order",
-    "uninstall", "overwrite", "publish", "call", "format", "restart", "shutdown", "quit",
-    "close", "exit", "reset",
+    "delete",
+    "remove",
+    "send",
+    "pay",
+    "payment",
+    "buy",
+    "purchase",
+    "checkout",
+    "order",
+    "uninstall",
+    "overwrite",
+    "publish",
+    "call",
+    "format",
+    "restart",
+    "shutdown",
+    "quit",
+    "close",
+    "exit",
+    "reset",
 ];
 
 const RISK_PREFIXES: &[&str] = &[
-    "smaz", "smaž", "odstran", "vymaz", "vymaž", "odesl", "odešl", "posli", "pošli", "poslat",
-    "zaplat", "koup", "objedn", "odinstal", "přepis", "prepis", "přepiš", "zverejn", "zveřejn",
-    "zavol", "vypin", "vypn", "restart", "ukonč", "ukonc", "zavř", "zavr", "overwrit",
-    "publish", "uninstall", "checkout", "payment", "delete", "remove", "send",
+    "smaz",
+    "smaž",
+    "odstran",
+    "vymaz",
+    "vymaž",
+    "odesl",
+    "odešl",
+    "posli",
+    "pošli",
+    "poslat",
+    "zaplat",
+    "koup",
+    "objedn",
+    "odinstal",
+    "přepis",
+    "prepis",
+    "přepiš",
+    "zverejn",
+    "zveřejn",
+    "zavol",
+    "vypin",
+    "vypn",
+    "restart",
+    "ukonč",
+    "ukonc",
+    "zavř",
+    "zavr",
+    "overwrit",
+    "publish",
+    "uninstall",
+    "checkout",
+    "payment",
+    "delete",
+    "remove",
+    "send",
 ];
 
 /// Does this accessibility name look like an action that cannot be undone?
@@ -266,7 +321,12 @@ pub fn describe(command: &Command, ctx: &GateContext<'_>) -> String {
     };
     match command {
         Command::Move { x, y } => format!("posunout myš na {x}, {y}"),
-        Command::Click { x, y, button, count } => {
+        Command::Click {
+            x,
+            y,
+            button,
+            count,
+        } => {
             let button = match button {
                 Button::Left => "",
                 Button::Right => "pravým",
@@ -459,7 +519,11 @@ mod tests {
     fn risky_button_labels_ask_for_confirmation() {
         for line in ["press #2", "press #4"] {
             match eval(line, Mode::Background) {
-                GateDecision::Confirm { reason, risk, summary } => {
+                GateDecision::Confirm {
+                    reason,
+                    risk,
+                    summary,
+                } => {
                     assert_eq!(reason, "risky_element", "{line}");
                     assert_eq!(risk, RiskLevel::High);
                     assert!(summary.contains("Opravdu"), "{summary}");
@@ -539,10 +603,7 @@ mod tests {
     fn descriptions_are_human_readable_czech() {
         let elements = elements();
         let ctx = GateContext::new(Mode::DryRun).with_elements(&elements);
-        assert_eq!(
-            describe(&cmd("press #2"), &ctx),
-            "stisknout #2 „Send“"
-        );
+        assert_eq!(describe(&cmd("press #2"), &ctx), "stisknout #2 „Send“");
         assert_eq!(
             describe(&cmd("type #1 \"ahoj\""), &ctx),
             "napsat „ahoj“ do #1 „Search“"
@@ -551,9 +612,6 @@ mod tests {
             describe(&cmd("click 5 6 right x2"), &ctx),
             "kliknout 2× pravým na 5, 6"
         );
-        assert_eq!(
-            describe(&cmd("say \"Ahoj\""), &ctx),
-            "říct „Ahoj“"
-        );
+        assert_eq!(describe(&cmd("say \"Ahoj\""), &ctx), "říct „Ahoj“");
     }
 }

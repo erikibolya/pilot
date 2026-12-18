@@ -90,7 +90,8 @@ async fn connect_and_create(
 
 #[tokio::test]
 async fn fake_plan_sends_speech_commands_and_done() {
-    let (mut handle, mut ws, session) = connect_and_create(fake_config(), Mode::DryRun, Some("cs")).await;
+    let (mut handle, mut ws, session) =
+        connect_and_create(fake_config(), Mode::DryRun, Some("cs")).await;
 
     send_client(
         &mut ws,
@@ -135,7 +136,11 @@ async fn fake_plan_sends_speech_commands_and_done() {
     assert_eq!(meaningful.len(), 4, "{meaningful:?}");
 
     match &meaningful[0] {
-        BrainToClient::Speech { session: s, text, kind } => {
+        BrainToClient::Speech {
+            session: s,
+            text,
+            kind,
+        } => {
             assert_eq!(s, &session);
             assert_eq!(text, "Ahoj");
             assert_eq!(*kind, SpeechKind::Say);
@@ -157,7 +162,11 @@ async fn fake_plan_sends_speech_commands_and_done() {
         other => panic!("expected Commands(click 10 20), got {other:?}"),
     }
     match &meaningful[2] {
-        BrainToClient::Speech { session: s, text, kind } => {
+        BrainToClient::Speech {
+            session: s,
+            text,
+            kind,
+        } => {
             assert_eq!(s, &session);
             assert_eq!(text, "Hotovo");
             assert_eq!(*kind, SpeechKind::Done);
@@ -246,9 +255,9 @@ async fn confirmation_denied_does_not_dispatch_command() {
     .await;
     loop {
         match recv_msg(&mut ws).await {
-            BrainToClient::Log {
-                level, message, ..
-            } if message.contains("Ještě běží předchozí úkol.") => {
+            BrainToClient::Log { level, message, .. }
+                if message.contains("Ještě běží předchozí úkol.") =>
+            {
                 assert_eq!(level, "warn");
                 break;
             }
@@ -287,7 +296,10 @@ async fn confirmation_denied_does_not_dispatch_command() {
             _ => {}
         }
     }
-    assert!(!saw_commands, "denied command must never be sent to the client");
+    assert!(
+        !saw_commands,
+        "denied command must never be sent to the client"
+    );
     assert!(saw_denied_log, "expected Czech 'Nepotvrzeno' log");
 
     drop(ws);
@@ -363,7 +375,10 @@ async fn confirmation_approved_dispatches_command() {
         }
     }
     assert_eq!(commands_line.as_deref(), Some("press #2"));
-    assert!(running_after_approval, "task must return to Running after approval");
+    assert!(
+        running_after_approval,
+        "task must return to Running after approval"
+    );
 
     drop(ws);
     handle.shutdown();
@@ -491,7 +506,11 @@ async fn health_endpoint_reports_brain_and_provider() {
     assert_eq!(body["ok"], true);
     assert_eq!(body["brain"], "pilot-brain/0.1.0");
     assert_eq!(body["provider"], "fake:demo");
-    assert!(handle.url().starts_with("ws://127.0.0.1:"), "{}", handle.url());
+    assert!(
+        handle.url().starts_with("ws://127.0.0.1:"),
+        "{}",
+        handle.url()
+    );
     assert!(handle.url().ends_with("/v1/session"));
     let mut handle = handle;
     handle.shutdown();
@@ -540,7 +559,10 @@ async fn opencode_provider_reports_hosted_service_and_auth_error_per_turn() {
                 created.provider.as_deref(),
                 Some("opencode:deepseek/deepseek-flash")
             );
-            assert_eq!(created.hosted_services, vec!["OpenCode (lokální služba)".to_string()]);
+            assert_eq!(
+                created.hosted_services,
+                vec!["OpenCode (lokální služba)".to_string()]
+            );
             created.session
         }
         other => panic!("expected session_created, got {other:?}"),
@@ -630,7 +652,8 @@ async fn empty_user_text_and_unknown_session_are_ignored_gracefully() {
 
 #[tokio::test]
 async fn instant_scroll_command_skips_planner() {
-    let (mut handle, mut ws, session) = connect_and_create(fake_config(), Mode::DryRun, Some("cs")).await;
+    let (mut handle, mut ws, session) =
+        connect_and_create(fake_config(), Mode::DryRun, Some("cs")).await;
 
     send_client(
         &mut ws,
@@ -678,7 +701,8 @@ async fn instant_scroll_command_skips_planner() {
 
 #[tokio::test]
 async fn instant_command_still_asks_for_confirmation() {
-    let (mut handle, mut ws, session) = connect_and_create(fake_config(), Mode::Drive, Some("cs")).await;
+    let (mut handle, mut ws, session) =
+        connect_and_create(fake_config(), Mode::Drive, Some("cs")).await;
 
     send_client(
         &mut ws,
@@ -697,7 +721,9 @@ async fn instant_command_still_asks_for_confirmation() {
                 assert_eq!(risk, RiskLevel::Medium);
                 break confirm_id;
             }
-            BrainToClient::Commands { .. } => panic!("instant command dispatched without confirmation"),
+            BrainToClient::Commands { .. } => {
+                panic!("instant command dispatched without confirmation")
+            }
             BrainToClient::TaskUpdate {
                 status: TaskStatus::Done,
                 ..
@@ -735,7 +761,10 @@ async fn instant_command_still_asks_for_confirmation() {
             _ => {}
         }
     }
-    assert!(!saw_commands, "denied instant command must not be dispatched");
+    assert!(
+        !saw_commands,
+        "denied instant command must not be dispatched"
+    );
     assert!(saw_denied_log);
 
     drop(ws);
@@ -833,10 +862,23 @@ async fn task_control_commands_update_store_without_dispatching() {
             _ => {}
         }
     }
-    assert!(!commands_seen, "task control lines must not reach the client");
-    assert!(logs.iter().any(|log| log.contains("Přidán úkol #1") && log.contains("koupit mléko")), "{logs:?}");
-    assert!(logs.iter().any(|log| log.contains("Úkol #1 je hotový")), "{logs:?}");
-    assert!(logs.iter().any(|log| log.contains("Poznámka: bez soli")), "{logs:?}");
+    assert!(
+        !commands_seen,
+        "task control lines must not reach the client"
+    );
+    assert!(
+        logs.iter()
+            .any(|log| log.contains("Přidán úkol #1") && log.contains("koupit mléko")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().any(|log| log.contains("Úkol #1 je hotový")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().any(|log| log.contains("Poznámka: bez soli")),
+        "{logs:?}"
+    );
 
     drop(ws);
     handle.shutdown();

@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use pilot_core::{PlanRequest, PlanStream, Planner, PlannerError};
-use pilot_protocol::ElementInfo;
+use pilot_protocol::{ElementInfo, FrameImage};
 use serde_json::{json, Value};
 
-use crate::prompt::{build_prompt, SYSTEM_PROMPT};
+use crate::prompt::{build_prompt, build_prompt_with_frames, SYSTEM_PROMPT};
 use crate::BrainError;
 
 /// Default model used by `auto` / OpenCode when `PILOT_OPENCODE_MODEL` is unset.
@@ -292,7 +292,7 @@ pub async fn resolve_provider(
 // ---------------------------------------------------------------- backend trait
 
 /// Richer planner interface used by the server: it can pass the accessibility
-/// element table and task list into the prompt.
+/// element table, task list and screenshot frames into the prompt.
 pub trait PlanBackend: Send + Sync {
     fn name(&self) -> String;
     fn plan_turn(
@@ -300,6 +300,7 @@ pub trait PlanBackend: Send + Sync {
         request: PlanRequest,
         elements: Vec<ElementInfo>,
         tasks_summary: String,
+        frames: Vec<FrameImage>,
     ) -> PlanStream;
 }
 
@@ -346,7 +347,10 @@ pub fn fake_plan(instruction: &str) -> String {
         .filter(|token| !token.is_empty())
         .collect();
 
-    if tokens.iter().any(|token| matches!(*token, "ahoj" | "hello" | "hi")) {
+    if tokens
+        .iter()
+        .any(|token| matches!(*token, "ahoj" | "hello" | "hi"))
+    {
         return "say \"Ahoj! Jsem Pilot.\"\ndone \"\"\n".to_string();
     }
     if lower.contains("scroll") || lower.contains("roluj") {
@@ -393,6 +397,7 @@ impl PlanBackend for FakePlanner {
         request: PlanRequest,
         _elements: Vec<ElementInfo>,
         _tasks_summary: String,
+        _frames: Vec<FrameImage>,
     ) -> PlanStream {
         Planner::plan(self, request)
     }
@@ -400,7 +405,9 @@ impl PlanBackend for FakePlanner {
 
 // ---------------------------------------------------------------- opencode
 
-/// Local OpenCode service (`/api/experimental/generate/text`).
+/// Local OpenCode service. Text-only turns use `/api/experimental/generate/text`;
+/// vision turns create a session, prompt it with screenshot files and poll the
+/// session messages (the same flow as the Python `vision.Citac`).
 pub struct OpenCodePlanner {
     spec: String,
     provider_id: String,
@@ -408,6 +415,7 @@ pub struct OpenCodePlanner {
     url: String,
     password_file: PathBuf,
     client: reqwest::Client,
+    vision_timeout: Duration,
 }
 
 impl OpenCodePlanner {
@@ -425,7 +433,14 @@ impl OpenCodePlanner {
             url: url.trim_end_matches('/').to_string(),
             password_file,
             client,
+            vision_timeout: Duration::from_secs(60),
         }
+    }
+
+    /// Override how long vision turns wait for the model's reply (default 60 s).
+    pub fn with_vision_timeout(mut self, timeout: Duration) -> Self {
+        self.vision_timeout = timeout;
+        self
     }
 
     fn generate(&self, prompt: String) -> PlanStream {
@@ -448,20 +463,7 @@ impl OpenCodePlanner {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|error| {
-                    let reason = if error.is_timeout() {
-                        "vypršel časový limit".to_string()
-                    } else {
-                        error.to_string()
-                    };
-                    PlannerError::new(
-                        "opencode_unreachable",
-                        format!(
-                            "OpenCode na {base} neodpovídá ({reason}). Spusť desktopovou aplikaci \
-                             OpenCode a nech ji otevřenou."
-                        ),
-                    )
-                })?;
+                .map_err(|error| opencode_unreachable(&base, &error))?;
             let status = response.status();
             let text = response.text().await.map_err(|error| {
                 PlannerError::new(
@@ -489,6 +491,310 @@ impl OpenCodePlanner {
 
         Box::pin(stream::once(future))
     }
+
+    fn generate_vision(&self, prompt: String, frames: Vec<FrameImage>) -> PlanStream {
+        let base = self.url.clone();
+        let password_file = self.password_file.clone();
+        let provider_id = self.provider_id.clone();
+        let model_id = self.model_id.clone();
+        let client = self.client.clone();
+        let poll_interval = Duration::from_millis(150);
+        let timeout = self.vision_timeout;
+
+        let future = async move {
+            let password = read_opencode_password(&password_file)?;
+
+            // Temp files are removed when this guard drops (success or error).
+            struct TempFiles(Vec<PathBuf>);
+            impl Drop for TempFiles {
+                fn drop(&mut self) {
+                    for path in &self.0 {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+
+            let mut temp_files = TempFiles(Vec::new());
+            let mut files = Vec::with_capacity(frames.len());
+            for (index, frame) in frames.iter().enumerate() {
+                let number = if frame.monitor == 0 {
+                    index as u32 + 1
+                } else {
+                    frame.monitor
+                };
+                let ext = match frame.mime.trim().to_ascii_lowercase().as_str() {
+                    "image/png" => "png",
+                    "image/jpg" | "image/jpeg" | "" => "jpg",
+                    other => {
+                        return Err(PlannerError::new(
+                            "bad_frame",
+                            format!(
+                                "Nepodporovaný typ snímku `{other}` (podporuji image/jpeg a image/png)."
+                            ),
+                        ))
+                    }
+                };
+                let data = decode_frame_base64(&frame.data_base64)?;
+                let path = std::env::temp_dir().join(format!(
+                    "pilot-vision-{}-{}.{}",
+                    std::process::id(),
+                    number,
+                    ext
+                ));
+                std::fs::write(&path, &data).map_err(|error| {
+                    PlannerError::new(
+                        "vision_file",
+                        format!(
+                            "Nepodařilo se zapsat snímek obrazovky do {}: {error}",
+                            path.display()
+                        ),
+                    )
+                })?;
+                let uri = file_uri(&path);
+                temp_files.0.push(path);
+                files.push(json!({
+                    "uri": uri,
+                    "source": { "type": "uri", "uri": uri },
+                    "name": format!("monitor-{number}.{ext}"),
+                }));
+            }
+
+            // 1. Create a vision session.
+            let session_url = format!("{base}/api/session");
+            let create_body = json!({
+                "title": "Pilot vision",
+                "model": { "providerID": provider_id, "id": model_id },
+            });
+            let response = client
+                .post(&session_url)
+                .basic_auth("opencode", Some(&password))
+                .json(&create_body)
+                .send()
+                .await
+                .map_err(|error| opencode_unreachable(&base, &error))?;
+            let status = response.status();
+            let text = response.text().await.map_err(|error| {
+                PlannerError::new(
+                    "opencode_unreachable",
+                    format!("OpenCode na {base} přerušil spojení: {error}"),
+                )
+            })?;
+            if !status.is_success() {
+                return Err(opencode_http_error(status.as_u16(), &text));
+            }
+            let payload: Value = serde_json::from_str(&text).map_err(|error| {
+                PlannerError::new(
+                    "model_error",
+                    format!(
+                        "OpenCode vrátil neplatnou odpověď při vytváření vision session: {error}"
+                    ),
+                )
+            })?;
+            let session_id = payload
+                .get("data")
+                .and_then(|data| data.get("id"))
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    PlannerError::new(
+                        "model_error",
+                        "OpenCode nevytvořil vision session (v odpovědi chybí id).",
+                    )
+                })?
+                .to_string();
+
+            // 2. Send the prompt together with the screenshot files.
+            let prompt_url = format!("{base}/api/session/{session_id}/prompt");
+            let prompt_body = json!({ "text": prompt, "files": files });
+            let response = client
+                .post(&prompt_url)
+                .basic_auth("opencode", Some(&password))
+                .json(&prompt_body)
+                .send()
+                .await
+                .map_err(|error| opencode_unreachable(&base, &error))?;
+            let status = response.status();
+            let text = response.text().await.map_err(|error| {
+                PlannerError::new(
+                    "opencode_unreachable",
+                    format!("OpenCode na {base} přerušil spojení: {error}"),
+                )
+            })?;
+            if !status.is_success() {
+                return Err(opencode_http_error(status.as_u16(), &text));
+            }
+
+            // 3. Poll session messages until the assistant produces text.
+            let message_url = format!("{base}/api/session/{session_id}/message");
+            let started = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(poll_interval).await;
+                let response = client
+                    .get(&message_url)
+                    .basic_auth("opencode", Some(&password))
+                    .send()
+                    .await
+                    .map_err(|error| opencode_unreachable(&base, &error))?;
+                let status = response.status();
+                let text = response.text().await.map_err(|error| {
+                    PlannerError::new(
+                        "opencode_unreachable",
+                        format!("OpenCode na {base} přerušil spojení: {error}"),
+                    )
+                })?;
+                if !status.is_success() {
+                    return Err(opencode_http_error(status.as_u16(), &text));
+                }
+                let payload: Value = serde_json::from_str(&text).map_err(|error| {
+                    PlannerError::new(
+                        "model_error",
+                        format!("OpenCode vrátil neplatnou odpověď se zprávami: {error}"),
+                    )
+                })?;
+                match find_assistant_reply(&payload) {
+                    Some(AssistantReply::Text(text)) => return Ok(text),
+                    Some(AssistantReply::Error(message)) => {
+                        return Err(PlannerError::new(
+                            "model_error",
+                            format!("Model vrátil chybu: {message}"),
+                        ))
+                    }
+                    None => {}
+                }
+                if started.elapsed() >= timeout {
+                    return Err(PlannerError::new("model_error", "model neodpověděl včas"));
+                }
+            }
+        };
+
+        Box::pin(stream::once(future))
+    }
+}
+
+fn opencode_unreachable(base: &str, error: &reqwest::Error) -> PlannerError {
+    let reason = if error.is_timeout() {
+        "vypršel časový limit".to_string()
+    } else {
+        error.to_string()
+    };
+    PlannerError::new(
+        "opencode_unreachable",
+        format!(
+            "OpenCode na {base} neodpovídá ({reason}). Spusť desktopovou aplikaci \
+             OpenCode a nech ji otevřenou."
+        ),
+    )
+}
+
+/// Turn a local path string into a `file://` URI (Windows `C:\…` → `file:///C:/…`).
+fn file_uri_from_path_str(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+fn file_uri(path: &Path) -> String {
+    file_uri_from_path_str(&path.to_string_lossy())
+}
+
+fn decode_frame_base64(data: &str) -> Result<Vec<u8>, PlannerError> {
+    use base64::Engine as _;
+    let compact: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+        .map_err(|error| {
+            PlannerError::new(
+                "bad_frame",
+                format!("Snímek obrazovky není platná base64: {error}"),
+            )
+        })
+}
+
+enum AssistantReply {
+    Text(String),
+    Error(String),
+}
+
+/// Extract the first assistant reply with text (or an error) from an OpenCode
+/// `/api/session/{id}/message` payload. The payload may be a list, `{"data": [...]}`,
+/// or `{"data": {"messages": [...]}}`.
+fn find_assistant_reply(payload: &Value) -> Option<AssistantReply> {
+    let messages: Vec<&Value> = match payload {
+        Value::Array(items) => items.iter().collect(),
+        _ => match payload.get("data") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(Value::Object(data)) => data
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().collect())
+                .unwrap_or_default(),
+            _ => payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().collect())
+                .unwrap_or_default(),
+        },
+    };
+    for message in messages {
+        if message.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+            let text = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("model selhal");
+            return Some(AssistantReply::Error(text.to_string()));
+        }
+        // Wait until the assistant message is complete: OpenCode streams the
+        // message in place (with `time` but no `time.completed` / `finish`).
+        // Mock payloads without any timing/finish fields count as complete.
+        let has_timing = message.get("time").is_some();
+        let completed_by_time = message
+            .pointer("/time/completed")
+            .map(|value| !value.is_null())
+            .unwrap_or(!has_timing);
+        let completed_by_finish = message
+            .get("finish")
+            .map(|value| !value.is_null())
+            .unwrap_or(false);
+        if !(completed_by_time || completed_by_finish) {
+            continue;
+        }
+        // Only the visible answer casts; OpenCode puts model reasoning in a
+        // separate `reasoning` cast that must never reach the plan parser.
+        let text = message
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|casts| {
+                casts
+                    .iter()
+                    .filter(|cast| {
+                        matches!(
+                            cast.get("type").and_then(Value::as_str),
+                            Some("text") | None
+                        )
+                    })
+                    .filter_map(|cast| cast.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let text = text.trim();
+        if !text.is_empty() {
+            return Some(AssistantReply::Text(text.to_string()));
+        }
+    }
+    None
 }
 
 fn opencode_http_error(status: u16, body: &str) -> PlannerError {
@@ -565,9 +871,15 @@ impl PlanBackend for OpenCodePlanner {
         request: PlanRequest,
         elements: Vec<ElementInfo>,
         tasks_summary: String,
+        frames: Vec<FrameImage>,
     ) -> PlanStream {
-        let prompt = build_prompt(&request, &elements, &tasks_summary, request.mode);
-        self.generate(prompt)
+        let prompt =
+            build_prompt_with_frames(&request, &elements, &tasks_summary, request.mode, &frames);
+        if frames.is_empty() {
+            self.generate(prompt)
+        } else {
+            self.generate_vision(prompt, frames)
+        }
     }
 }
 
@@ -597,9 +909,7 @@ impl CompatFamily {
 fn missing_key(env_name: &str) -> PlannerError {
     PlannerError::new(
         "missing_key",
-        format!(
-            "Chybí klíč k modelu. Nastav proměnnou {env_name}, nebo spusť demo (fake:demo)."
-        ),
+        format!("Chybí klíč k modelu. Nastav proměnnou {env_name}, nebo spusť demo (fake:demo)."),
     )
 }
 
@@ -625,8 +935,8 @@ fn resolve_compat(
             Ok((base.trim_end_matches('/').to_string(), key))
         }
         CompatFamily::Ollama => {
-            let base = get("OLLAMA_BASE_URL")
-                .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+            let base =
+                get("OLLAMA_BASE_URL").unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
             Ok((base.trim_end_matches('/').to_string(), None))
         }
         CompatFamily::OpenRouter => {
@@ -763,23 +1073,43 @@ fn sse_stream(response: reqwest::Response) -> PlanStream {
     }))
 }
 
+fn chat_request_body(model: &str, prompt: &str, frames: &[FrameImage]) -> Value {
+    let user_content = if frames.is_empty() {
+        json!(prompt)
+    } else {
+        let mut parts = Vec::with_capacity(frames.len() + 1);
+        parts.push(json!({ "type": "text", "text": prompt }));
+        for frame in frames {
+            let mime = frame.mime.trim();
+            let mime = if mime.is_empty() { "image/jpeg" } else { mime };
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{mime};base64,{}", frame.data_base64) },
+            }));
+        }
+        Value::Array(parts)
+    };
+    json!({
+        "model": model,
+        "stream": true,
+        "temperature": 0,
+        "messages": [
+            { "role": "system", "content": SYSTEM_PROMPT },
+            { "role": "user", "content": user_content },
+        ],
+    })
+}
+
 async fn open_chat_stream(
     client: reqwest::Client,
     url: String,
     api_key: Option<String>,
     model: String,
     prompt: String,
+    frames: Vec<FrameImage>,
     label: String,
 ) -> PlanStream {
-    let body = json!({
-        "model": model,
-        "stream": true,
-        "temperature": 0,
-        "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
-            { "role": "user", "content": prompt },
-        ],
-    });
+    let body = chat_request_body(&model, &prompt, &frames);
     let mut request = client.post(&url).json(&body);
     if let Some(key) = api_key.as_deref() {
         request = request.bearer_auth(key);
@@ -804,10 +1134,7 @@ async fn open_chat_stream(
         };
         return error_stream(PlannerError::new(
             "model_error",
-            format!(
-                "Model {label} vrátil HTTP {}: {detail}",
-                status.as_u16()
-            ),
+            format!("Model {label} vrátil HTTP {}: {detail}", status.as_u16()),
         ));
     }
     sse_stream(response)
@@ -836,7 +1163,7 @@ impl OpenAiCompatPlanner {
         }
     }
 
-    fn stream_chat(&self, prompt: String) -> PlanStream {
+    fn stream_chat(&self, prompt: String, frames: Vec<FrameImage>) -> PlanStream {
         let lookup = |name: &str| std::env::var(name).ok();
         let (base, api_key) = match resolve_compat(self.family, &lookup) {
             Ok(resolved) => resolved,
@@ -849,6 +1176,7 @@ impl OpenAiCompatPlanner {
             api_key,
             self.model.clone(),
             prompt,
+            frames,
             self.spec.clone(),
         );
         Box::pin(stream::once(inner).flatten())
@@ -862,7 +1190,7 @@ impl Planner for OpenAiCompatPlanner {
 
     fn plan(&self, request: PlanRequest) -> PlanStream {
         let prompt = build_prompt(&request, &[], "", request.mode);
-        self.stream_chat(prompt)
+        self.stream_chat(prompt, Vec::new())
     }
 }
 
@@ -876,9 +1204,11 @@ impl PlanBackend for OpenAiCompatPlanner {
         request: PlanRequest,
         elements: Vec<ElementInfo>,
         tasks_summary: String,
+        frames: Vec<FrameImage>,
     ) -> PlanStream {
-        let prompt = build_prompt(&request, &elements, &tasks_summary, request.mode);
-        self.stream_chat(prompt)
+        let prompt =
+            build_prompt_with_frames(&request, &elements, &tasks_summary, request.mode, &frames);
+        self.stream_chat(prompt, frames)
     }
 }
 
@@ -958,7 +1288,8 @@ fn compat_preflight_text(
     model: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, BrainError> {
-    let (base, key) = resolve_compat(family, env).map_err(|error| BrainError::msg(error.message))?;
+    let (base, key) =
+        resolve_compat(family, env).map_err(|error| BrainError::msg(error.message))?;
     let key_note = match family {
         CompatFamily::Ollama => "klíč není potřeba".to_string(),
         CompatFamily::OpenAiCompatible => match key {
@@ -1002,7 +1333,8 @@ pub fn preflight_provider_with(
         }
         ProviderSpec::FakeDemo => Ok("fake:demo (offline demo)".to_string()),
         ProviderSpec::OpenCode { provider, model } => {
-            read_opencode_password(password_file).map_err(|error| BrainError::msg(error.message))?;
+            read_opencode_password(password_file)
+                .map_err(|error| BrainError::msg(error.message))?;
             tcp_reachable(opencode_url).map_err(|error| {
                 BrainError::msg(format!(
                     "{error} Zkontroluj, že běží desktopová aplikace OpenCode."
@@ -1016,9 +1348,7 @@ pub fn preflight_provider_with(
         ProviderSpec::OpenAiCompatible { model } => {
             compat_preflight_text(CompatFamily::OpenAiCompatible, &model, env)
         }
-        ProviderSpec::Ollama { model } => {
-            compat_preflight_text(CompatFamily::Ollama, &model, env)
-        }
+        ProviderSpec::Ollama { model } => compat_preflight_text(CompatFamily::Ollama, &model, env),
         ProviderSpec::OpenRouter { model } => {
             compat_preflight_text(CompatFamily::OpenRouter, &model, env)
         }
@@ -1094,11 +1424,15 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_provider_spec("deepseek:deepseek-chat").unwrap().canonical(),
+            parse_provider_spec("deepseek:deepseek-chat")
+                .unwrap()
+                .canonical(),
             "deepseek:deepseek-chat"
         );
         assert_eq!(
-            parse_provider_spec("openai-compatible:local-model").unwrap().canonical(),
+            parse_provider_spec("openai-compatible:local-model")
+                .unwrap()
+                .canonical(),
             "openai-compatible:local-model"
         );
         assert_eq!(
@@ -1140,16 +1474,29 @@ mod tests {
             fake_case("plan: say \"Ahoj\"\nclick 10 20\ndone \"Hotovo\"").await,
             "say \"Ahoj\"\nclick 10 20\ndone \"Hotovo\""
         );
-        assert!(fake_case("Ahoj").await.contains("say \"Ahoj! Jsem Pilot.\""));
+        assert!(fake_case("Ahoj")
+            .await
+            .contains("say \"Ahoj! Jsem Pilot.\""));
         assert!(fake_case("hello").await.contains("done \"\""));
-        assert!(fake_case("scroll down").await.contains("scroll 960 540 0 3"));
-        assert!(fake_case("roluj nahoru").await.contains("scroll 960 540 0 -3"));
-        assert!(fake_case("klikni na tlačítko").await.contains("click 640 360"));
+        assert!(fake_case("scroll down")
+            .await
+            .contains("scroll 960 540 0 3"));
+        assert!(fake_case("roluj nahoru")
+            .await
+            .contains("scroll 960 540 0 -3"));
+        assert!(fake_case("klikni na tlačítko")
+            .await
+            .contains("click 640 360"));
         assert!(fake_case("click here").await.contains("done \"Kliknuto.\""));
-        assert!(fake_case("napiš text").await.contains("type \"Ahoj z Pilota\""));
+        assert!(fake_case("napiš text")
+            .await
+            .contains("type \"Ahoj z Pilota\""));
         assert!(fake_case("type text").await.contains("done \"Napsáno.\""));
         let default = fake_case("kolik je hodin?").await;
-        assert!(default.contains("say \"Rozumím: kolik je hodin?\""), "{default}");
+        assert!(
+            default.contains("say \"Rozumím: kolik je hodin?\""),
+            "{default}"
+        );
         assert!(default.contains("done \"Hotovo (demo).\""));
     }
 
@@ -1169,7 +1516,10 @@ mod tests {
     async fn fake_demo_escapes_quotes_in_default_instruction() {
         let items = collect_plan(FakePlanner.plan(plan_request("řekni \"test\""))).await;
         let text = items[0].as_ref().unwrap();
-        assert!(text.contains("say \"Rozumím: řekni \\\"test\\\"\""), "{text}");
+        assert!(
+            text.contains("say \"Rozumím: řekni \\\"test\\\"\""),
+            "{text}"
+        );
         assert!(pilot_lines::parse_lines(text).is_ok());
     }
 
@@ -1284,6 +1634,7 @@ mod tests {
             Some("test-key".to_string()),
             "test-model".to_string(),
             "prompt".to_string(),
+            Vec::new(),
             "openai-compatible:test-model".to_string(),
         )
         .await;
@@ -1294,7 +1645,11 @@ mod tests {
             .collect();
         assert_eq!(
             chunks,
-            vec!["say \"A".to_string(), "hoj\"".to_string(), "\ndone \"\"".to_string()]
+            vec![
+                "say \"A".to_string(),
+                "hoj\"".to_string(),
+                "\ndone \"\"".to_string()
+            ]
         );
 
         server.abort();
@@ -1324,6 +1679,7 @@ mod tests {
             Some("bad-key".to_string()),
             "test-model".to_string(),
             "prompt".to_string(),
+            Vec::new(),
             "openai:test-model".to_string(),
         )
         .await;
@@ -1332,7 +1688,11 @@ mod tests {
         let error = items[0].as_ref().unwrap_err();
         assert_eq!(error.code, "model_error");
         assert!(error.message.contains("HTTP 401"), "{}", error.message);
-        assert!(error.message.contains("invalid api key"), "{}", error.message);
+        assert!(
+            error.message.contains("invalid api key"),
+            "{}",
+            error.message
+        );
 
         server.abort();
     }
@@ -1359,12 +1719,8 @@ mod tests {
             "pilot-brain-test-no-opencode-{}.json",
             std::process::id()
         ));
-        let planner = OpenCodePlanner::new(
-            "http://127.0.0.1:1",
-            missing,
-            "deepseek",
-            "deepseek-flash",
-        );
+        let planner =
+            OpenCodePlanner::new("http://127.0.0.1:1", missing, "deepseek", "deepseek-flash");
         assert_eq!(Planner::name(&planner), "opencode:deepseek/deepseek-flash");
         let items = collect_plan(planner.plan(plan_request("ahoj"))).await;
         assert_eq!(items.len(), 1);
@@ -1383,8 +1739,7 @@ mod tests {
         let empty = env_from(&[]);
 
         assert_eq!(
-            preflight_provider_with("fake:demo", "http://127.0.0.1:1", &missing, &empty)
-                .unwrap(),
+            preflight_provider_with("fake:demo", "http://127.0.0.1:1", &missing, &empty).unwrap(),
             "fake:demo (offline demo)"
         );
 
@@ -1393,19 +1748,32 @@ mod tests {
         assert!(auto_missing.contains("fake:demo"), "{auto_missing}");
         assert!(auto_missing.contains("OpenCode"), "{auto_missing}");
 
-        let opencode_missing =
-            preflight_provider_with("opencode:deepseek/deepseek-flash", "http://127.0.0.1:1", &missing, &empty)
-                .unwrap_err();
+        let opencode_missing = preflight_provider_with(
+            "opencode:deepseek/deepseek-flash",
+            "http://127.0.0.1:1",
+            &missing,
+            &empty,
+        )
+        .unwrap_err();
         assert!(opencode_missing.to_string().contains("OpenCode"));
 
-        let missing_base =
-            preflight_provider_with("openai-compatible:local", "http://127.0.0.1:1", &missing, &empty)
-                .unwrap_err();
+        let missing_base = preflight_provider_with(
+            "openai-compatible:local",
+            "http://127.0.0.1:1",
+            &missing,
+            &empty,
+        )
+        .unwrap_err();
         assert!(missing_base.to_string().contains("PILOT_OPENAI_BASE_URL"));
 
         let env = env_from(&[("PILOT_OPENAI_BASE_URL", "http://127.0.0.1:1234/v1")]);
-        let ok = preflight_provider_with("openai-compatible:local", "http://127.0.0.1:1", &missing, &env)
-            .unwrap();
+        let ok = preflight_provider_with(
+            "openai-compatible:local",
+            "http://127.0.0.1:1",
+            &missing,
+            &env,
+        )
+        .unwrap();
         assert!(ok.contains("openai-compatible:local"), "{ok}");
         assert!(ok.contains("127.0.0.1:1234"), "{ok}");
 
@@ -1474,7 +1842,10 @@ mod tests {
 
         let empty = env_from(&[]);
         let message = preflight_provider_with("auto", &url, password.path(), &empty).unwrap();
-        assert!(message.contains("opencode:deepseek/deepseek-flash"), "{message}");
+        assert!(
+            message.contains("opencode:deepseek/deepseek-flash"),
+            "{message}"
+        );
         assert!(message.contains(&url), "{message}");
 
         let env = env_from(&[("PILOT_OPENCODE_MODEL", "acme/model-x")]);
@@ -1519,5 +1890,533 @@ mod tests {
         std::fs::write(bad.path(), "not json").expect("write bad json");
         let error = read_opencode_password(bad.path()).unwrap_err();
         assert_eq!(error.code, "opencode_auth");
+    }
+
+    // ------------------------------------------------------------ vision tests
+
+    use std::sync::Mutex;
+
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::HeaderMap;
+    use axum::Json;
+    use base64::Engine as _;
+
+    #[derive(Clone, Default)]
+    struct OpenCodeMockState {
+        session_bodies: Arc<Mutex<Vec<Value>>>,
+        prompt_bodies: Arc<Mutex<Vec<Value>>>,
+        auth_headers: Arc<Mutex<Vec<String>>>,
+        files_seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        polls: Arc<Mutex<u32>>,
+    }
+
+    fn auth_header(headers: &HeaderMap) -> String {
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
+        let rest = uri.strip_prefix("file://")?;
+        #[cfg(windows)]
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        Some(PathBuf::from(rest))
+    }
+
+    async fn mock_opencode_create(
+        State(state): State<OpenCodeMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        state
+            .auth_headers
+            .lock()
+            .unwrap()
+            .push(auth_header(&headers));
+        state.session_bodies.lock().unwrap().push(body);
+        Json(json!({ "data": { "id": "vision-s1" } }))
+    }
+
+    async fn mock_opencode_prompt(
+        State(state): State<OpenCodeMockState>,
+        AxumPath(id): AxumPath<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        assert_eq!(id, "vision-s1");
+        state
+            .auth_headers
+            .lock()
+            .unwrap()
+            .push(auth_header(&headers));
+        let mut seen = Vec::new();
+        if let Some(files) = body.get("files").and_then(Value::as_array) {
+            for file in files {
+                let uri = file.get("uri").and_then(Value::as_str).unwrap_or("");
+                let data = path_from_file_uri(uri)
+                    .and_then(|path| std::fs::read(path).ok())
+                    .unwrap_or_default();
+                seen.push((uri.to_string(), data));
+            }
+        }
+        state.files_seen.lock().unwrap().extend(seen);
+        state.prompt_bodies.lock().unwrap().push(body);
+        Json(json!({ "ok": true }))
+    }
+
+    async fn mock_opencode_messages(
+        State(state): State<OpenCodeMockState>,
+        headers: HeaderMap,
+    ) -> Json<Value> {
+        state
+            .auth_headers
+            .lock()
+            .unwrap()
+            .push(auth_header(&headers));
+        let count = {
+            let mut polls = state.polls.lock().unwrap();
+            *polls += 1;
+            *polls
+        };
+        if count < 2 {
+            Json(json!({
+                "data": {
+                    "messages": [
+                        { "type": "user", "content": [{ "type": "text", "text": "co vidíš?" }] }
+                    ]
+                }
+            }))
+        } else {
+            Json(json!({
+                "data": [
+                    { "type": "user", "content": [] },
+                    {
+                        "type": "assistant",
+                        "content": [
+                            { "type": "text", "text": "say \"Vidím\"\ndone \"Hotovo\"\n" }
+                        ]
+                    }
+                ]
+            }))
+        }
+    }
+
+    #[test]
+    fn file_uri_and_assistant_reply_helpers() {
+        assert_eq!(
+            file_uri_from_path_str(r"C:\Users\erik\AppData\Local\Temp\pilot-vision-1.jpg"),
+            "file:///C:/Users/erik/AppData/Local/Temp/pilot-vision-1.jpg"
+        );
+        assert_eq!(
+            file_uri_from_path_str("/tmp/pilot-vision-1.jpg"),
+            "file:///tmp/pilot-vision-1.jpg"
+        );
+
+        let list_payload = json!([
+            { "type": "user", "content": [{ "type": "text", "text": "ahoj" }] },
+            {
+                "type": "assistant",
+                "content": [
+                    { "type": "text", "text": "say \"A\"" },
+                    { "type": "text", "text": "done \"B\"" }
+                ]
+            }
+        ]);
+        match find_assistant_reply(&list_payload) {
+            Some(AssistantReply::Text(text)) => assert_eq!(text, "say \"A\" done \"B\""),
+            _ => panic!("expected assistant text from top-level list"),
+        }
+
+        let wrapped = json!({
+            "data": {
+                "messages": [
+                    { "type": "assistant", "content": [{ "type": "text", "text": "  Hotovo  " }] }
+                ]
+            }
+        });
+        match find_assistant_reply(&wrapped) {
+            Some(AssistantReply::Text(text)) => assert_eq!(text, "Hotovo"),
+            _ => panic!("expected assistant text from data.messages"),
+        }
+
+        let data_list = json!({
+            "data": [
+                { "type": "assistant", "content": [] },
+                { "type": "assistant", "error": { "message": "rate limit" } }
+            ]
+        });
+        match find_assistant_reply(&data_list) {
+            Some(AssistantReply::Error(message)) => assert_eq!(message, "rate limit"),
+            _ => panic!("expected assistant error from data list"),
+        }
+
+        let string_error = json!([
+            { "type": "assistant", "error": "boom" }
+        ]);
+        match find_assistant_reply(&string_error) {
+            Some(AssistantReply::Error(message)) => assert_eq!(message, "boom"),
+            _ => panic!("expected assistant string error"),
+        }
+
+        let no_reply = json!({ "data": [{ "type": "assistant", "content": [] }] });
+        assert!(find_assistant_reply(&no_reply).is_none());
+        let user_only = json!([{ "type": "user", "content": [{ "type": "text", "text": "x" }] }]);
+        assert!(find_assistant_reply(&user_only).is_none());
+
+        // Live OpenCode 2.5.x streams the message in place: an assistant
+        // message with `time` but no `time.completed` is not done yet.
+        let streaming = json!({
+            "data": [{
+                "type": "assistant",
+                "time": { "created": 1, "firstToken": 2, "streamed": 3 },
+                "content": [{ "type": "text", "text": "say \"Vidím" }]
+            }]
+        });
+        assert!(find_assistant_reply(&streaming).is_none());
+
+        // Reasoning casts must never leak into the plan text.
+        let completed_with_reasoning = json!({
+            "data": [{
+                "type": "assistant",
+                "time": { "created": 1, "completed": 4 },
+                "finish": "stop",
+                "content": [
+                    { "type": "reasoning", "text": "The user asks in Czech..." },
+                    { "type": "text", "text": "say \"Vidím okno.\"\ndone \"Hotovo\"" }
+                ]
+            }]
+        });
+        match find_assistant_reply(&completed_with_reasoning) {
+            Some(AssistantReply::Text(text)) => {
+                assert_eq!(text, "say \"Vidím okno.\"\ndone \"Hotovo\"")
+            }
+            _ => panic!("expected completed assistant text without reasoning"),
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_vision_uses_session_files_api_and_polls_messages() {
+        use axum::routing::{get, post};
+        use axum::Router;
+
+        let state = OpenCodeMockState::default();
+        let app = Router::new()
+            .route("/api/session", post(mock_opencode_create))
+            .route("/api/session/{id}/prompt", post(mock_opencode_prompt))
+            .route("/api/session/{id}/message", get(mock_opencode_messages))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let password = TempPassword::new("opencode-vision");
+        let planner = OpenCodePlanner::new(
+            &format!("http://{addr}"),
+            password.path().to_path_buf(),
+            "deepseek",
+            "deepseek-flash",
+        );
+        let raw = [0xFFu8, 0xD8, 0x42, 0x43, 0x44];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        let frames = vec![FrameImage {
+            monitor: 1,
+            monitors: 1,
+            width: 32,
+            height: 16,
+            mime: "image/jpeg".into(),
+            data_base64: encoded,
+        }];
+
+        let items = collect_plan(planner.plan_turn(
+            plan_request("co vidíš?"),
+            Vec::new(),
+            String::new(),
+            frames,
+        ))
+        .await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_ref().unwrap(), "say \"Vidím\"\ndone \"Hotovo\"");
+
+        // Session create body carries the selected model.
+        {
+            let session_bodies = state.session_bodies.lock().unwrap();
+            assert_eq!(session_bodies.len(), 1);
+            assert_eq!(session_bodies[0]["title"], "Pilot vision");
+            assert_eq!(
+                session_bodies[0]["model"],
+                json!({ "providerID": "deepseek", "id": "deepseek-flash" })
+            );
+        }
+
+        // Prompt body contains the vision prompt and the monitor-1.jpg file entry.
+        let seen = state.files_seen.lock().unwrap().clone();
+        {
+            let prompt_bodies = state.prompt_bodies.lock().unwrap();
+            assert_eq!(prompt_bodies.len(), 1);
+            let prompt_body = &prompt_bodies[0];
+            let text = prompt_body["text"].as_str().expect("prompt text");
+            assert!(
+                text.contains("Snímek obrazovky je přiložen: monitor 1 z 1, 32x16 px."),
+                "{text}"
+            );
+            assert!(text.contains("co vidíš?"), "{text}");
+            let files = prompt_body["files"].as_array().expect("files array");
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0]["name"], "monitor-1.jpg");
+            let uri = files[0]["uri"].as_str().expect("uri");
+            assert_eq!(files[0]["source"], json!({ "type": "uri", "uri": uri }));
+            let expected_suffix = format!("/pilot-vision-{}-1.jpg", std::process::id());
+            assert!(uri.starts_with("file:///"), "{uri}");
+            assert!(uri.ends_with(&expected_suffix), "{uri}");
+            assert!(!uri.contains('\\'), "{uri}");
+        }
+
+        // File existed with the decoded bytes at prompt time and was removed afterwards.
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, raw);
+        let temp_path = path_from_file_uri(&seen[0].0).expect("temp path");
+        assert!(
+            !temp_path.exists(),
+            "temp file must be removed: {}",
+            temp_path.display()
+        );
+
+        // Polled twice: first no assistant text, then the answer.
+        assert_eq!(*state.polls.lock().unwrap(), 2);
+
+        // All requests used Basic auth opencode:<password>.
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("opencode:tajne-heslo")
+        );
+        let auth = state.auth_headers.lock().unwrap();
+        assert_eq!(auth.len(), 4, "create + prompt + 2 polls: {auth:?}");
+        assert!(
+            auth.iter().all(|header| header == &expected_auth),
+            "{auth:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn opencode_vision_timeout_and_assistant_error_are_model_errors() {
+        use axum::routing::{get, post};
+        use axum::Router;
+
+        async fn create() -> Json<Value> {
+            Json(json!({ "id": "s1" }))
+        }
+        async fn prompt() -> Json<Value> {
+            Json(json!({}))
+        }
+        async fn empty_messages() -> Json<Value> {
+            Json(json!({ "data": [] }))
+        }
+
+        let app = Router::new()
+            .route("/api/session", post(create))
+            .route("/api/session/{id}/prompt", post(prompt))
+            .route("/api/session/{id}/message", get(empty_messages));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let password = TempPassword::new("opencode-vision-timeout");
+        let planner = OpenCodePlanner::new(
+            &format!("http://{addr}"),
+            password.path().to_path_buf(),
+            "deepseek",
+            "deepseek-flash",
+        )
+        .with_vision_timeout(Duration::from_millis(320));
+        let frames = vec![FrameImage {
+            monitor: 2,
+            monitors: 2,
+            width: 64,
+            height: 48,
+            mime: "image/jpeg".into(),
+            data_base64: "QUJD".into(),
+        }];
+        let items = collect_plan(planner.plan_turn(
+            plan_request("co vidíš?"),
+            Vec::new(),
+            String::new(),
+            frames,
+        ))
+        .await;
+        assert_eq!(items.len(), 1);
+        let error = items[0].as_ref().unwrap_err();
+        assert_eq!(error.code, "model_error");
+        assert!(
+            error.message.contains("neodpověděl včas"),
+            "{}",
+            error.message
+        );
+        server.abort();
+
+        async fn error_messages() -> Json<Value> {
+            Json(json!({
+                "data": [
+                    {
+                        "type": "assistant",
+                        "error": { "message": "kvóta vyčerpána" },
+                        "content": []
+                    }
+                ]
+            }))
+        }
+        let app = Router::new()
+            .route("/api/session", post(create))
+            .route("/api/session/{id}/prompt", post(prompt))
+            .route("/api/session/{id}/message", get(error_messages));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let planner = OpenCodePlanner::new(
+            &format!("http://{addr}"),
+            password.path().to_path_buf(),
+            "deepseek",
+            "deepseek-flash",
+        );
+        let frames = vec![FrameImage {
+            monitor: 2,
+            monitors: 2,
+            width: 64,
+            height: 48,
+            mime: "image/jpeg".into(),
+            data_base64: "QUJD".into(),
+        }];
+        let items = collect_plan(planner.plan_turn(
+            plan_request("co vidíš?"),
+            Vec::new(),
+            String::new(),
+            frames,
+        ))
+        .await;
+        assert_eq!(items.len(), 1);
+        let error = items[0].as_ref().unwrap_err();
+        assert_eq!(error.code, "model_error");
+        assert!(
+            error.message.contains("kvóta vyčerpána"),
+            "{}",
+            error.message
+        );
+        server.abort();
+    }
+
+    fn test_frame() -> FrameImage {
+        FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 64,
+            height: 48,
+            mime: "image/jpeg".into(),
+            data_base64: "QUJD".into(),
+        }
+    }
+
+    #[test]
+    fn chat_request_body_uses_string_text_or_image_url_parts() {
+        let text_body = chat_request_body("model-x", "ahoj", &[]);
+        assert_eq!(text_body["model"], "model-x");
+        assert_eq!(text_body["messages"][0]["role"], "system");
+        assert_eq!(text_body["messages"][0]["content"], SYSTEM_PROMPT);
+        assert_eq!(text_body["messages"][1]["role"], "user");
+        assert_eq!(text_body["messages"][1]["content"], "ahoj");
+        assert!(text_body["messages"][1]["content"].is_string());
+
+        let vision_body = chat_request_body("model-x", "co vidíš?", &[test_frame()]);
+        let content = vision_body["messages"][1]["content"]
+            .as_array()
+            .expect("vision user content array");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0], json!({ "type": "text", "text": "co vidíš?" }));
+        assert_eq!(
+            content[1],
+            json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/jpeg;base64,QUJD" }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compat_vision_request_contains_image_url_data_url() {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Option<Value>>>);
+
+        async fn chat(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            *capture.0.lock().unwrap() = Some(body);
+            let event = json!({ "choices": [{ "delta": { "content": "done \"\"" } }] }).to_string();
+            let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+            ([("content-type", "text/event-stream")], payload)
+        }
+
+        let capture = Capture::default();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .with_state(capture.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let stream = open_chat_stream(
+            reqwest::Client::new(),
+            format!("http://{addr}/v1/chat/completions"),
+            Some("test-key".to_string()),
+            "vision-model".to_string(),
+            "co vidíš?".to_string(),
+            vec![test_frame()],
+            "openai-compatible:vision-model".to_string(),
+        )
+        .await;
+        let items = collect_plan(stream).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_ref().unwrap(), "done \"\"");
+
+        let body = capture.0.lock().unwrap().clone().expect("captured body");
+        assert_eq!(body["model"], "vision-model");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["content"], SYSTEM_PROMPT);
+        assert_eq!(
+            body["messages"][1]["content"][0],
+            json!({ "type": "text", "text": "co vidíš?" })
+        );
+        assert_eq!(
+            body["messages"][1]["content"][1],
+            json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/jpeg;base64,QUJD" }
+            })
+        );
+
+        server.abort();
     }
 }

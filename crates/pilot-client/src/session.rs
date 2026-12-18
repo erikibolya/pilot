@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use pilot_lines::parse_line;
 use pilot_protocol::{
-    BrainToClient, ClientToBrain, SessionCreate, TaskStatus, PROTOCOL_VERSION,
+    BrainToClient, ClientToBrain, FrameImage, SessionCreate, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -53,12 +53,9 @@ async fn recv_msg(
                 return Ok(Some(parsed));
             }
             Message::Ping(payload) => {
-                socket
-                    .send(Message::Pong(payload))
-                    .await
-                    .map_err(|err| {
-                        ClientError::Transport(format!("nelze odpovědět na ping: {err}"))
-                    })?;
+                socket.send(Message::Pong(payload)).await.map_err(|err| {
+                    ClientError::Transport(format!("nelze odpovědět na ping: {err}"))
+                })?;
             }
             Message::Close(_) => return Ok(None),
             Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
@@ -76,21 +73,17 @@ pub async fn run_text(
     confirmer: &dyn Confirmer,
 ) -> Result<TaskOutcome, ClientError> {
     // 1. Connect to the brain WebSocket.
-    let (mut socket, _response) = match tokio::time::timeout(
-        cfg.run_timeout,
-        connect_async(cfg.brain_url.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => {
-            return Err(ClientError::Connect {
-                url: cfg.brain_url.clone(),
-                message: err.to_string(),
-            })
-        }
-        Err(_) => return Err(ClientError::Timeout(cfg.run_timeout)),
-    };
+    let (mut socket, _response) =
+        match tokio::time::timeout(cfg.run_timeout, connect_async(cfg.brain_url.as_str())).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                return Err(ClientError::Connect {
+                    url: cfg.brain_url.clone(),
+                    message: err.to_string(),
+                })
+            }
+            Err(_) => return Err(ClientError::Timeout(cfg.run_timeout)),
+        };
 
     // 2. Create the session.
     let create = ClientToBrain::SessionCreate(SessionCreate {
@@ -118,9 +111,7 @@ pub async fn run_text(
                         created.protocol, PROTOCOL_VERSION
                     )));
                 }
-                let provider = created
-                    .provider
-                    .unwrap_or_else(|| "neuvedeno".to_string());
+                let provider = created.provider.unwrap_or_else(|| "neuvedeno".to_string());
                 presenter.log(
                     "info",
                     &format!("Připojeno k mozku {} ({provider})", created.brain),
@@ -149,6 +140,50 @@ pub async fn run_text(
             }
         }
     };
+
+    // 3b. Optionally attach screenshot(s) for vision. Test frames take
+    // precedence so tests never touch the real desktop.
+    let frames = if let Some(frames) = cfg.test_frames.clone() {
+        Some(frames)
+    } else if cfg.capture_screens {
+        match pilot_capture::capture_primary_jpeg(70) {
+            Ok(capture) => {
+                use base64::Engine as _;
+                presenter.log(
+                    "info",
+                    &format!("Snímek obrazovky: {}x{}", capture.width, capture.height),
+                );
+                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&capture.jpeg);
+                Some(vec![FrameImage {
+                    monitor: capture.monitor,
+                    monitors: capture.monitors,
+                    width: capture.width,
+                    height: capture.height,
+                    mime: "image/jpeg".to_string(),
+                    data_base64,
+                }])
+            }
+            Err(error) => {
+                presenter.log(
+                    "warn",
+                    &format!("Snímek obrazovky se nepodařilo zachytit: {error}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(frames) = frames {
+        send_msg(
+            &mut socket,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames,
+            },
+        )
+        .await?;
+    }
 
     // 4. Always send the (possibly empty) element table, then the user text.
     let elements = executor.snapshot_elements();
@@ -182,11 +217,9 @@ pub async fn run_text(
                 let stop = ClientToBrain::Stop {
                     session: session.clone(),
                 };
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    send_msg(&mut socket, &stop),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(250), send_msg(&mut socket, &stop))
+                        .await;
                 return Err(ClientError::Timeout(cfg.run_timeout));
             }
             Err(err) => return Err(err),
@@ -204,10 +237,8 @@ pub async fn run_text(
                             }
                         },
                         Err(err) => {
-                            presenter.log(
-                                "error",
-                                &format!("neplatný příkaz {}: {err}", line.line),
-                            );
+                            presenter
+                                .log("error", &format!("neplatný příkaz {}: {err}", line.line));
                         }
                     }
                 }
@@ -275,9 +306,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio_tungstenite::accept_async;
 
-    use crate::{
-        ApproveConfirmer, DenyConfirmer, FakeExecutor, Presenter, CLIENT_NAME,
-    };
+    use crate::{ApproveConfirmer, DenyConfirmer, FakeExecutor, Presenter, CLIENT_NAME};
 
     type ServerSocket = WebSocketStream<TcpStream>;
 
@@ -524,8 +553,8 @@ mod tests {
         .await;
 
         let cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
-        let mut executor = FakeExecutor::new(Mode::Drive)
-            .with_elements(vec![ElementInfo::new(1, "Save")]);
+        let mut executor =
+            FakeExecutor::new(Mode::Drive).with_elements(vec![ElementInfo::new(1, "Save")]);
         let mut presenter = Recorder::default();
 
         let outcome = run_with_limit(
@@ -562,10 +591,7 @@ mod tests {
         assert!(presenter.has_log("debug", "hotovo"));
         assert_eq!(
             presenter.states(),
-            vec![
-                "thinking".to_string(),
-                "acting".to_string(),
-            ]
+            vec!["thinking".to_string(), "acting".to_string(),]
         );
 
         mock.finish().await;
@@ -814,15 +840,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let err = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect_err("expected brain error");
+        let err = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect_err("expected brain error");
 
         match err {
             ClientError::Brain { code, message } => {
@@ -929,15 +949,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let err = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect_err("expected protocol error");
+        let err = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect_err("expected protocol error");
 
         assert!(matches!(err, ClientError::Protocol(_)));
 
@@ -967,15 +981,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let err = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect_err("expected protocol error");
+        let err = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect_err("expected protocol error");
 
         assert!(matches!(err, ClientError::Protocol(_)));
 
@@ -1006,15 +1014,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let err = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect_err("expected transport error");
+        let err = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect_err("expected transport error");
 
         match err {
             ClientError::Transport(message) => {
@@ -1054,15 +1056,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let err = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect_err("expected timeout");
+        let err = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect_err("expected timeout");
 
         match err {
             ClientError::Timeout(duration) => assert_eq!(duration, Duration::from_millis(200)),
@@ -1105,15 +1101,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let outcome = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect("cancelled is a normal outcome");
+        let outcome = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect("cancelled is a normal outcome");
 
         assert_eq!(
             outcome,
@@ -1172,15 +1162,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let outcome = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect("run_text failed");
+        let outcome = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect("run_text failed");
 
         assert_eq!(outcome.status, TaskStatus::Done);
 
@@ -1197,6 +1181,77 @@ mod tests {
         let confirmer = DenyConfirmer;
         let future = run_text(&cfg, "ahoj", &mut executor, &mut presenter, &confirmer);
         assert_send(future);
+    }
+
+    #[tokio::test]
+    async fn test_frames_are_sent_before_elements_and_user_text() {
+        let frame = FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 64,
+            height: 32,
+            mime: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+        };
+        let expected = frame.clone();
+
+        let mock = MockBrain::start(move |mut ws| async move {
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::SessionCreate(_)
+            ));
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+
+            match recv_client(&mut ws).await {
+                ClientToBrain::Frames { session, frames } => {
+                    assert_eq!(session, "s1");
+                    assert_eq!(frames, vec![expected]);
+                }
+                other => panic!("expected Frames before Elements, got {other:?}"),
+            }
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::Elements { .. }
+            ));
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::UserText { .. }
+            ));
+            send_brain(
+                &mut ws,
+                BrainToClient::TaskUpdate {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Done,
+                    summary: "Vidím".into(),
+                },
+            )
+            .await;
+        })
+        .await;
+
+        let mut cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::DryRun);
+        assert!(!cfg.capture_screens);
+        cfg.test_frames = Some(vec![frame]);
+        let mut executor = FakeExecutor::new(Mode::DryRun);
+        let mut presenter = Recorder::default();
+
+        let outcome = run_with_limit(
+            &cfg,
+            "co vidíš?",
+            &mut executor,
+            &mut presenter,
+            &DenyConfirmer,
+        )
+        .await
+        .expect("run_text failed");
+
+        assert_eq!(outcome.status, TaskStatus::Done);
+        assert_eq!(outcome.summary, "Vidím");
+        // Test frames are pre-built; they must not log a real capture.
+        assert!(!presenter.has_log("info", "Snímek obrazovky:"));
+
+        mock.finish().await;
     }
 
     #[tokio::test]
@@ -1232,15 +1287,9 @@ mod tests {
         let mut executor = FakeExecutor::new(Mode::DryRun);
         let mut presenter = Recorder::default();
 
-        let err = run_with_limit(
-            &cfg,
-            "ahoj",
-            &mut executor,
-            &mut presenter,
-            &DenyConfirmer,
-        )
-        .await
-        .expect_err("expected task failure");
+        let err = run_with_limit(&cfg, "ahoj", &mut executor, &mut presenter, &DenyConfirmer)
+            .await
+            .expect_err("expected task failure");
 
         match err {
             ClientError::TaskFailed(summary) => assert_eq!(summary, "Plán neprošel"),

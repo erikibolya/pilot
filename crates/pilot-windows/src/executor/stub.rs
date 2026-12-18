@@ -18,6 +18,9 @@ impl WindowsExecutor {
         let _ = (mode, private_app);
         Err(UNAVAILABLE.to_string())
     }
+
+    /// Release every still-held key/button (no-op on non-Windows).
+    pub fn release_all(&mut self) {}
 }
 
 impl Executor for WindowsExecutor {

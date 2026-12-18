@@ -6,7 +6,7 @@
 //! the on-screen chip.
 
 use pilot_core::PlanRequest;
-use pilot_protocol::{ElementInfo, Mode};
+use pilot_protocol::{ElementInfo, FrameImage, Mode};
 
 /// System instructions shared by all model-backed planners.
 pub const SYSTEM_PROMPT: &str = r#"Jsi Pilot, český hlasový asistent pro Windows. Uživatel na tebe mluví a ty ovládáš počítač myší, klávesnicí a prvky přístupnosti.
@@ -92,9 +92,16 @@ fn format_element(element: &ElementInfo) -> String {
     let role = element.role.trim();
     let role = if role.is_empty() { "prvek" } else { role };
     let name = element.name.trim();
-    let name = if name.is_empty() { "(bez názvu)" } else { name };
+    let name = if name.is_empty() {
+        "(bez názvu)"
+    } else {
+        name
+    };
     if element.is_password {
-        format!("#{} [{role}] {name} (pole s heslem – nezasahuj)", element.index)
+        format!(
+            "#{} [{role}] {name} (pole s heslem – nezasahuj)",
+            element.index
+        )
     } else {
         format!("#{} [{role}] {name}", element.index)
     }
@@ -109,6 +116,18 @@ pub fn build_user_prompt(
     tasks_summary: &str,
     mode: Mode,
 ) -> String {
+    build_user_prompt_with_frames(request, elements, tasks_summary, mode, &[])
+}
+
+/// Like [`build_user_prompt`], but also describes attached screenshot frames
+/// (or states that no screenshot is available).
+pub fn build_user_prompt_with_frames(
+    request: &PlanRequest,
+    elements: &[ElementInfo],
+    tasks_summary: &str,
+    mode: Mode,
+    frames: &[FrameImage],
+) -> String {
     let language = normalize_language(&request.language);
     let mut out = String::new();
 
@@ -117,10 +136,23 @@ pub fn build_user_prompt(
         language_label(language),
         language
     ));
-    out.push_str(&format!(
-        "Aktuální režim: {}.\n",
-        mode_description(mode)
-    ));
+    out.push_str(&format!("Aktuální režim: {}.\n", mode_description(mode)));
+
+    out.push_str("\n--- OBRAZOVKA ---\n");
+    if let Some(primary) = frames.first() {
+        out.push_str(&format!(
+            "Snímek obrazovky je přiložen: monitor {} z {}, {}x{} px. Souřadnice kliknutí jsou v pixelech tohoto snímku (hlavní monitor).\n",
+            primary.monitor, primary.monitors, primary.width, primary.height
+        ));
+        for extra in frames.iter().skip(1) {
+            out.push_str(&format!(
+                "Další snímek: monitor {} z {}, {}x{} px.\n",
+                extra.monitor, extra.monitors, extra.width, extra.height
+            ));
+        }
+    } else {
+        out.push_str("(snímek obrazovky není k dispozici – používej elementy nebo say)\n");
+    }
 
     let tasks = tasks_summary.trim();
     if !tasks.is_empty() {
@@ -162,9 +194,20 @@ pub fn build_prompt(
     tasks_summary: &str,
     mode: Mode,
 ) -> String {
+    build_prompt_with_frames(request, elements, tasks_summary, mode, &[])
+}
+
+/// Like [`build_prompt`], but includes the screenshot section for `frames`.
+pub fn build_prompt_with_frames(
+    request: &PlanRequest,
+    elements: &[ElementInfo],
+    tasks_summary: &str,
+    mode: Mode,
+    frames: &[FrameImage],
+) -> String {
     format!(
         "{SYSTEM_PROMPT}\n\n{}",
-        build_user_prompt(request, elements, tasks_summary, mode)
+        build_user_prompt_with_frames(request, elements, tasks_summary, mode, frames)
     )
 }
 
@@ -245,6 +288,41 @@ mod tests {
         assert!(prompt.contains("Pilot: Ahoj! Jsem Pilot."));
         assert!(prompt.contains("pole s heslem"));
         assert!(prompt.contains("drive"));
+    }
+
+    #[test]
+    fn prompt_describes_attached_frame_or_placeholder() {
+        let req = request("Klikni na tlačítko");
+        let without = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(
+            without.contains("(snímek obrazovky není k dispozici – používej elementy nebo say)"),
+            "{without}"
+        );
+        assert!(
+            !without.contains("Snímek obrazovky je přiložen"),
+            "{without}"
+        );
+
+        let frames = vec![FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 1920,
+            height: 1080,
+            mime: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+        }];
+        let with = build_prompt_with_frames(&req, &[], "", Mode::Drive, &frames);
+        assert!(with.contains("--- OBRAZOVKA ---"), "{with}");
+        assert!(
+            with.contains(
+                "Snímek obrazovky je přiložen: monitor 1 z 2, 1920x1080 px. Souřadnice kliknutí jsou v pixelech tohoto snímku (hlavní monitor)."
+            ),
+            "{with}"
+        );
+        assert!(
+            !with.contains("(snímek obrazovky není k dispozici – používej elementy nebo say)"),
+            "{with}"
+        );
     }
 
     #[test]

@@ -1,19 +1,21 @@
 //! Windows desktop executor: mode gate, `Drive`-mode raw input built on
-//! `SendInput`/`ShellExecuteW`, and best-effort UI Automation for element
-//! snapshots and `#N` element commands.
+//! `SendInput`/`ShellExecuteW`, best-effort UI Automation for element
+//! snapshots and `#N` element commands, and the guide-ink overlay.
 //!
 //! `DryRun` never touches the desktop. `Guide` refuses acting commands and
-//! reports ink commands without drawing. `Background` acts only on `#N`
-//! elements through UI Automation (raw coordinates/keys are refused). `Drive`
-//! posts real mouse/keyboard/shell actions and also supports `#N` element
-//! commands via UI Automation. Password fields are always refused.
+//! draws ink commands on the click-through overlay. `Background` acts only on
+//! `#N` elements through UI Automation (raw coordinates/keys are refused).
+//! `Drive` posts real mouse/keyboard/shell actions, draws ink and also
+//! supports `#N` element commands via UI Automation. Password fields are
+//! always refused. Keys and mouse buttons held via `hold` are tracked and
+//! released on `release_all` or when the executor is dropped.
 
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::Duration;
 
 use pilot_client::Executor;
-use pilot_lines::{Button, Command};
+use pilot_lines::{Button, Command, PointTarget};
 use pilot_protocol::{ElementInfo, Mode};
 
 use windows_sys::Win32::Foundation::GetLastError;
@@ -32,7 +34,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::keys::{self, KeyCombo, KeySpec};
 use super::uia::{self, ElementSnapshot, TypeMethod};
-use crate::helpers::{normalize_abs, to_wide_nul};
+use crate::helpers::{
+    normalize_abs, to_wide_nul, HeldAction, HeldKey, HeldState, INJECTED_EXTRA_INFO,
+};
+use crate::ink::{InkItem, InkOverlay, InkRect};
 
 /// Upper bound for `wait` so a bad plan cannot hang the client forever.
 const MAX_WAIT_MS: u64 = 60_000;
@@ -55,6 +60,11 @@ pub struct WindowsExecutor {
     /// Last UI Automation snapshot of the foreground window (plain `Send` data,
     /// no COM pointers).
     snapshot: ElementSnapshot,
+    /// Guide ink overlay, started lazily on the first real ink command and
+    /// closed when the executor drops.
+    ink: Option<InkOverlay>,
+    /// Keys and mouse buttons still held through `hold` left by the plan.
+    held: HeldState,
 }
 
 /// Which element action `execute_element` should run.
@@ -83,7 +93,102 @@ impl WindowsExecutor {
             mode,
             private_app,
             snapshot: ElementSnapshot::default(),
+            ink: None,
+            held: HeldState::default(),
         })
+    }
+
+    /// Release every key and mouse button still held via `hold` /
+    /// `hold mouse`, using `SendInput`. Never panics; errors are ignored so it
+    /// is safe to call from `Drop` or an emergency stop path.
+    pub fn release_all(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let actions = self.held.take_releases();
+        let inputs = release_inputs(&actions);
+        let _ = send_inputs(&inputs, "uvolnění držených vstupů");
+    }
+
+    /// Translate one ink command into an overlay item, validating element
+    /// targets against the stored snapshot. `Clear` (and non-ink commands)
+    /// yield `None`; errors carry clear Czech messages.
+    fn ink_item_for(&self, command: &Command) -> Result<Option<InkItem>, String> {
+        let item = match command {
+            Command::Point { target, label } => match target {
+                PointTarget::Coords { x, y } => Some(InkItem::Point {
+                    x: *x,
+                    y: *y,
+                    label: label.clone(),
+                }),
+                PointTarget::Element(index) => {
+                    let Some(entry) = self.snapshot.get(*index) else {
+                        return Err(uia::stale_error(*index));
+                    };
+                    let Some(rect) = entry.rect else {
+                        return Err(uia::missing_rect_error(*index));
+                    };
+                    let Some((x, y)) = rect.center() else {
+                        return Err(uia::missing_rect_error(*index));
+                    };
+                    Some(InkItem::Point {
+                        x,
+                        y,
+                        label: label.clone(),
+                    })
+                }
+                PointTarget::PointerLane(_) => {
+                    return Err("Pointer lane není v této verzi dostupný".to_string());
+                }
+            },
+            Command::Circle { x, y, r } => Some(InkItem::Circle {
+                x: *x,
+                y: *y,
+                r: r.abs().max(1),
+            }),
+            Command::Arrow { x1, y1, x2, y2 } => Some(InkItem::Arrow {
+                x1: *x1,
+                y1: *y1,
+                x2: *x2,
+                y2: *y2,
+            }),
+            Command::Highlight { x, y, w, h } => Some(InkItem::Highlight {
+                rect: InkRect::new(*x, *y, *w, *h),
+            }),
+            Command::Clear => None,
+            _ => return Ok(None),
+        };
+        Ok(item)
+    }
+
+    /// Draw or clear guide ink. Validation happens in every build; the actual
+    /// overlay is a no-op test double in unit-test builds so cargo tests never
+    /// create desktop windows.
+    fn execute_ink(
+        &mut self,
+        command: &Command,
+        raw_line: &str,
+        tag: &str,
+    ) -> Result<String, String> {
+        match self.ink_item_for(command)? {
+            Some(item) => {
+                if self.ink.is_none() {
+                    self.ink = Some(
+                        InkOverlay::spawn()
+                            .map_err(|err| format!("nelze otevřít ink overlay: {err}"))?,
+                    );
+                }
+                if let Some(overlay) = &self.ink {
+                    overlay.draw(item);
+                }
+            }
+            None => {
+                if let Some(overlay) = &self.ink {
+                    overlay.clear();
+                }
+            }
+        }
+        Ok(format!("[{tag}] {raw_line}"))
     }
 
     fn background_error(&self) -> String {
@@ -151,8 +256,10 @@ impl Executor for WindowsExecutor {
                 if command.is_acting() {
                     return Err("Guide režim neprovádí akce na ploše.".to_string());
                 }
-                // Ink commands and control/meta commands have no desktop side
-                // effect here (the ink overlay is not drawn yet).
+                if command.is_ink() {
+                    // Guide never posts input; ink is drawn on the overlay.
+                    return self.execute_ink(command, raw_line, "guide");
+                }
                 return Ok(format!("[guide] {raw_line}"));
             }
             Mode::Background => {
@@ -172,14 +279,14 @@ impl Executor for WindowsExecutor {
         }
 
         if command.is_ink() {
-            // No ink overlay is drawn yet; never post input for ink commands.
-            return Ok(format!("[ink] {raw_line}"));
+            // Draw on the guide ink overlay; never post input for ink commands.
+            return self.execute_ink(command, raw_line, "ink");
         }
         if is_element_command(command) {
             return self.execute_element(command, raw_line);
         }
         if command.is_acting() {
-            return execute_acting(command, raw_line);
+            return self.execute_acting(command, raw_line);
         }
         execute_control(command, raw_line, "drive")
     }
@@ -190,6 +297,10 @@ impl Executor for WindowsExecutor {
 
     fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+    }
+
+    fn release_all(&mut self) {
+        WindowsExecutor::release_all(self);
     }
 
     /// Read the foreground window's actionable controls via UI Automation and
@@ -243,49 +354,73 @@ fn execute_control(command: &Command, raw_line: &str, tag: &str) -> Result<Strin
     Ok(format!("[{tag}] {raw_line}"))
 }
 
-/// Execute an acting command for real (`Drive` mode only).
-fn execute_acting(command: &Command, raw_line: &str) -> Result<String, String> {
-    match command {
-        Command::Move { x, y } => move_cursor(*x, *y)?,
-        Command::Click {
-            x,
-            y,
-            button,
-            count,
-        } => click_at(*x, *y, *button, *count)?,
-        Command::DoubleClick { x, y } => click_at(*x, *y, Button::Left, 2)?,
-        Command::Drag { x1, y1, x2, y2 } => drag(*x1, *y1, *x2, *y2)?,
-        Command::Scroll { x, y, dx, dy } => scroll(*x, *y, *dx, *dy)?,
-        Command::Type { text, target } => {
-            // Targeted typing is routed through `execute_element` (UIA).
-            if target.is_some() {
+impl Drop for WindowsExecutor {
+    fn drop(&mut self) {
+        // Never leave a key or mouse button stuck down after a session/task.
+        self.release_all();
+    }
+}
+
+impl WindowsExecutor {
+    /// Execute an acting command for real (`Drive` mode only). Held keys and
+    /// mouse buttons are remembered so `release_all` / `Drop` can clean up.
+    fn execute_acting(&mut self, command: &Command, raw_line: &str) -> Result<String, String> {
+        match command {
+            Command::Move { x, y } => move_cursor(*x, *y)?,
+            Command::Click {
+                x,
+                y,
+                button,
+                count,
+            } => click_at(*x, *y, *button, *count)?,
+            Command::DoubleClick { x, y } => click_at(*x, *y, Button::Left, 2)?,
+            Command::Drag { x1, y1, x2, y2 } => drag(*x1, *y1, *x2, *y2)?,
+            Command::Scroll { x, y, dx, dy } => scroll(*x, *y, *dx, *dy)?,
+            Command::Type { text, target } => {
+                // Targeted typing is routed through `execute_element` (UIA).
+                if target.is_some() {
+                    return Err("Prvek #N lze ovládat jen přes UI Automation.".to_string());
+                }
+                type_text(text)?;
+            }
+            Command::Press { keys } => {
+                let combo = keys::parse_key_combo(keys)?;
+                press_combo(&combo)?;
+            }
+            // Element commands are routed through `execute_element` (UIA).
+            Command::PressElement { .. } | Command::Focus { .. } => {
                 return Err("Prvek #N lze ovládat jen přes UI Automation.".to_string());
             }
-            type_text(text)?;
+            Command::Hold { key } => {
+                let spec = keys::parse_single_key(key)?;
+                send_key(&spec, false)?;
+                self.held.press_key(HeldKey {
+                    vk: spec.vk,
+                    extended: spec.extended,
+                });
+            }
+            Command::Release { key } => {
+                let spec = keys::parse_single_key(key)?;
+                send_key(&spec, true)?;
+                self.held.release_key(HeldKey {
+                    vk: spec.vk,
+                    extended: spec.extended,
+                });
+            }
+            Command::HoldMouse { button } => {
+                send_mouse_button(*button, false)?;
+                self.held.press_button(*button);
+            }
+            Command::ReleaseMouse { button } => {
+                send_mouse_button(*button, true)?;
+                self.held.release_button(*button);
+            }
+            Command::Open { target } => open_target(target)?,
+            // Non-acting commands are filtered out by the caller.
+            _ => {}
         }
-        Command::Press { keys } => {
-            let combo = keys::parse_key_combo(keys)?;
-            press_combo(&combo)?;
-        }
-        // Element commands are routed through `execute_element` (UIA).
-        Command::PressElement { .. } | Command::Focus { .. } => {
-            return Err("Prvek #N lze ovládat jen přes UI Automation.".to_string());
-        }
-        Command::Hold { key } => {
-            let spec = keys::parse_single_key(key)?;
-            send_key(&spec, false)?;
-        }
-        Command::Release { key } => {
-            let spec = keys::parse_single_key(key)?;
-            send_key(&spec, true)?;
-        }
-        Command::HoldMouse { button } => send_mouse_button(*button, false)?,
-        Command::ReleaseMouse { button } => send_mouse_button(*button, true)?,
-        Command::Open { target } => open_target(target)?,
-        // Non-acting commands are filtered out by the caller.
-        _ => {}
+        Ok(format!("[drive] {raw_line}"))
     }
-    Ok(format!("[drive] {raw_line}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +441,8 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                // Tag synthetic input so the Esc stop watcher ignores it.
+                dwExtraInfo: INJECTED_EXTRA_INFO,
             },
         },
     }
@@ -322,10 +458,28 @@ fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
                 mouseData: data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: INJECTED_EXTRA_INFO,
             },
         },
     }
+}
+
+/// Build the release `INPUT` events for the planned held actions. Pure data:
+/// never calls `SendInput`, so it is safe to unit test.
+fn release_inputs(actions: &[HeldAction]) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(actions.len());
+    for action in actions {
+        match *action {
+            HeldAction::KeyUp(key) => {
+                inputs.push(key_input_for(key.vk, key.extended, true));
+            }
+            HeldAction::MouseUp(button) => {
+                let (_, up) = button_flags(button);
+                inputs.push(mouse_input(0, 0, 0, up));
+            }
+        }
+    }
+    inputs
 }
 
 fn send_inputs(inputs: &[INPUT], action: &str) -> Result<(), String> {
@@ -511,11 +665,7 @@ fn text_inputs(text: &str) -> Vec<INPUT> {
                 let mut buf = [0u16; 2];
                 for unit in ch.encode_utf16(&mut buf) {
                     inputs.push(key_input(0, *unit, KEYEVENTF_UNICODE));
-                    inputs.push(key_input(
-                        0,
-                        *unit,
-                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    ));
+                    inputs.push(key_input(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 }
             }
         }
@@ -672,14 +822,10 @@ mod tests {
             "focus #2",
         ] {
             let err = run(&mut exec, line).unwrap_err();
-            assert!(
-                err.contains("Guide režim neprovádí akce"),
-                "{line}: {err}"
-            );
+            assert!(err.contains("Guide režim neprovádí akce"), "{line}: {err}");
         }
         for line in [
             "point 10 20 \"Tady\"",
-            "point #4",
             "circle 10 20 30",
             "arrow 1 2 3 4",
             "highlight 1 2 30 40",
@@ -687,6 +833,9 @@ mod tests {
         ] {
             assert_eq!(run(&mut exec, line).unwrap(), format!("[guide] {line}"));
         }
+        // Pointing at an element without a snapshot is a stale reference.
+        let err = run(&mut exec, "point #4").unwrap_err();
+        assert_eq!(err, "Prvek #4 už na obrazovce není nebo se změnil.");
         assert_eq!(run(&mut exec, "wait 0").unwrap(), "[guide] wait 0");
     }
 
@@ -713,7 +862,10 @@ mod tests {
             assert!(err.contains("--mode drive"), "{line}: {err}");
             assert!(err.contains("--mode dry-run"), "{line}: {err}");
         }
-        assert_eq!(run(&mut exec, "circle 1 2 3").unwrap(), "[background] circle 1 2 3");
+        assert_eq!(
+            run(&mut exec, "circle 1 2 3").unwrap(),
+            "[background] circle 1 2 3"
+        );
         assert_eq!(run(&mut exec, "wait 0").unwrap(), "[background] wait 0");
         assert_eq!(run(&mut exec, "clear").unwrap(), "[background] clear");
     }
@@ -733,11 +885,7 @@ mod tests {
         // No snapshot was taken, so every #N must fail before any COM/UIA call.
         for mode in [Mode::Background, Mode::Drive] {
             let mut exec = executor(mode);
-            for (line, index) in [
-                ("press #3", 3),
-                ("focus #2", 2),
-                ("type #1 \"text\"", 1),
-            ] {
+            for (line, index) in [("press #3", 3), ("focus #2", 2), ("type #1 \"text\"", 1)] {
                 let err = run(&mut exec, line).unwrap_err();
                 assert_eq!(
                     err,
@@ -756,7 +904,141 @@ mod tests {
             control_type: 50004, // UIA_EditControlTypeId
             is_password,
             runtime_id: vec![42, index as i32],
+            rect: None,
         }
+    }
+
+    fn entry_with_rect(
+        index: u32,
+        name: &str,
+        rect: Option<uia::ElementRect>,
+    ) -> uia::SnapshotEntry {
+        uia::SnapshotEntry {
+            rect,
+            ..entry(index, name, false)
+        }
+    }
+
+    #[test]
+    fn point_element_uses_snapshot_rect_center_and_reports_missing_rect() {
+        for (mode, tag) in [(Mode::Guide, "guide"), (Mode::Drive, "ink")] {
+            let mut exec = executor(mode);
+            // Stale / missing element.
+            let err = run(&mut exec, "point #2").unwrap_err();
+            assert_eq!(err, "Prvek #2 už na obrazovce není nebo se změnil.");
+            // Present element without a valid rectangle is reported clearly.
+            exec.snapshot = ElementSnapshot {
+                hwnd: 0,
+                entries: vec![entry_with_rect(2, "Uložit", None)],
+            };
+            let err = run(&mut exec, "point #2").unwrap_err();
+            assert!(err.contains("#2"), "{err}");
+            assert!(err.contains("polohu"), "{err}");
+            // Empty rectangle is treated as missing too.
+            exec.snapshot = ElementSnapshot {
+                hwnd: 0,
+                entries: vec![entry_with_rect(
+                    2,
+                    "Uložit",
+                    Some(uia::ElementRect {
+                        left: 10,
+                        top: 10,
+                        right: 10,
+                        bottom: 40,
+                    }),
+                )],
+            };
+            assert!(run(&mut exec, "point #2").is_err());
+            // Valid rectangle draws at its centre (overlay is a no-op in unit tests).
+            exec.snapshot = ElementSnapshot {
+                hwnd: 0,
+                entries: vec![entry_with_rect(
+                    2,
+                    "Uložit",
+                    Some(uia::ElementRect {
+                        left: 100,
+                        top: 200,
+                        right: 300,
+                        bottom: 240,
+                    }),
+                )],
+            };
+            assert_eq!(
+                run(&mut exec, "point #2 \"Uložit\"").unwrap(),
+                format!("[{tag}] point #2 \"Uložit\"")
+            );
+            assert_eq!(run(&mut exec, "clear").unwrap(), format!("[{tag}] clear"));
+        }
+    }
+
+    #[test]
+    fn pointer_lane_point_has_a_clear_error_in_guide_and_drive() {
+        for mode in [Mode::Guide, Mode::Drive] {
+            let mut exec = executor(mode);
+            let err = run(&mut exec, "point \"tlačítko Uložit\"").unwrap_err();
+            assert_eq!(err, "Pointer lane není v této verzi dostupný");
+        }
+        // Dry-run still only echoes the line.
+        let mut dry = executor(Mode::DryRun);
+        assert_eq!(
+            run(&mut dry, "point \"tlačítko Uložit\"").unwrap(),
+            "[dry-run] point \"tlačítko Uložit\""
+        );
+        // Background leaves ink alone.
+        let mut background = executor(Mode::Background);
+        assert_eq!(
+            run(&mut background, "point \"tlačítko Uložit\"").unwrap(),
+            "[background] point \"tlačítko Uložit\""
+        );
+    }
+
+    #[test]
+    fn ink_geometry_commands_accept_all_shapes_in_guide_and_drive() {
+        for (mode, tag) in [(Mode::Guide, "guide"), (Mode::Drive, "ink")] {
+            let mut exec = executor(mode);
+            for line in [
+                "circle 100 200 30",
+                "arrow 1 2 300 400",
+                "highlight 10 20 300 200",
+                "highlight 300 200 -50 -40",
+                "clear",
+            ] {
+                assert_eq!(run(&mut exec, line).unwrap(), format!("[{tag}] {line}"));
+            }
+        }
+    }
+
+    #[test]
+    fn held_release_plan_builds_keyup_and_mouseup_inputs() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP,
+        };
+        let actions = vec![
+            HeldAction::MouseUp(Button::Right),
+            HeldAction::KeyUp(HeldKey {
+                vk: 0x41,
+                extended: false,
+            }),
+        ];
+        let inputs = release_inputs(&actions);
+        assert_eq!(inputs.len(), 2);
+        // SAFETY: reading the active union fields of inputs we just created.
+        unsafe {
+            assert_eq!(inputs[0].r#type, INPUT_MOUSE);
+            assert_eq!(inputs[0].Anonymous.mi.dwFlags, MOUSEEVENTF_RIGHTUP);
+            assert_ne!(inputs[0].Anonymous.mi.dwFlags, MOUSEEVENTF_LEFTUP);
+            assert_eq!(inputs[1].r#type, INPUT_KEYBOARD);
+            assert_eq!(inputs[1].Anonymous.ki.wVk, 0x41);
+            assert_ne!(inputs[1].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
+            // Every synthetic event carries the Pilot tag for the Esc watcher.
+            assert_eq!(inputs[0].Anonymous.mi.dwExtraInfo, INJECTED_EXTRA_INFO);
+            assert_eq!(inputs[1].Anonymous.ki.dwExtraInfo, INJECTED_EXTRA_INFO);
+        }
+        // Empty plan builds nothing and release_all on fresh executors is a no-op.
+        assert!(release_inputs(&[]).is_empty());
+        let mut exec = executor(Mode::Drive);
+        exec.release_all();
+        assert!(exec.held.is_empty());
     }
 
     #[test]
@@ -767,11 +1049,7 @@ mod tests {
                 hwnd: 0,
                 entries: vec![entry(1, "Heslo", true), entry(2, "Poznámka", false)],
             };
-            for (line, index) in [
-                ("press #1", 1),
-                ("focus #1", 1),
-                ("type #1 \"tajné\"", 1),
-            ] {
+            for (line, index) in [("press #1", 1), ("focus #1", 1), ("type #1 \"tajné\"", 1)] {
                 let err = run(&mut exec, line).unwrap_err();
                 assert!(err.contains(&format!("#{index}")), "{line}: {err}");
                 assert!(err.contains("heslem"), "{line}: {err}");
@@ -785,7 +1063,10 @@ mod tests {
     #[test]
     fn drive_ink_and_control_commands_do_not_post_input() {
         let mut exec = executor(Mode::Drive);
-        assert_eq!(run(&mut exec, "circle 1 2 3").unwrap(), "[ink] circle 1 2 3");
+        assert_eq!(
+            run(&mut exec, "circle 1 2 3").unwrap(),
+            "[ink] circle 1 2 3"
+        );
         assert_eq!(
             run(&mut exec, "point 10 20 \"Tady\"").unwrap(),
             "[ink] point 10 20 \"Tady\""

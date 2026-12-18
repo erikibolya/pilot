@@ -8,6 +8,11 @@ members = [
     "crates/pilot-brain",
     "crates/pilot-client",
     "crates/pilot-windows",
+    "crates/pilot-capture",
+    "crates/pilot-mcp",
+    "crates/pilot-voice",
+    "crates/pilot-update",
+    "crates/pilot-app",
     "crates/pilot-cli",
 ]
 

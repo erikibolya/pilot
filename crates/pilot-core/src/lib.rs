@@ -382,7 +382,10 @@ mod tests {
         let mut a = StreamAssembler::new();
         assert!(a.push("say \"Aho").is_empty());
         assert_eq!(a.push("j\"\nclick 10"), vec!["say \"Ahoj\""]);
-        assert_eq!(a.push(" 20\n\n```\ndone \"Hotovo\"\nclick 1"), vec!["click 10 20", "done \"Hotovo\""]);
+        assert_eq!(
+            a.push(" 20\n\n```\ndone \"Hotovo\"\nclick 1"),
+            vec!["click 10 20", "done \"Hotovo\""]
+        );
         assert_eq!(a.finish(), vec!["click 1"]);
     }
 
@@ -399,17 +402,37 @@ mod tests {
         let mut p = TurnProcessor::new(Mode::DryRun, vec![]);
         let events = p.push_chunk("say \"Ahoj\"\nclick 10 20\n");
         assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], TurnEvent::Speech { text, kind: SpeechKind::Say } if text == "Ahoj"));
+        assert!(
+            matches!(&events[0], TurnEvent::Speech { text, kind: SpeechKind::Say } if text == "Ahoj")
+        );
         match &events[1] {
-            TurnEvent::Command { id, decision, command, .. } => {
+            TurnEvent::Command {
+                id,
+                decision,
+                command,
+                ..
+            } => {
                 assert_eq!(id, "c1");
-                assert_eq!(*command, Command::Click { x: 10, y: 20, button: Button::Left, count: 1 });
+                assert_eq!(
+                    *command,
+                    Command::Click {
+                        x: 10,
+                        y: 20,
+                        button: Button::Left,
+                        count: 1
+                    }
+                );
                 assert!(matches!(decision, GateDecision::DryRun { .. }));
             }
             other => panic!("unexpected: {other:?}"),
         }
         let events = p.push_chunk("done \"Hotovo\"\nsay \"ignorováno\"\nclick 1 2\n");
-        assert_eq!(events, vec![TurnEvent::Done { summary: "Hotovo".into() }]);
+        assert_eq!(
+            events,
+            vec![TurnEvent::Done {
+                summary: "Hotovo".into()
+            }]
+        );
         assert!(p.is_done());
         assert!(p.push_chunk("move 1 1\n").is_empty());
     }
@@ -438,13 +461,19 @@ mod tests {
         let mut guide = TurnProcessor::new(Mode::Guide, vec![]);
         let events = guide.push_chunk("click 1 2\npoint 5 5\n");
         match &events[0] {
-            TurnEvent::Command { decision: GateDecision::Deny { code, .. }, .. } => {
+            TurnEvent::Command {
+                decision: GateDecision::Deny { code, .. },
+                ..
+            } => {
                 assert_eq!(*code, "guide_never_acts")
             }
             other => panic!("unexpected: {other:?}"),
         }
         match &events[1] {
-            TurnEvent::Command { decision: GateDecision::Allow, .. } => {}
+            TurnEvent::Command {
+                decision: GateDecision::Allow,
+                ..
+            } => {}
             other => panic!("unexpected: {other:?}"),
         }
     }
@@ -455,7 +484,10 @@ mod tests {
         assert!(p.push_chunk("say \"Konec\"").is_empty());
         assert_eq!(
             p.finish(),
-            vec![TurnEvent::Speech { text: "Konec".into(), kind: SpeechKind::Say }]
+            vec![TurnEvent::Speech {
+                text: "Konec".into(),
+                kind: SpeechKind::Say
+            }]
         );
     }
 
@@ -463,19 +495,28 @@ mod tests {
     fn heuristic_decider_filters_fillers() {
         let d = HeuristicDecider;
         assert_eq!(
-            d.decide(&DecisionQuestion::AddressedToAgent { utterance: "Pilote, otevři Notepad".into() }),
+            d.decide(&DecisionQuestion::AddressedToAgent {
+                utterance: "Pilote, otevři Notepad".into()
+            }),
             DecisionAnswer::Yes
         );
         assert_eq!(
-            d.decide(&DecisionQuestion::AddressedToAgent { utterance: "  ".into() }),
+            d.decide(&DecisionQuestion::AddressedToAgent {
+                utterance: "  ".into()
+            }),
             DecisionAnswer::No
         );
         assert_eq!(
-            d.decide(&DecisionQuestion::AddressedToAgent { utterance: "hm".into() }),
+            d.decide(&DecisionQuestion::AddressedToAgent {
+                utterance: "hm".into()
+            }),
             DecisionAnswer::No
         );
         assert_eq!(
-            d.decide(&DecisionQuestion::StepDone { goal: "x".into(), observed: "Hotovo".into() }),
+            d.decide(&DecisionQuestion::StepDone {
+                goal: "x".into(),
+                observed: "Hotovo".into()
+            }),
             DecisionAnswer::Yes
         );
     }

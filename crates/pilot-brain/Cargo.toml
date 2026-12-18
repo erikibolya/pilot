@@ -8,6 +8,7 @@ description = "Pilot brain: WebSocket server, planner providers, prompt, turn or
 
 [dependencies]
 axum.workspace = true
+base64 = "0.22"
 futures-util.workspace = true
 pilot-core = { path = "../pilot-core" }
 pilot-gate = { path = "../pilot-gate" }

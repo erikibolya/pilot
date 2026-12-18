@@ -58,32 +58,108 @@ pub enum PointTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Move { x: i32, y: i32 },
-    Click { x: i32, y: i32, button: Button, count: u32 },
-    DoubleClick { x: i32, y: i32 },
-    Drag { x1: i32, y1: i32, x2: i32, y2: i32 },
-    Scroll { x: i32, y: i32, dx: i32, dy: i32 },
-    Type { text: String, target: Option<u32> },
-    Press { keys: String },
-    PressElement { index: u32 },
-    Focus { index: u32 },
-    Hold { key: String },
-    Release { key: String },
-    HoldMouse { button: Button },
-    ReleaseMouse { button: Button },
-    Wait { ms: u64 },
-    Inspect { x: i32, y: i32, w: i32, h: i32 },
-    Open { target: String },
-    Say { text: String },
-    Done { summary: String },
-    TaskAdd { text: String },
-    TaskActivate { id: String },
-    TaskDone { id: String },
-    Note { text: String },
-    Point { target: PointTarget, label: Option<String> },
-    Circle { x: i32, y: i32, r: i32 },
-    Arrow { x1: i32, y1: i32, x2: i32, y2: i32 },
-    Highlight { x: i32, y: i32, w: i32, h: i32 },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        button: Button,
+        count: u32,
+    },
+    DoubleClick {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+        target: Option<u32>,
+    },
+    Press {
+        keys: String,
+    },
+    PressElement {
+        index: u32,
+    },
+    Focus {
+        index: u32,
+    },
+    Hold {
+        key: String,
+    },
+    Release {
+        key: String,
+    },
+    HoldMouse {
+        button: Button,
+    },
+    ReleaseMouse {
+        button: Button,
+    },
+    Wait {
+        ms: u64,
+    },
+    Inspect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Open {
+        target: String,
+    },
+    Say {
+        text: String,
+    },
+    Done {
+        summary: String,
+    },
+    TaskAdd {
+        text: String,
+    },
+    TaskActivate {
+        id: String,
+    },
+    TaskDone {
+        id: String,
+    },
+    Note {
+        text: String,
+    },
+    Point {
+        target: PointTarget,
+        label: Option<String>,
+    },
+    Circle {
+        x: i32,
+        y: i32,
+        r: i32,
+    },
+    Arrow {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
+    Highlight {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
     Clear,
 }
 
@@ -142,9 +218,15 @@ impl Command {
     /// Accessibility element the command targets, if any.
     pub fn element_index(&self) -> Option<u32> {
         match self {
-            Command::Type { target: Some(index), .. } => Some(*index),
+            Command::Type {
+                target: Some(index),
+                ..
+            } => Some(*index),
             Command::PressElement { index } | Command::Focus { index } => Some(*index),
-            Command::Point { target: PointTarget::Element(index), .. } => Some(*index),
+            Command::Point {
+                target: PointTarget::Element(index),
+                ..
+            } => Some(*index),
             _ => None,
         }
     }
@@ -198,7 +280,8 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
                 let word = p.word("tlačítko nebo xN")?;
                 if let Some(parsed) = Button::parse(word) {
                     button = parsed;
-                } else if let Some(rest) = word.strip_prefix('x').or_else(|| word.strip_prefix('X')) {
+                } else if let Some(rest) = word.strip_prefix('x').or_else(|| word.strip_prefix('X'))
+                {
                     let n: u32 = rest
                         .parse()
                         .map_err(|_| LineError::Invalid(format!("počet kliknutí {word:?}")))?;
@@ -210,7 +293,12 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
                     return Err(LineError::Invalid(format!("tlačítko {word:?}")));
                 }
             }
-            Ok(Command::Click { x, y, button, count })
+            Ok(Command::Click {
+                x,
+                y,
+                button,
+                count,
+            })
         }
         "double" => {
             let x = p.int("x")?;
@@ -248,15 +336,21 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
             let word = p.word("klávesa nebo #N")?;
             p.finish()?;
             if word.starts_with('#') {
-                Ok(Command::PressElement { index: parse_element(word)? })
+                Ok(Command::PressElement {
+                    index: parse_element(word)?,
+                })
             } else {
-                Ok(Command::Press { keys: word.to_string() })
+                Ok(Command::Press {
+                    keys: word.to_string(),
+                })
             }
         }
         "focus" => {
             let word = p.word("#N")?;
             p.finish()?;
-            Ok(Command::Focus { index: parse_element(word)? })
+            Ok(Command::Focus {
+                index: parse_element(word)?,
+            })
         }
         "hold" => {
             let first = p.word("klávesa nebo mouse")?;
@@ -265,13 +359,16 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
                     Button::Left
                 } else {
                     let word = p.word("tlačítko")?;
-                    Button::parse(word).ok_or_else(|| LineError::Invalid(format!("tlačítko {word:?}")))?
+                    Button::parse(word)
+                        .ok_or_else(|| LineError::Invalid(format!("tlačítko {word:?}")))?
                 };
                 p.finish()?;
                 Ok(Command::HoldMouse { button })
             } else {
                 p.finish()?;
-                Ok(Command::Hold { key: first.to_string() })
+                Ok(Command::Hold {
+                    key: first.to_string(),
+                })
             }
         }
         "release" => {
@@ -281,13 +378,16 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
                     Button::Left
                 } else {
                     let word = p.word("tlačítko")?;
-                    Button::parse(word).ok_or_else(|| LineError::Invalid(format!("tlačítko {word:?}")))?
+                    Button::parse(word)
+                        .ok_or_else(|| LineError::Invalid(format!("tlačítko {word:?}")))?
                 };
                 p.finish()?;
                 Ok(Command::ReleaseMouse { button })
             } else {
                 p.finish()?;
-                Ok(Command::Release { key: first.to_string() })
+                Ok(Command::Release {
+                    key: first.to_string(),
+                })
             }
         }
         "wait" => {
@@ -530,7 +630,9 @@ impl<'a> Parser<'a> {
     fn finish(&mut self) -> Result<(), LineError> {
         self.skip_ws();
         if self.pos < self.s.len() {
-            return Err(LineError::UnexpectedTrailing(self.s[self.pos..].to_string()));
+            return Err(LineError::UnexpectedTrailing(
+                self.s[self.pos..].to_string(),
+            ));
         }
         Ok(())
     }
@@ -540,7 +642,12 @@ impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Command::Move { x, y } => write!(f, "move {x} {y}"),
-            Command::Click { x, y, button, count } => {
+            Command::Click {
+                x,
+                y,
+                button,
+                count,
+            } => {
                 write!(f, "click {x} {y}")?;
                 if *button != Button::Left {
                     write!(f, " {}", button.as_str())?;
@@ -623,20 +730,40 @@ mod tests {
         assert_eq!(line("move 10 20"), Command::Move { x: 10, y: 20 });
         assert_eq!(
             line("click 100 200"),
-            Command::Click { x: 100, y: 200, button: Button::Left, count: 1 }
+            Command::Click {
+                x: 100,
+                y: 200,
+                button: Button::Left,
+                count: 1
+            }
         );
         assert_eq!(
             line("click 100 200 right x3"),
-            Command::Click { x: 100, y: 200, button: Button::Right, count: 3 }
+            Command::Click {
+                x: 100,
+                y: 200,
+                button: Button::Right,
+                count: 3
+            }
         );
         assert_eq!(line("double 5 6"), Command::DoubleClick { x: 5, y: 6 });
         assert_eq!(
             line("drag 1 2 3 4"),
-            Command::Drag { x1: 1, y1: 2, x2: 3, y2: 4 }
+            Command::Drag {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4
+            }
         );
         assert_eq!(
             line("scroll 960 540 0 -5"),
-            Command::Scroll { x: 960, y: 540, dx: 0, dy: -5 }
+            Command::Scroll {
+                x: 960,
+                y: 540,
+                dx: 0,
+                dy: -5
+            }
         );
     }
 
@@ -644,70 +771,182 @@ mod tests {
     fn typing_plain_and_into_element() {
         assert_eq!(
             line("type \"ahoj světe\""),
-            Command::Type { text: "ahoj světe".into(), target: None }
+            Command::Type {
+                text: "ahoj světe".into(),
+                target: None
+            }
         );
         assert_eq!(
             line("type #7 \"text\""),
-            Command::Type { text: "text".into(), target: Some(7) }
+            Command::Type {
+                text: "text".into(),
+                target: Some(7)
+            }
         );
         assert_eq!(
             line("type \"řekl \\\"ahoj\\\" a šel\""),
-            Command::Type { text: "řekl \"ahoj\" a šel".into(), target: None }
+            Command::Type {
+                text: "řekl \"ahoj\" a šel".into(),
+                target: None
+            }
         );
     }
 
     #[test]
     fn keys_and_mouse() {
-        assert_eq!(line("press ctrl+shift+t"), Command::Press { keys: "ctrl+shift+t".into() });
+        assert_eq!(
+            line("press ctrl+shift+t"),
+            Command::Press {
+                keys: "ctrl+shift+t".into()
+            }
+        );
         assert_eq!(line("press #12"), Command::PressElement { index: 12 });
         assert_eq!(line("focus #3"), Command::Focus { index: 3 });
-        assert_eq!(line("hold control"), Command::Hold { key: "control".into() });
-        assert_eq!(line("release control"), Command::Release { key: "control".into() });
-        assert_eq!(line("hold mouse right"), Command::HoldMouse { button: Button::Right });
-        assert_eq!(line("release mouse"), Command::ReleaseMouse { button: Button::Left });
+        assert_eq!(
+            line("hold control"),
+            Command::Hold {
+                key: "control".into()
+            }
+        );
+        assert_eq!(
+            line("release control"),
+            Command::Release {
+                key: "control".into()
+            }
+        );
+        assert_eq!(
+            line("hold mouse right"),
+            Command::HoldMouse {
+                button: Button::Right
+            }
+        );
+        assert_eq!(
+            line("release mouse"),
+            Command::ReleaseMouse {
+                button: Button::Left
+            }
+        );
         assert_eq!(line("wait 250"), Command::Wait { ms: 250 });
     }
 
     #[test]
     fn speech_tasks_and_open() {
-        assert_eq!(line("say \"Hotovo.\""), Command::Say { text: "Hotovo.".into() });
-        assert_eq!(line("done \"Našel jsem to.\""), Command::Done { summary: "Našel jsem to.".into() });
-        assert_eq!(line("task add \"koupit mléko\""), Command::TaskAdd { text: "koupit mléko".into() });
-        assert_eq!(line("task activate 3"), Command::TaskActivate { id: "3".into() });
+        assert_eq!(
+            line("say \"Hotovo.\""),
+            Command::Say {
+                text: "Hotovo.".into()
+            }
+        );
+        assert_eq!(
+            line("done \"Našel jsem to.\""),
+            Command::Done {
+                summary: "Našel jsem to.".into()
+            }
+        );
+        assert_eq!(
+            line("task add \"koupit mléko\""),
+            Command::TaskAdd {
+                text: "koupit mléko".into()
+            }
+        );
+        assert_eq!(
+            line("task activate 3"),
+            Command::TaskActivate { id: "3".into() }
+        );
         assert_eq!(line("task done 3"), Command::TaskDone { id: "3".into() });
-        assert_eq!(line("note \"bez soli\""), Command::Note { text: "bez soli".into() });
-        assert_eq!(line("open \"notepad\""), Command::Open { target: "notepad".into() });
+        assert_eq!(
+            line("note \"bez soli\""),
+            Command::Note {
+                text: "bez soli".into()
+            }
+        );
+        assert_eq!(
+            line("open \"notepad\""),
+            Command::Open {
+                target: "notepad".into()
+            }
+        );
     }
 
     #[test]
     fn guide_ink_and_point() {
         assert_eq!(
             line("point 100 200 \"Tady\""),
-            Command::Point { target: PointTarget::Coords { x: 100, y: 200 }, label: Some("Tady".into()) }
+            Command::Point {
+                target: PointTarget::Coords { x: 100, y: 200 },
+                label: Some("Tady".into())
+            }
         );
         assert_eq!(
             line("point #4"),
-            Command::Point { target: PointTarget::Element(4), label: None }
+            Command::Point {
+                target: PointTarget::Element(4),
+                label: None
+            }
         );
         assert_eq!(
             line("point \"Click the Apply button\""),
-            Command::Point { target: PointTarget::PointerLane("Click the Apply button".into()), label: None }
+            Command::Point {
+                target: PointTarget::PointerLane("Click the Apply button".into()),
+                label: None
+            }
         );
-        assert_eq!(line("circle 10 20 30"), Command::Circle { x: 10, y: 20, r: 30 });
-        assert_eq!(line("arrow 1 2 3 4"), Command::Arrow { x1: 1, y1: 2, x2: 3, y2: 4 });
-        assert_eq!(line("highlight 1 2 30 40"), Command::Highlight { x: 1, y: 2, w: 30, h: 40 });
+        assert_eq!(
+            line("circle 10 20 30"),
+            Command::Circle {
+                x: 10,
+                y: 20,
+                r: 30
+            }
+        );
+        assert_eq!(
+            line("arrow 1 2 3 4"),
+            Command::Arrow {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4
+            }
+        );
+        assert_eq!(
+            line("highlight 1 2 30 40"),
+            Command::Highlight {
+                x: 1,
+                y: 2,
+                w: 30,
+                h: 40
+            }
+        );
         assert_eq!(line("clear"), Command::Clear);
     }
 
     #[test]
     fn errors_are_clear() {
-        assert!(matches!(parse_line("click 1"), Err(LineError::MissingArgument(_))));
-        assert!(matches!(parse_line("say hello"), Err(LineError::ExpectedString(_))));
-        assert!(matches!(parse_line("say \"unterminated"), Err(LineError::UnterminatedString)));
+        assert!(matches!(
+            parse_line("click 1"),
+            Err(LineError::MissingArgument(_))
+        ));
+        assert!(matches!(
+            parse_line("say hello"),
+            Err(LineError::ExpectedString(_))
+        ));
+        assert!(matches!(
+            parse_line("say \"unterminated"),
+            Err(LineError::UnterminatedString)
+        ));
         assert!(matches!(parse_line("press #0"), Err(LineError::Invalid(_))));
-        assert!(matches!(parse_line("fly 1 2"), Err(LineError::UnknownCommand(_))));
-        assert!(matches!(parse_line("wait -5"), Err(LineError::ExpectedNumber(_))));
-        assert!(matches!(parse_line("move 1 2 3"), Err(LineError::UnexpectedTrailing(_))));
+        assert!(matches!(
+            parse_line("fly 1 2"),
+            Err(LineError::UnknownCommand(_))
+        ));
+        assert!(matches!(
+            parse_line("wait -5"),
+            Err(LineError::ExpectedNumber(_))
+        ));
+        assert!(matches!(
+            parse_line("move 1 2 3"),
+            Err(LineError::UnexpectedTrailing(_))
+        ));
     }
 
     #[test]
@@ -758,9 +997,13 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
-                Command::Say { text: "Ahoj".into() },
+                Command::Say {
+                    text: "Ahoj".into()
+                },
                 Command::PressElement { index: 2 },
-                Command::Done { summary: "Hotovo".into() },
+                Command::Done {
+                    summary: "Hotovo".into()
+                },
             ]
         );
     }

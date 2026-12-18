@@ -78,6 +78,23 @@ impl ElementInfo {
     }
 }
 
+/// One screenshot attached to a task (vision input).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameImage {
+    /// 1-based monitor index (1 = primary monitor).
+    pub monitor: u32,
+    /// Total number of monitors on the client.
+    pub monitors: u32,
+    /// Image width in pixels (the coordinates used in commands).
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Image MIME type, e.g. `image/jpeg`.
+    pub mime: String,
+    /// Base64-encoded image bytes (standard alphabet, padded).
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCreate {
     pub protocol: u32,
@@ -160,6 +177,11 @@ pub enum ClientToBrain {
     Elements {
         session: String,
         elements: Vec<ElementInfo>,
+    },
+    /// Screenshot(s) for vision planning; replaces the previous frames.
+    Frames {
+        session: String,
+        frames: Vec<FrameImage>,
     },
     /// Stop the running task (Esc twice, Stop button).
     Stop {
@@ -263,6 +285,40 @@ mod tests {
     }
 
     #[test]
+    fn frames_round_trip_with_snake_case_fields() {
+        let frame = FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 1920,
+            height: 1080,
+            mime: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+        };
+        let msg = ClientToBrain::Frames {
+            session: "s1".into(),
+            frames: vec![frame.clone()],
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "frames");
+        assert_eq!(json["session"], "s1");
+        assert_eq!(json["frames"][0]["monitor"], 1);
+        assert_eq!(json["frames"][0]["monitors"], 2);
+        assert_eq!(json["frames"][0]["width"], 1920);
+        assert_eq!(json["frames"][0]["height"], 1080);
+        assert_eq!(json["frames"][0]["mime"], "image/jpeg");
+        assert_eq!(json["frames"][0]["data_base64"], "AAAA");
+
+        let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
+        match parsed {
+            ClientToBrain::Frames { session, frames } => {
+                assert_eq!(session, "s1");
+                assert_eq!(frames, vec![frame]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn session_create_defaults_are_optional() {
         let json = serde_json::json!({
             "type": "session_create",
@@ -321,7 +377,10 @@ mod tests {
         for msg in messages {
             let text = serde_json::to_string(&msg).unwrap();
             let back: BrainToClient = serde_json::from_str(&text).unwrap();
-            assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&msg).unwrap());
+            assert_eq!(
+                serde_json::to_value(&back).unwrap(),
+                serde_json::to_value(&msg).unwrap()
+            );
             assert_eq!(msg.session(), Some("s1"));
         }
     }

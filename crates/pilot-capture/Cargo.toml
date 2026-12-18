@@ -1,0 +1,19 @@
+[package]
+name = "pilot-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pilot screen capture: primary monitor GDI capture to JPEG for vision planning."
+
+[dependencies]
+jpeg-encoder = "0.6"
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }

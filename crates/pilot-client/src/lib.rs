@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use pilot_lines::Command;
-use pilot_protocol::{ElementInfo, Mode, Platform, RiskLevel, SpeechKind, TaskStatus};
+use pilot_protocol::{ElementInfo, FrameImage, Mode, Platform, RiskLevel, SpeechKind, TaskStatus};
 
 pub const CLIENT_NAME: &str = concat!("pilot/", env!("CARGO_PKG_VERSION"));
 
@@ -25,6 +25,13 @@ pub struct ClientConfig {
     pub language: Option<String>,
     /// How long one task may take before the client gives up.
     pub run_timeout: Duration,
+    /// Capture the primary screen and send it to the brain before the task.
+    /// Defaults to `false` so tests do not touch the real desktop; the CLI
+    /// enables it for real (non-fake) runs unless `--no-vision` is passed.
+    pub capture_screens: bool,
+    /// Pre-built frames for tests; when `Some`, these are sent instead of
+    /// calling the real screen capture (even if `capture_screens` is false).
+    pub test_frames: Option<Vec<FrameImage>>,
 }
 
 impl ClientConfig {
@@ -37,6 +44,8 @@ impl ClientConfig {
             private_app: None,
             language: Some("cs".to_string()),
             run_timeout: Duration::from_secs(120),
+            capture_screens: false,
+            test_frames: None,
         }
     }
 }
@@ -82,6 +91,8 @@ pub trait Executor: Send {
     fn secure_focus(&mut self) -> bool {
         false
     }
+    /// Let go of anything the executor still holds (keys, mouse buttons).
+    fn release_all(&mut self) {}
 }
 
 /// Receives text for the chip, logs and state changes. No audio output.
@@ -187,7 +198,10 @@ mod tests {
         assert!(dry.executed.is_empty());
 
         let mut drive = FakeExecutor::new(Mode::Drive);
-        assert_eq!(drive.execute(&click, "click 10 20").unwrap(), "[fake] click 10 20");
+        assert_eq!(
+            drive.execute(&click, "click 10 20").unwrap(),
+            "[fake] click 10 20"
+        );
         assert_eq!(drive.executed, vec!["click 10 20"]);
 
         let mut guide = FakeExecutor::new(Mode::Guide);

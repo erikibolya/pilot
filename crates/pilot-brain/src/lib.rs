@@ -14,7 +14,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub use prompt::{build_prompt, build_user_prompt, SYSTEM_PROMPT};
+pub use prompt::{
+    build_prompt, build_prompt_with_frames, build_user_prompt, build_user_prompt_with_frames,
+    SYSTEM_PROMPT,
+};
 pub use providers::{
     fake_plan, hosted_services, parse_provider_spec, preflight_provider_with,
     read_opencode_password, resolve_provider, CompatFamily, FakePlanner, OpenAiCompatPlanner,

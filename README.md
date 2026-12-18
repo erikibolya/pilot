@@ -6,17 +6,21 @@ Repozitář: [erikibolya/pilot](https://github.com/erikibolya/pilot)
 
 ## Stav
 
-> **Raná Rust verze (fáze 1).** Rust workspace je v `crates/`, binárka se jmenuje `pilot`.
-> Rozhraní, CLI flagy i formát zpráv se ještě mohou měnit. Plán a checklist najdeš v
+> **Rust verze — fáze 1 + 2A hotové.** Rust workspace je v `crates/`, binárka se jmenuje `pilot`.
+> Přibyl vlastní instalátor (`Pilot-Setup-<verze>.exe`), okno s **Check for updates**,
+> vision (screenshot → model), hlasový vstup (`pilot listen`), Guide ink overlay,
+> Esc twice, MCP server a release workflow. Plán a backlog najdeš v
 > [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md).
 
 - **Rust Pilot** je nová implementace: mozek jako lokální WebSocket server, tenký nativní
-  klient, textový CHIP overlay a příkazy po řádcích se safety gate.
-- **Původní Python verze** zůstává funkční v [`pilot/`](pilot/) (spouští se přes `run.py`,
-  umí diktování, Gemini Live i TTS). Její dokumentace je v
-  [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
-- V Rust verzi zatím **není mikrofon, STT ani hlasová klávesa** – vstupem je text
-  (`ask`, případně `run --text`). Hlas, screenshoty/vision a další parity přijdou ve fázi 2.
+  klient, textový CHIP overlay (žádné TTS), vision, hlasový vstup a příkazy po řádcích
+  se safety gate.
+- **Původní Python verze** zůstává v [`pilot/`](pilot/) (diktování, Gemini Live, TTS);
+  její dokumentace je v [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+- **Hlas** v Rust verzi: `pilot listen` (push-to-talk klávesa + mikrofon + cloud STT přes
+  OpenAI-compatible endpoint); lokální whisper model není přibalený.
+- **Vision**: screenshot primárního monitoru se posílá modelu (OpenCode vision session /
+  OpenAI-compatible `image_url`); multi-monitor a change-gating jsou v backlogu fáze 2B.
 
 ## Jak to funguje
 
@@ -60,8 +64,13 @@ uživatel (text; hlas až ve fázi 2)
 | [`pilot-core`](crates/pilot-core/) | `StreamAssembler` (řádky za pochodu), `TurnProcessor`, `TaskStore`, `Planner`/`Decider` traity, `HeuristicDecider` |
 | [`pilot-brain`](crates/pilot-brain/) | axum WS server `/v1/session`, `/health`, handshake, orchestrace tahu, potvrzení, Stop, providery, český system prompt |
 | [`pilot-client`](crates/pilot-client/) | WS klient `run_text`, `Executor`/`Presenter`/`Confirmer` traity, `FakeExecutor`, `DenyConfirmer`/`ApproveConfirmer`, timeouty |
-| [`pilot-windows`](crates/pilot-windows/) | nativní Win32 CHIP overlay (layered, topmost, click-through, bez fokusu, automatické mizení), `WindowsExecutor` (dry-run, guide, drive přes SendInput, `open` přes ShellExecute, UI Automation snapshot + akce `#N` pro Background/Drive); na ne-Windows jsou stuby |
-| [`pilot-cli`](crates/pilot-cli/) | binárka `pilot`: `serve`, `run`, `ask`, `chip`, `doctor` |
+| [`pilot-windows`](crates/pilot-windows/) | nativní Win32 CHIP overlay (layered, topmost, click-through, bez fokusu, automatické mizení), **Guide ink overlay** (`point`/`circle`/`arrow`/`highlight`/`clear`, ARGB layered okno), `StopWatcher` (Esc twice), `WindowsExecutor` (dry-run, guide, drive přes SendInput, `open` přes ShellExecute, UI Automation snapshot + akce `#N` pro Background/Drive, úklid držených kláves/myši); na ne-Windows jsou stuby |
+| [`pilot-capture`](crates/pilot-capture/) | screenshot primárního monitoru přes GDI (`BitBlt`) → JPEG pro vision |
+| [`pilot-voice`](crates/pilot-voice/) | hlasový vstup: mikrofon přes winmm (16 kHz mono PCM16), WAV, globální hotkey (F9…), cloud STT přes OpenAI-compatible `/audio/transcriptions`, VAD helpery |
+| [`pilot-mcp`](crates/pilot-mcp/) | MCP server nad stdio JSON-RPC 2.0 (`pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`) |
+| [`pilot-update`](crates/pilot-update/) | kontrola GitHub Releases, výběr installeru, stažení, ověření SHA-256, tichá instalace |
+| [`pilot-app`](crates/pilot-app/) | nativní Win32 okno **Pilot** s tlačítkem **Zkontrolovat aktualizace** a **Stáhnout a nainstalovat** |
+| [`pilot-cli`](crates/pilot-cli/) | binárka `pilot`: `serve`, `run`, `ask`, `listen`, `mcp`, `app`, `update`, `chip`, `doctor` |
 
 Podrobný plán, fáze a známá omezení: [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md).
 
@@ -70,6 +79,29 @@ Podrobný plán, fáze a známá omezení: [`docs/RUST_PLAN.md`](docs/RUST_PLAN.
 Předpoklady: Windows 10/11, Rust (stable, přes `rustup`) a Git Bash. `cargo` bývá v
 `~/.cargo/bin`, tak ho přidej do `PATH`:
 
+### Instalace (doporučeno)
+
+```powershell
+# 1) sestav binárku + instalátor (Inno Setup 6 musí být nainstalovaný)
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+#    → dist\Pilot-Setup-0.1.0.exe (+ dist\SHA256SUMS)
+
+# 2) nainstaluj (dvojklikem nebo tiše); per-user, bez správce:
+dist\Pilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+
+# 3) hotovo: %LOCALAPPDATA%\Pilot\bin je v PATH, Start menu → Pilot
+pilot doctor
+```
+
+Instalátor vytvoří `%LOCALAPPDATA%\Pilot\bin\pilot.exe`, přidá ho do uživatelské PATH,
+zástupce v Start menu (`Pilot` → okno s **Zkontrolovat aktualizace**) a odinstalátor.
+Pro vývoj bez instalace stačí `cargo build --release -p pilot-cli` a `target\release\pilot.exe`.
+Alternativní „portable“ instalace bez Inno: `powershell -File scripts\install.ps1`
+(odinstalace `scripts\uninstall.ps1`).
+
+### Rychlý start ze zdrojů
+
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release -p pilot-cli
@@ -77,25 +109,114 @@ cargo build --release -p pilot-cli
 ./target/release/pilot.exe chip "Ahoj, jsem Pilot"
 ./target/release/pilot.exe ask "ahoj" --provider fake:demo
 ./target/release/pilot.exe ask "ahoj" --provider fake:demo --no-chip     # bez overlay
+./target/release/pilot.exe ask 'plan: point 300 300 "Tady"\ncircle 500 400 80\ndone "Hotovo"' --provider fake:demo --mode guide --no-chip
 ./target/release/pilot.exe ask "plan: say \"Ahoj\"\nclick 10 20\ndone \"Hotovo\"" --provider fake:demo --mode dry-run
 # reálný mozek přes OpenCode (lokální služba 127.0.0.1:28894 + ~/.config/opencode/service.json):
-./target/release/pilot.exe ask "Vysvětli mi, co vidíš na obrazovce" --provider opencode:deepseek/deepseek-flash --mode dry-run
+./target/release/pilot.exe ask "Co vidíš na obrazovce? Odpověz jednou větou." --provider opencode:deepseek/deepseek-flash --mode dry-run
 # server + klient zvlášť (serve nech běžet v jednom terminálu, run spusť v druhém):
 ./target/release/pilot.exe serve --provider fake:demo
 ./target/release/pilot.exe run --brain ws://127.0.0.1:8765/v1/session --text "scroll down" --mode dry-run --fake
+# MCP server pro Claude Code / Codex (mozek musí běžet):
+./target/release/pilot.exe mcp
+# hlas: push-to-talk F9 (potřebuje STT endpoint, viz Hlas)
+PILOT_STT_BASE_URL=https://api.openai.com/v1 PILOT_STT_API_KEY=sk-... ./target/release/pilot.exe listen --mode dry-run
+# okno aplikace s Check for updates a CLI aktualizace:
+./target/release/pilot.exe app
+./target/release/pilot.exe update --check
 ```
 
 Poznámky:
 
 - `ask` i `run` na Windows ve výchozím stavu **ukazují CHIP**; `--no-chip` overlay vypne
   (logy a `PILOT:` text zůstávají v terminálu). Na ne-Windows overlay není dostupný.
+- **Vision je zapnutá automaticky** pro reálné běhy (`run`/`ask` bez `--fake`): před úkolem
+  se pošle screenshot primárního monitoru. `--no-vision` ji vypne, `--fake` ji také vynechá.
 - `--fake` znamená **fake desktop executor** – na plochu se nic neprovede, ale mozek běží
   normálně (hodí se třeba na bezpečné vyzkoušení reálného planneru).
 - `--mode drive` ovládá skutečnou myš a klávesnici, proto vyžaduje `--allow-drive`; bez něj
-  CLI odmítne start.
+  CLI odmítne start. **Esc twice** (do 1 s) běžící skutečný úkol zastaví a uvolní držené klávesy.
 - Rizikové akce se v terminálu ptají `[a/N]` (výchozí je ne); `--approve` je předem potvrdí.
 - `PILOT_CHIP_LINGER_MS` řídí, jak dlouho proces po zobrazení posledního textu na chipu
   počká, než skončí (výchozí `2500` ms, maximum `15000` ms).
+
+### Instalace, aktualizace a vydávání nových buildů
+
+- **Vlastní instalátor:** `scripts\build-installer.ps1` sestaví `dist\Pilot-Setup-<verze>.exe`
+  (Inno Setup 6, `installer\pilot.iss`, ikona `installer\pilot.ico`) a zapíše `dist\SHA256SUMS`.
+  Instalace je per-user (`%LOCALAPPDATA%\Pilot`), bez administrátora; přidá `bin` do
+  uživatelské PATH, vytvoří zástupce v Start menu a odinstalátor.
+- **Check for updates v aplikaci:** `pilot app` (nebo zástupce **Pilot** ve Start menu) otevře
+  okno s verzí a tlačítky **Zkontrolovat aktualizace** a **Stáhnout a nainstalovat**.
+  Kontrola volá `GET https://api.github.com/repos/erikibolya/pilot/releases/latest`; pokud je
+  novější tag (`v0.2.0` > `0.1.0`), povolí tlačítko instalace, stáhne asset
+  `Pilot-Setup-<verze>.exe`, ověří ho proti assetu `SHA256SUMS` a spustí tichý installer
+  (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS`).
+- **Z CLI:** `pilot update --check` jen vypíše stav, `pilot update` se zeptá `[a/N]`,
+  `pilot update --yes` nainstaluje bez dotazu. Repo lze přepsat přes `PILOT_GITHUB_REPO`,
+  API base přes `PILOT_UPDATE_API_BASE` (testování).
+- **Vydání nového buildu (jak na to):** zvedni `version` v kořenovém `Cargo.toml`, commitni,
+  a pošli tag:
+  ```bash
+  git tag v0.2.0
+  git push origin v0.2.0
+  ```
+  Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) na tagu `v*.*.*`
+  sestaví binárku, `Pilot-Setup-0.2.0.exe` a `SHA256SUMS`, založí GitHub Release a nahraje
+  assety. Nainstalovaný Pilot je pak najde přes Check for updates. (Bez tagu lze workflow
+  spustit ručně přes `workflow_dispatch` – vezme verzi z `Cargo.toml`.)
+
+### Vision (co model vidí)
+
+- Před úkolem klient vyfotí **primární monitor** (`pilot-capture`, GDI `BitBlt` → JPEG q70,
+  nativní rozlišení) a pošle ho v `frames` zprávě mozku. Brain ho přiloží k promptu:
+  - **OpenCode** (`opencode:<provider>/<model>`): nová session přes `POST /api/session`,
+    prompt s soubory (`file:///…/monitor-1.jpg`) přes `/api/session/{id}/prompt`, polling
+    `/api/session/{id}/message` (počká na `time.completed`/`finish`, ignoruje `reasoning`
+    casty).
+  - **OpenAI-compatible** (`openrouter:`, `openai:`, `deepseek:`, `ollama:`, `openai-compatible:`):
+    user message obsahuje `text` + `image_url` s `data:image/jpeg;base64,…`.
+- Prompt říká: „Snímek obrazovky je přiložen: monitor 1 z N, WxH px; souřadnice kliknutí jsou
+  v pixelech tohoto snímku (hlavní monitor).“
+- Omezení: jen primární monitor, bez change-gatingu, bez Private mode (screenshot celé
+  obrazovky); `--no-vision` vision vypne.
+
+### Hlas (`pilot listen`)
+
+- Push-to-talk / toggle: stiskni `--key` (výchozí `f9`), mluv, další stisk nahrávání ukončí,
+  přepis se pošle do stejného brainu jako `ask` (odpovědi jdou do chipu, žádné TTS).
+- Konfigurace STT přes proměnné prostředí:
+  - `PILOT_STT_BASE_URL` (povinné, např. `https://api.openai.com/v1`),
+  - `PILOT_STT_API_KEY` (volitelné, Bearer),
+  - `PILOT_STT_MODEL` (výchozí `whisper-1`),
+  - `PILOT_STT_LANGUAGE` (výchozí `cs`; `auto` = bez jazyka),
+  - `PILOT_STT_TIMEOUT_SECS` (výchozí 60).
+- Funguje s libovolným OpenAI-compatible `/audio/transcriptions` (OpenAI, Groq, DeepSeek…)
+  i s lokálním `whisper.cpp` serverem (`whisper-server --inference-path /v1/audio/transcriptions`,
+  `PILOT_STT_BASE_URL=http://127.0.0.1:8178/v1`). Lokální model ale není přibalený v instalátoru.
+- `--fake` + `listen` po přepisu nic na ploše neprovede (hodí se na test řetězu bez rizika).
+
+### MCP server (`pilot mcp`)
+
+- Stdio JSON-RPC 2.0 (newline-delimited), vhodné pro Claude Code, Codex, Cursor:
+  ```bash
+  # mozek musí běžet (pilot serve), pak např.:
+  claude mcp add pilot -- pilot mcp
+  # nebo ručně: příkaz `pilot`, argument `mcp`
+  ```
+- Nástroje: `pilot_run_task` (`text`, volitelně `mode`, `fake`), `pilot_task_status`,
+  `pilot_tasks`, `pilot_stop` (abort rozběhnutého úkolu), `pilot_health`.
+  Riziková potvrzení jsou v MCP vždy zamítnutá (neinteraktivní režim); `drive` jen když
+  `pilot mcp --allow-drive`; jeden úkol najednou.
+
+### Guide kreslení a Esc twice
+
+- V režimu `guide` (a `drive`) příkazy `point X Y "label"`, `point #N "label"`, `circle`,
+  `arrow`, `highlight`, `clear` kreslí na průhledný ARGB overlay nad celou plochou
+  (oranžová #FFB020 s tmavým obrysem, label; po 12 s nečinnosti nebo `clear` zmizí).
+  `point #N` použije rect prvku z posledního UIA snapshotu. V `dry-run` se nic nekreslí.
+- `StopWatcher` (WH_KEYBOARD_LL): dvojitý Esc do 1 s nastaví stop; `execute_task` ho
+  kontroluje během běhu a při stopu uvolní držené klávesy/myš. Esc twice neprojde, když má
+  fokus elevovaná aplikace (stejné omezení jako u Freefallu).
 
 ## Příkazová řádka (CLI)
 
@@ -104,8 +225,12 @@ Poznámky:
 | Příkaz | Parametry a flagy | Co dělá |
 |---|---|---|
 | `serve` | `--port <PORT>` (výchozí `8765`), `--provider <SPEC>` (výchozí `PILOT_PROVIDER` → `auto`), `--language <KÓD>` (výchozí `cs`) | Spustí mozek (WebSocket server) na `127.0.0.1:<port>`. Ukončení `Ctrl+C`. |
-| `run` | `--text <TEXT>` (povinné), `--brain <URL>` (env `PILOT_BRAIN`, výchozí `ws://127.0.0.1:8765/v1/session`), `--mode <dry-run\|background\|guide\|drive>` (výchozí `dry-run`), `--private-app <APP>` (aplikace pro Background), `--fake`, `--no-chip`, `--approve`, `--allow-drive`, `--seconds <S>` (výchozí `120`), `--language <KÓD>` (výchozí `cs`) | Připojí se k běžícímu mozku a provede jeden textový úkol. |
-| `ask` | `<TEXT>` (pozicionální, povinné), `--provider <SPEC>` (výchozí `PILOT_PROVIDER` → `auto`), `--mode <dry-run\|background\|guide\|drive>` (výchozí `dry-run`), `--fake`, `--no-chip`, `--approve`, `--allow-drive`, `--seconds <S>` (výchozí `120`), `--language <KÓD>` (výchozí `cs`) | Spustí mozek uvnitř procesu na volném portu a hned provede jeden textový úkol – bez druhého terminálu. |
+| `run` | `--text <TEXT>` (povinné), `--brain <URL>` (env `PILOT_BRAIN`, výchozí `ws://127.0.0.1:8765/v1/session`), `--mode <dry-run\|background\|guide\|drive>` (výchozí `dry-run`), `--private-app <APP>` (aplikace pro Background), `--fake`, `--no-vision`, `--no-chip`, `--approve`, `--allow-drive`, `--seconds <S>` (výchozí `120`), `--language <KÓD>` (výchozí `cs`) | Připojí se k běžícímu mozku a provede jeden textový úkol (vision screenshot automaticky, pokud není `--fake`/`--no-vision`). |
+| `ask` | `<TEXT>` (pozicionální, povinné), `--provider <SPEC>` (výchozí `PILOT_PROVIDER` → `auto`), `--mode …`, `--fake`, `--no-vision`, `--no-chip`, `--approve`, `--allow-drive`, `--seconds <S>`, `--language <KÓD>` | Spustí mozek uvnitř procesu na volném portu a hned provede jeden textový úkol – bez druhého terminálu. |
+| `listen` | `--provider`, `--mode`, `--fake`, `--no-vision`, `--no-chip`, `--approve`, `--allow-drive`, `--key <F9…>` (výchozí `f9`), `--seconds`, `--language` | Hlasový vstup: stisk klávesy začne nahrávat, další stisk přepíše přes STT a spustí úkol. STT z env `PILOT_STT_*`. |
+| `mcp` | `--brain <URL>`, `--mode`, `--fake`, `--allow-drive`, `--seconds`, `--language` | Stdio MCP server (JSON-RPC 2.0) pro Claude Code/Codex; vyžaduje běžící `pilot serve`. |
+| `app` | – | Otevře nativní okno **Pilot** s verzí, tlačítkem **Zkontrolovat aktualizace**, **Stáhnout a nainstalovat** a odkazem na README. |
+| `update` | `--check` (jen kontrola), `--yes` (bez ptaní) | Zkontroluje GitHub Releases; novější verzi stáhne, ověří SHA-256 a nainstaluje tichým installerem. |
 | `chip` | `<TEXT>` (pozicionální), `--seconds <S>` (výchozí `4.0`, omezeno na `0.5–60`) | Ukáže velký textový CHIP na obrazovce a po chvíli ho schová (jen Windows). |
 | `doctor` | `--provider <SPEC>` (výchozí `PILOT_PROVIDER` → `auto`) | Ověří prostředí: verzi a OS, Windows backend, existenci `~/.config/opencode/service.json`, preflight provideru, jestli mozek běží na `127.0.0.1:8765`, dostupnost chip overlay. Při chybě provideru skončí kódem 1. |
 
@@ -135,6 +260,8 @@ a když ani ta není nastavená, `auto`.
 | `PILOT_OPENAI_BASE_URL`, `PILOT_OPENAI_API_KEY` | endpoint a volitelný klíč pro `openai-compatible:<model>` |
 | `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY` | klíče pro stejnojmenné providery |
 | `PILOT_CHIP_LINGER_MS` | prodleva před ukončením, když byl na chipu zobrazený text (výchozí `2500` ms, max `15000` ms) |
+| `PILOT_STT_BASE_URL`, `PILOT_STT_API_KEY`, `PILOT_STT_MODEL`, `PILOT_STT_LANGUAGE`, `PILOT_STT_TIMEOUT_SECS` | konfigurace cloudového/lokálního STT pro `pilot listen` (OpenAI-compatible `/audio/transcriptions`) |
+| `PILOT_GITHUB_REPO`, `PILOT_UPDATE_API_BASE` | repo a API base pro `pilot update` / okno aplikace (výchozí `erikibolya/pilot` a `https://api.github.com`) |
 | `RUST_LOG` | filtr logů (výchozí `warn`) |
 
 Žádné klíče se neukládají do repozitáře. OpenCode využívá existující lokální službu a
@@ -206,44 +333,46 @@ circle X Y R            arrow X1 Y1 X2 Y2    highlight X Y W H    clear
 
 ## Co je hotové a co zbývá
 
-**Hotové ve fázi 1 (Rust):**
+**Hotové (Rust):**
 
-- Workspace osmi crate, JSON protokol, gramatika příkazů, safety gate a core turn pipeline
-  s unit testy.
+- **Workspace 13 crate** (protocol, lines, gate, core, brain, client, windows, capture,
+  voice, mcp, update, app, cli); **225 testů zelených** (+1 ignored live capture test).
 - Brain: WebSocket server `/v1/session` (+ `/health`), stav sezení, orchestrace tahu,
   potvrzení, Stop, providery `fake:demo`, `opencode:`, OpenAI-compatible (`ollama:`,
-  `openrouter:`, `deepseek:`, `openai:`, `openai-compatible:`), `auto` a český system prompt.
-- **Instant commands bez modelu** (`pilot-core::instant`, napojené v brainu): `scroll up/down`,
-  `next/previous tab`, `zoom in/out`, `press …`, `click/double/right click X Y`, `type …`,
-  `open …` (česky i anglicky); jdou stejnou gate cestou (potvrzení platí).
-- Klient: WS `run_text`, `FakeExecutor`, presenter, confirmer, timeouty; E2E test přes
-  skutečný loopback WebSocket.
-- Windows: nativní textový CHIP overlay (layered, topmost, click-through, bez fokusu,
-  automatické mizení) a `WindowsExecutor` – dry-run/guide/drive přes `SendInput` (pohyb,
-  klik, drag, scroll, unicode psaní, klávesové kombinace, hold/release), `open` přes
-  `ShellExecute`, **UI Automation**: snapshot prvků aktivního okna (`#N`, název, role,
-  `is_password`) a akce `press #N` / `focus #N` / `type #N "…"` v režimu `background`
-  i `drive` (s kontrolou, že prvek je stále stejný; hesla odmítnuta).
-- CLI: `serve`, `run`, `ask`, `chip`, `doctor`; skript `scripts/build-release.ps1` a CI
-  (Windows testy + build, Linux `cargo check`).
+  `openrouter:`, `deepseek:`, `openai:`, `openai-compatible:`), `auto`, český prompt,
+  vision snímky (OpenCode session files API + OpenAI-compatible `image_url`).
+- **Instant commands bez modelu** (`scroll up/down`, `next/previous tab`, `zoom in/out`,
+  `press`, `click`, `type`, `open`…).
+- **Vision**: GDI screenshot primárního monitoru → JPEG, `frames` v protokolu, automaticky
+  před úkolem (mimo `--fake` / `--no-vision`).
+- Windows: CHIP overlay, Guide/Dry-run ink overlay, Esc twice `StopWatcher`, úklid držených
+  kláves/myši, `WindowsExecutor` (SendInput drive, ShellExecute open), **UI Automation**
+  snapshot aktivního okna + `press #N` / `focus #N` / `type #N` (kontrola identity, hesla
+  odmítnuta).
+- **Hlas**: `pilot listen` (hotkey F9, mikrofon winmm, WAV, VAD kontrola ticha, cloud/lokální
+  STT přes OpenAI-compatible `/audio/transcriptions`).
+- **MCP server** (`pilot mcp`): `pilot_run_task`, `pilot_task_status`, `pilot_tasks`,
+  `pilot_stop`, `pilot_health`.
+- **Instalátor + updater**: Inno Setup `Pilot-Setup-<verze>.exe`, `SHA256SUMS`, per-user
+  instalace, Start menu zástupce, PATH, odinstalace; okno `pilot app` s **Zkontrolovat
+  aktualizace** / **Stáhnout a nainstalovat**; CLI `pilot update [--check] [--yes]`;
+  release workflow na tag `v*.*.*`.
+- Skripty `build-release.ps1`, `build-installer.ps1`, `install.ps1`, `uninstall.ps1`,
+  `demo.ps1`, CI (`rust.yml`) a release workflow (`release.yml`).
 
-**Zbývá (fáze 2 a 3, viz [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md)):**
+**Zbývá (backlog fáze 2B/3, viz [`docs/RUST_PLAN.md`](docs/RUST_PLAN.md)):**
 
-- **Oči:** screenshoty (multi-monitor) + vision prompt; change-gated kontinuální snímání;
-  UIA zatím čte jen aktivní okno, `--private-app` nefiltruje.
-- **Hlas:** push-to-talk (F9 / Ctrl+Space), lokální STT (whisper.cpp / ONNX Parakeet),
-  volitelně cloud STT; hlas vstoupí do stejného brain protokolu. Zatím žádný mikrofon.
-- **Decision model** (strukturovaná rozhodnutí / lokální heuristiky).
-- **Režimy:** Guide kreslení na overlay, Drive consent flow, Esc twice / takeover /
-  uvolnění držených kláves.
-- **MCP server** (`pilot mcp`: observe / run_task / task_status / act / stop / set_mode).
-- **UI a produkt:** per-app poznámky, task list v UI, tray a okno nastavení, updater, live
-  mode, browser CDP/extension most, instalátor/MSI, onboarding, consent obrazovka,
-  benchmarky latencí.
-
-**Aktuální omezení fáze 1:** žádný mikrofon/STT ani hotkey (vstup je text), žádné
-screenshoty/vision v promptu (model dostane jen text + element table aktivního okna),
-CHIP je jen textový overlay, UIA čte jen aktivní okno.
+- Multi-monitor vision (offset + scale souřadnic), Private mode screenshotu (jen okno aplikace),
+  change-gated kontinuální snímání.
+- `--private-app` skutečný bind (PID + creation time) pro Background; takeover pohybem myši;
+  Drive consent obrazovka; audit log akcí.
+- Decision model providery (OpenAI Decisions / structured JSON) nad rámec lokálních heuristik.
+- Lokální Whisper/Parakeet přibalený v instalátoru (teď jen přes OpenAI-compatible endpoint).
+- Tray ikona, okno nastavení, onboarding/consent obrazovka, per-app poznámky, `pilot.toml`,
+  historie úkolů, autostart.
+- MCP rozšíření (`observe`, `act`, `decide`, `set_mode`; HTTP MCP s tokenem).
+- Live režim (Gemini Live / OpenAI Realtime), browser CDP/extension most.
+- Benchmarky latencí, Windows E2E s fixture oknem, MSI/auto-update kanály.
 
 ## Vývoj a testy
 
@@ -258,20 +387,32 @@ Layout repozitáře:
 
 ```text
 crates/
-  pilot-protocol/   JSON zprávy přes WebSocket, Mode, Platform, ElementInfo
+  pilot-protocol/   JSON zprávy přes WebSocket, frames (vision), Mode, Platform, ElementInfo
   pilot-lines/      gramatika příkazů po řádcích + Display round-trip
   pilot-gate/       bezpečnostní gate (Allow / DryRun / Confirm / Deny)
-  pilot-core/       StreamAssembler, TurnProcessor, TaskStore, Planner/Decider
-  pilot-brain/      axum WS server, session pipeline, providery, český prompt
+  pilot-core/       StreamAssembler, TurnProcessor, TaskStore, instant commands, Planner/Decider
+  pilot-brain/      axum WS server, session pipeline, providery, český prompt, vision
   pilot-client/     WS klient, Executor / Presenter / Confirmer, FakeExecutor
-  pilot-windows/    Win32 CHIP overlay, WindowsExecutor (SendInput, ShellExecute, UIA)
-  pilot-cli/        binárka pilot: serve, run, ask, chip, doctor (+ E2E test)
+  pilot-windows/    CHIP overlay, Guide ink overlay, StopWatcher, WindowsExecutor (SendInput, ShellExecute, UIA)
+  pilot-capture/    GDI screenshot primárního monitoru → JPEG
+  pilot-voice/      mikrofon (winmm), WAV, hotkey, STT klient, VAD helpery
+  pilot-mcp/        stdio MCP server (JSON-RPC 2.0)
+  pilot-update/     GitHub Releases check, SHA-256 download, tichý installer
+  pilot-app/        nativní okno Pilot s Check for updates
+  pilot-cli/        binárka pilot: serve, run, ask, listen, mcp, app, update, chip, doctor
 docs/
   RUST_PLAN.md      plán, fáze, checklist a známá omezení Rust verze
   LEGACY_PYTHON.md  původní dokumentace Python verze
+installer/
+  pilot.iss         Inno Setup instalátor (Pilot-Setup-<verze>.exe)
+  pilot.ico         ikona aplikace/instalátoru
 scripts/
-  build-release.ps1 sestaví dist\pilot.exe
-  demo.ps1          krátké demo s fake:demo
+  build-release.ps1   sestaví dist\pilot.exe
+  build-installer.ps1 sestaví dist\Pilot-Setup-<verze>.exe + dist\SHA256SUMS
+  install.ps1         portable per-user instalace bez Inno (volitelné)
+  uninstall.ps1       odinstalace portable instalace
+  make_icon.py        vygeneruje installer/pilot.ico
+  demo.ps1            krátké demo s fake:demo
 ```
 
 CI je v [`.github/workflows/rust.yml`](.github/workflows/rust.yml):
@@ -281,20 +422,26 @@ CI je v [`.github/workflows/rust.yml`](.github/workflows/rust.yml):
 - **`check-linux`** (`ubuntu-latest`): `cargo check --workspace` – non-Windows stuby musí
   projít.
 
-Testy nepoužívají skutečný CHIP overlay ani plochu (jedou přes `FakeExecutor` / fake
-providera), takže nepotřebují interaktivní desktop. Původní Python testy a workflow
-(`.github/workflows/ci.yml`) zůstávají vedle toho.
+Vydávání: [`.github/workflows/release.yml`](.github/workflows/release.yml) na tag `v*.*.*`
+sestaví binárku + instalátor + `SHA256SUMS` a vydá GitHub Release (viz sekce
+*Instalace, aktualizace a vydávání nových buildů*).
 
-Na Windows můžeš release binárku sestavit a vyzkoušet i přes PowerShell (funguje z
+Testy nepoužívají skutečný CHIP overlay, plochu, mikrofon ani hotkey (jedou přes
+`FakeExecutor` / fake providera / mock servery), takže nepotřebují interaktivní desktop.
+Původní Python testy a workflow (`.github/workflows/ci.yml`) zůstávají vedle toho.
+
+Na Windows můžeš release binárku a instalátor sestavit i přes PowerShell (funguje z
 libovolného adresáře, nepotřebuje správce):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 powershell -ExecutionPolicy Bypass -File scripts\demo.ps1
 ```
 
 `build-release.ps1` najde `cargo` v `PATH` nebo v `%USERPROFILE%\.cargo\bin\cargo.exe`,
 sestaví `pilot-cli --release` a zkopíruje `target\release\pilot.exe` do `dist\pilot.exe`.
+`build-installer.ps1` najde Inno Setup 6 (`ISCC.exe`), sestaví instalátor a `SHA256SUMS`.
 `demo.ps1` spustí `pilot.exe ask "ahoj" --provider fake:demo` z `dist\pilot.exe`, jinak z
 `target\release\pilot.exe`, jinak přes `cargo run --release -p pilot-cli --`.
 

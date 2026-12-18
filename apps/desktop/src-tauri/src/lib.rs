@@ -54,6 +54,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,
+            commands::get_knowledge,
+            commands::add_knowledge_entry,
+            commands::delete_knowledge_entry,
+            commands::clear_knowledge,
             commands::set_secret,
             commands::secret_exists,
             commands::delete_secret,

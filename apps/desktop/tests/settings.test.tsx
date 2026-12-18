@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.10").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.11").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -102,6 +102,7 @@ describe("Pilot Settings shell", () => {
     const sections: [string, string][] = [
       ["Voice", "Speech recognition engine"],
       ["Brain & Integrations", "Model provider"],
+      ["Memory & Knowledge", "How Pilot remembers"],
       ["MCP & Tools", "MCP server"],
       ["Autonomy & Safety", "Autonomy level"],
       ["Appearance", "Theme"],
@@ -114,6 +115,46 @@ describe("Pilot Settings shell", () => {
       expect(await screen.findByRole("heading", { level: 1, name: label })).toBeInTheDocument();
       expect(screen.getByText(probe)).toBeInTheDocument();
     }
+  });
+
+  it("adds, deletes and clears durable knowledge in Memory & Knowledge", async () => {
+    await renderApp();
+    navigate("Memory & Knowledge");
+
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Topic (optional)"), {
+      target: { value: "Messenger" },
+    });
+    fireEvent.change(screen.getByLabelText("Knowledge"), {
+      target: {
+        value: "Use the existing facebook.com/messages tab; messenger.com asks for a PIN.",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Remember" }));
+
+    expect(
+      await screen.findByText(
+        "Use the existing facebook.com/messages tab; messenger.com asks for a PIN.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Messenger")).toBeInTheDocument();
+    expect(screen.getByText("1 entries")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Forget entry #1" }));
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+
+    // Empty text is rejected in the form itself.
+    fireEvent.click(screen.getByRole("button", { name: "Remember" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter the knowledge text first.");
+
+    // Add two entries and clear them all at once.
+    await mockBackend.addKnowledgeEntry("Počítač", "Primary monitor is 1920x1080.");
+    await mockBackend.addKnowledgeEntry("Vývoj", "Repos are in D:\\dev.");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Primary monitor is 1920x1080.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
   });
 
   it("changes autonomy level, gates safety switches and persists via save_config", async () => {

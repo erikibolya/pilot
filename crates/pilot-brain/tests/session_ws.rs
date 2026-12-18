@@ -29,6 +29,7 @@ fn fake_config() -> BrainConfig {
             std::process::id()
         )),
         debug_trace: false,
+        knowledge_path: None,
     }
 }
 

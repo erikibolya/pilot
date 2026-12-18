@@ -704,6 +704,8 @@ impl ClientSession {
                                         | pilot_lines::Command::TaskActivate { .. }
                                         | pilot_lines::Command::TaskDone { .. }
                                         | pilot_lines::Command::Note { .. }
+                                        | pilot_lines::Command::Remember { .. }
+                                        | pilot_lines::Command::Forget { .. }
                                         | pilot_lines::Command::Clear
                                 );
                                 match executor.execute(&command, &line.line) {

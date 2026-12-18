@@ -14,6 +14,7 @@ export const cs: Dictionary = {
     general: "Obecné",
     voice: "Hlas",
     brain: "Mozek a integrace",
+    memory: "Paměť a znalosti",
     mcp: "MCP a nástroje",
     autonomy: "Autonomie a bezpečnost",
     appearance: "Vzhled",
@@ -32,6 +33,10 @@ export const cs: Dictionary = {
     brain: {
       title: "Mozek a integrace",
       subtitle: "Vyberte poskytovatele modelu, který plánuje a provádí vaše úkoly.",
+    },
+    memory: {
+      title: "Paměť a znalosti",
+      subtitle: "Prohlédněte si, co se Pilot naučil o vás, tomto počítači a vašich aplikacích.",
     },
     mcp: {
       title: "MCP a nástroje",
@@ -826,6 +831,36 @@ export const cs: Dictionary = {
       copyError: "Report se nepodařilo zkopírovat.",
       reportError: "Report se nepodařilo sestavit.",
       emptyReport: "Zatím žádný report. Vyberte trace a sestavte report.",
+    },
+  },
+  memory: {
+    about: {
+      title: "Jak si Pilot pamatuje",
+      description: "Pilot si mezi úkoly a restarty uchovává trvalé poznámky, aby nemusel znovu objevovat, jak vaše aplikace a počítač fungují.",
+      notice:
+        "Pilot si může znalosti ukládat sám příkazem remember a mazat je příkazem forget. Záznamy se ukládají lokálně do knowledge.json a přikládají se do každého úkolu. Neukládejte sem hesla, PIN ani platební údaje — Pilot má pokyn tajnosti nikdy neukládat, ale cokoli můžete kdykoli smazat.",
+    },
+    entries: {
+      title: "Uložené znalosti",
+      description: "Fakta a postupy pro aplikace, které může Pilot v budoucích úkolech využít.",
+      count: "Záznamů: {count}",
+      refresh: "Obnovit",
+      clearAll: "Vymazat vše",
+      loading: "Načítám znalosti…",
+      loadError: "Znalosti se nepodařilo načíst",
+      empty: "Zatím nic uloženo. Pilot záznamy přidává sám, když se naučí něco užitečného (nebo můžete přidat níže).",
+      noTopic: "obecné",
+      remove: "Zapomenout záznam #{id}",
+    },
+    form: {
+      title: "Přidat znalost ručně",
+      description: "Naučte Pilota trvalý fakt nebo postup, například kterou kartu prohlížeče má používat pro Messenger.",
+      topicLabel: "Téma (nepovinné)",
+      topicPlaceholder: "např. Messenger",
+      textLabel: "Znalost",
+      textPlaceholder: "např. Používej existující kartu facebook.com/messages; messenger.com chce PIN.",
+      add: "Zapamatovat",
+      invalid: "Nejdřív zadejte text znalosti.",
     },
   },
   about: {

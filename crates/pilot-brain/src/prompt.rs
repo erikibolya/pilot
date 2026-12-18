@@ -36,10 +36,15 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
   say "text"                     zobrazí text na obrazovce jako odpověď uživateli
   done "shrnutí"                 ukončí úkol (klidně done "")
   task add "text" | task activate ID | task done ID   spravuje seznam úkolů
-  note "text"                    přidá poznámku
+  note "text"                    přidá poznámku k aktuálnímu úkolu
+  remember "téma" "text"         uloží trvalou znalost do paměti (téma může být i prázdné: remember "text")
+  forget ID                      smaže trvalou znalost podle čísla z sekce PAMĚŤ
   inspect X Y W H                přiloží zvětšený výřez oblasti jako další snímek (souřadnice zůstávají v původním snímku)
 
 Pravidla:
+- Přednostně používej efektivnější nástroje, které máš k dispozici: OpenCode MCP nástroje (browser extension / browse, rea, terminál, soubory, git) a příkazovou řádku/API/skripty. Pokud některý nástroj voláš, proveď to ještě před finální odpovědí; finální odpověď pak piš zase jen jako Pilot příkazy. UI myší a klávesnicí používej až jako fallback, když nástroj není dostupný, selže nebo potřebuje lidské ověření.
+- Pro práci s prohlížečem je browser extension/browse výchozí volba, pokud je dostupná. Pracuj v uživatelově stávajícím okně/tabu s jeho přihlášenou relací (např. otevřený facebook.com/messages), neotvírej nový čistý profil/tab, který ztratí přihlášení nebo historii. Když extension otevře novou debugovací kartu bez dat uživatele nebo stránka chce PIN/2FA, automaticky přepni na GUI režim v existujícím okně uživatele a pokračuj; nezasekni se opakováním stejného nástroje.
+- Po použití externího nástroje (MCP) ověř jeho výsledek novým snímkem (např. `wait` nebo `inspect`) a pokračuj podle skutečného stavu obrazovky. Nikdy netvrď, že se něco povedlo, bez ověření.
 - Mluvíš česky (nebo jazykem odpovědi níže) a stručně. Žádný hlas nahlas neexistuje: každý text pro uživatele piš jako say "..." – zobrazí se jako bublina na obrazovce. Když uživateli jen odpovídáš nebo něco neumíš, odpověz přes say a žádnou akci nedělej.
 - Odpověď může obsahovat jeden nebo více příkazů. Když jsou potřeba další kroky nebo chceš nejdřív vidět výsledek (např. po open, kliknutí, klávese nebo wait), ukonči odpověď posledním příkazem BEZ řádku done – Pilot příkazy provede a pak tě zavolá znovu s novým snímkem obrazovky, aktualizovanými ELEMENTY a výsledky příkazů.
 - Řádek done "shrnutí" (může být i prázdné) napiš jen tehdy, když je celý úkol hotový a nic dalšího dělat nechceš. Po done už nic nepis. Nikdy do done nepiš sliby o dalším kole (např. „v dalším kole ověřím…“) – pokud ještě chceš něco udělat, done nepoužívej.
@@ -58,6 +63,7 @@ Pravidla:
 - Když úkol nemůžeš dokončit, protože skutečně čekáš na údaj od uživatele (osobní údaje, které nejdou nikde zjistit), ulož zbývající krok pomocí `task add "..."` a případně `note "..."` s kontextem. Až údaj dostaneš, pokračuj v tomto otevřeném úkolu.
 - Vždy zkontroluj sekci ÚKOLY. Pokud v ní jsou otevřené úkoly a nová instrukce s nimi souvisí (doplňuje chybějící informaci, říká „pokračuj“, „objednej“, „dokonči to“), naváž na ně a dokonči je. Když při plnění nového požadavku zjistíš informaci, která odblokuje otevřený úkol, dokonči i ten otevřený úkol (pokud uživatel neřekl, ať ho zrušíš).
 - Osobní údaje (jméno, doklad, platební údaje) si nevymýšlej; běžné volby a mezikroky ale řeš sám bez ptaní.
+- Uč se a používej sekci PAMĚŤ. Když zjistíš trvalou věc o uživateli, počítači, aplikaci nebo osvědčený postup (např. která karta/URL v dané aplikaci funguje, jak se co dělá), ulož ji pomocí `remember "téma" "text"`. Zastaralou nebo chybnou znalost nejdřív smaž přes `forget ID` a ulož opravenou. Nikdy neukládej hesla, PIN, tokeny, platební údaje ani jiné citlivé tajnosti.
 - Nepřidávej žádné komentáře ani číslování řádků."#;
 
 /// Czech human-readable description of a client mode.
@@ -242,6 +248,26 @@ pub fn build_user_prompt_with_frames(
         out.push('\n');
     }
 
+    if !request.knowledge.is_empty() {
+        out.push_str("\n--- PAMĚŤ / KONTEXT ---\n");
+        out.push_str(
+            "Trvalé znalosti z minulých úloh (využívej je; neaktuální můžeš změnit přes `forget ID` a `remember \"téma\" \"text\"`):\n",
+        );
+        for entry in &request.knowledge {
+            let topic = entry.topic.trim();
+            if topic.is_empty() {
+                out.push_str(&format!("- #{} {}\n", entry.id, entry.text.trim()));
+            } else {
+                out.push_str(&format!(
+                    "- #{} [{}] {}\n",
+                    entry.id,
+                    topic,
+                    entry.text.trim()
+                ));
+            }
+        }
+    }
+
     out.push_str("\n--- ELEMENTY ---\n");
     if elements.is_empty() {
         out.push_str("(žádné prvky – použij souřadnice nebo say)\n");
@@ -332,6 +358,7 @@ mod tests {
             active_app: None,
             app_notes: Vec::new(),
             user_followups: Vec::new(),
+            knowledge: Vec::new(),
         }
     }
 
@@ -487,6 +514,45 @@ mod tests {
         assert!(prompt.contains("Stejný inspect neopakuj"), "{prompt}");
         assert!(prompt.contains("Nepoužívej `press ctrl+a`"), "{prompt}");
         assert!(prompt.contains("Odeslání zprávy/e-mailu vždy ověř z nového snímku"), "{prompt}");
+        // Tool preference: MCP/browser extension/CLI first, GUI click fallback.
+        assert!(
+            prompt.contains("Přednostně používej efektivnější nástroje"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("browser extension/browse výchozí volba"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("automaticky přepni na GUI režim"), "{prompt}");
+        assert!(prompt.contains("remember \"téma\" \"text\""), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_includes_persistent_knowledge_section_with_ids_and_topics() {
+        let mut req = request("Odpověz Jakubovi");
+        let without = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(!without.contains("--- PAMĚŤ / KONTEXT ---"), "{without}");
+
+        req.knowledge = vec![
+            pilot_core::KnowledgeEntry {
+                id: 3,
+                topic: "Messenger".into(),
+                text: "Používej existující tab facebook.com/messages, ne nový messenger.com.".into(),
+            },
+            pilot_core::KnowledgeEntry {
+                id: 7,
+                topic: String::new(),
+                text: "Uživatel se jmenuje Erik Ibolya.".into(),
+            },
+        ];
+        let with = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(with.contains("--- PAMĚŤ / KONTEXT ---"), "{with}");
+        assert!(
+            with.contains("- #3 [Messenger] Používej existující tab facebook.com/messages"),
+            "{with}"
+        );
+        assert!(with.contains("- #7 Uživatel se jmenuje Erik Ibolya."), "{with}");
+        assert!(with.contains("forget ID"), "{with}");
     }
 
     #[test]

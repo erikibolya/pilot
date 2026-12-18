@@ -332,6 +332,7 @@ async fn start_embedded_brain(
         opencode_url,
         opencode_password_file: password_file,
         debug_trace: config.debug.enabled,
+        knowledge_path: Some(pilot_brain::knowledge::default_knowledge_path()),
     };
     // Optional base URLs from Settings override the environment, with the
     // same backup/restore behaviour as API keys.
@@ -2334,6 +2335,9 @@ async fn voice_loop(app: AppHandle) {
         transition(&app, STATUS_THINKING, format!("TY: {text}"));
         if config.appearance.listening_animation {
             if let Some(overlay) = &listening_overlay {
+                // Do not leave the recognized instruction caption above the
+                // pill while the task runs; follow-ups will show their own text.
+                overlay.set_partial("");
                 overlay.show_thinking();
             }
         }

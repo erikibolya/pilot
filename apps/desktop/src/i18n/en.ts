@@ -15,6 +15,7 @@ export const en = {
     general: "General",
     voice: "Voice",
     brain: "Brain & Integrations",
+    memory: "Memory & Knowledge",
     mcp: "MCP & Tools",
     autonomy: "Autonomy & Safety",
     appearance: "Appearance",
@@ -33,6 +34,10 @@ export const en = {
     brain: {
       title: "Brain & Integrations",
       subtitle: "Choose the model provider that plans and carries out your tasks.",
+    },
+    memory: {
+      title: "Memory & Knowledge",
+      subtitle: "Review what Pilot has learned about you, this computer and your apps.",
     },
     mcp: {
       title: "MCP & Tools",
@@ -828,6 +833,36 @@ export const en = {
       copyError: "Couldn't copy the report.",
       reportError: "Couldn't build the report.",
       emptyReport: "No report yet. Select a trace and build the report.",
+    },
+  },
+  memory: {
+    about: {
+      title: "How Pilot remembers",
+      description: "Pilot keeps durable notes across tasks and restarts so it does not have to rediscover how your apps and computer work.",
+      notice:
+        "Pilot can save facts itself with the remember command and delete them with forget. Entries are stored locally in knowledge.json and included in every task prompt. Do not store passwords, PINs or payment details here — Pilot is instructed never to save secrets, but you can remove anything at any time.",
+    },
+    entries: {
+      title: "Saved knowledge",
+      description: "Facts and app workflows Pilot can reuse in future tasks.",
+      count: "{count} entries",
+      refresh: "Refresh",
+      clearAll: "Clear all",
+      loading: "Loading knowledge…",
+      loadError: "Couldn't load knowledge",
+      empty: "Nothing saved yet. Pilot adds entries automatically when it learns something useful (or you can add one below).",
+      noTopic: "general",
+      remove: "Forget entry #{id}",
+    },
+    form: {
+      title: "Add knowledge manually",
+      description: "Teach Pilot a durable fact or a workflow hint, for example which browser tab to use for Messenger.",
+      topicLabel: "Topic (optional)",
+      topicPlaceholder: "e.g. Messenger",
+      textLabel: "Knowledge",
+      textPlaceholder: "e.g. Use the existing facebook.com/messages tab; messenger.com asks for a PIN.",
+      add: "Remember",
+      invalid: "Enter the knowledge text first.",
     },
   },
   about: {

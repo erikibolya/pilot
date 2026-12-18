@@ -25,6 +25,7 @@ use pilot_protocol::{
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
+use crate::knowledge::KnowledgeStore;
 use crate::providers::{hosted_services, PlanBackend};
 use crate::{BrainConfig, BrainError, BrainHandle, BRAIN_VERSION};
 
@@ -35,11 +36,13 @@ struct AppState {
     backend: Arc<dyn PlanBackend>,
     hosted: Arc<Vec<String>>,
     sessions: Arc<AtomicU64>,
+    knowledge: Arc<Mutex<KnowledgeStore>>,
 }
 
-/// Multi-turn observe/replan bounds. Opening an app, letting it load,
-/// clicking and verifying easily needs 4-5 turns, so allow up to 8.
-const MAX_PLANNER_TURNS: usize = 8;
+/// Multi-turn observe/replan bound. Long real tasks (opening apps, navigating
+/// browser UI, reading/verifying several steps) can easily take dozens of
+/// observe → replan turns, so allow a generous budget of 100.
+const MAX_PLANNER_TURNS: usize = 100;
 /// How long one planner turn waits for all dispatched command results.
 const COMMAND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for fresh frames/elements after the last command result.
@@ -149,6 +152,7 @@ struct TaskContext {
     secure_focus: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<FrameImage>>>,
     signals: LiveSignals,
+    knowledge: Arc<Mutex<KnowledgeStore>>,
     debug_trace: bool,
 }
 
@@ -229,12 +233,16 @@ pub(crate) async fn start(
         BrainError::msg(format!("Nepodařilo se zjistit adresu serveru: {error}"))
     })?;
     let hosted = hosted_services(&provider);
+    let knowledge = Arc::new(Mutex::new(KnowledgeStore::open(
+        config.knowledge_path.clone(),
+    )));
     let state = AppState {
         config: Arc::new(config),
         provider: Arc::new(provider.clone()),
         backend,
         hosted: Arc::new(hosted),
         sessions: Arc::new(AtomicU64::new(0)),
+        knowledge,
     };
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let app = router(state);
@@ -726,6 +734,7 @@ async fn handle_client_message(
                 active_app: meta.active_app.clone(),
                 app_notes: meta.app_notes.clone(),
                 user_followups: Vec::new(),
+                knowledge: Vec::new(),
             };
             signals.clear_followups().await;
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -745,6 +754,7 @@ async fn handle_client_message(
                 secure_focus: secure_focus.clone(),
                 frames: frames.clone(),
                 signals: signals.clone(),
+                knowledge: state.knowledge.clone(),
                 debug_trace: state.config.debug_trace,
             };
             let handle = tokio::spawn(run_task(context, cancel_rx, request, instant));
@@ -974,6 +984,11 @@ async fn run_task(
             turn_request.previous_outcomes = previous_outcomes.clone();
             turn_request.user_followups = user_followups.clone();
             turn_request.history = context.history.lock().await.clone();
+            {
+                let mut knowledge = context.knowledge.lock().await;
+                knowledge.refresh();
+                turn_request.knowledge = knowledge.entries().to_vec();
+            }
             let tasks_summary = {
                 let store = context.tasks.lock().await;
                 render_tasks(&store)
@@ -1558,6 +1573,46 @@ async fn handle_command(
             context.log("info", format!("Poznámka: {text}"));
             return EventFlow::Continue;
         }
+        Command::Remember { topic, text } => {
+            let mut store = context.knowledge.lock().await;
+            store.refresh();
+            let result = store.remember(&topic, &text);
+            drop(store);
+            match result {
+                Ok(entry) => {
+                    if entry.topic.is_empty() {
+                        context.log(
+                            "info",
+                            format!("Zapamatováno #{}: {}", entry.id, entry.text),
+                        );
+                    } else {
+                        context.log(
+                            "info",
+                            format!(
+                                "Zapamatováno #{} [{}]: {}",
+                                entry.id, entry.topic, entry.text
+                            ),
+                        );
+                    }
+                }
+                Err(error) => context.log("warn", format!("Znalost nelze uložit: {error}")),
+            }
+            return EventFlow::Continue;
+        }
+        Command::Forget { id } => {
+            let mut store = context.knowledge.lock().await;
+            store.refresh();
+            let result = store.forget(id);
+            drop(store);
+            match result {
+                Ok(entry) => context.log(
+                    "info",
+                    format!("Zapomenuto #{}: {}", entry.id, entry.text),
+                ),
+                Err(error) => context.log("warn", error),
+            }
+            return EventFlow::Continue;
+        }
         _ => {}
     }
 
@@ -1753,6 +1808,7 @@ mod tests {
                 std::process::id()
             )),
             debug_trace: false,
+            knowledge_path: None,
         };
         let counting = Arc::new(CountingBackend::default());
         let backend: Arc<dyn PlanBackend> = counting.clone();
@@ -2552,6 +2608,105 @@ mod tests {
 
         drop(ws);
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn remember_persists_knowledge_for_later_tasks_and_forget_removes_it() {
+        let knowledge_path = std::env::temp_dir().join(format!(
+            "pilot-brain-knowledge-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&knowledge_path);
+        let backend = Arc::new(ScriptedBackend::new(&[
+            "remember \"Messenger\" \"Používej existující tab facebook.com/messages\"\ndone \"Uloženo\"\n",
+            "done \"Pokračuji\"\n",
+            "forget 1\ndone \"Zapomenuto\"\n",
+        ]));
+        let dyn_backend: Arc<dyn PlanBackend> = backend.clone();
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:scripted".to_string(),
+            knowledge_path: Some(knowledge_path.clone()),
+            ..Default::default()
+        };
+        let mut handle = start(config, "test:scripted".to_string(), dyn_backend)
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode: Mode::Drive,
+                private_app: None,
+                language: Some("cs".to_string()),
+                autonomy: None,
+                app_notes: Vec::new(),
+                active_app: None,
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Zapamatuj si, jak používat Messenger.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Uloženo");
+        let stored = KnowledgeStore::load_strict(&knowledge_path).expect("knowledge file saved");
+        assert_eq!(stored.entries().len(), 1);
+        assert_eq!(stored.entries()[0].id, 1);
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Odpověz Jakubovi.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Pokračuji");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2, "remember is handled in the brain, not dispatched");
+        assert_eq!(calls[1].request.knowledge.len(), 1);
+        assert_eq!(calls[1].request.knowledge[0].topic, "Messenger");
+        assert!(calls[1].request.knowledge[0]
+            .text
+            .contains("facebook.com/messages"));
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Zapomeň to.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Zapomenuto");
+        let cleared = KnowledgeStore::load_strict(&knowledge_path).expect("knowledge file readable");
+        assert!(cleared.entries().is_empty());
+
+        drop(ws);
+        handle.shutdown();
+        let _ = std::fs::remove_file(&knowledge_path);
     }
 
     #[tokio::test]

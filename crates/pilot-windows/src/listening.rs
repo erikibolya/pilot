@@ -424,6 +424,35 @@ pub(crate) fn hit_listening_control(
         .map(|(control, _)| control)
 }
 
+/// Whether the listening overlay must be click-through (`WS_EX_TRANSPARENT`)
+/// at this moment. Everything except the visible control buttons is
+/// click-through, so the pill, caption and transparent margins never block
+/// clicks aimed at an application underneath. During editor drag mode or while
+/// a control button is pressed the whole window stays interactive.
+#[allow(dead_code)]
+pub(crate) fn listening_wants_click_through(
+    visible: bool,
+    editor: bool,
+    pressed: bool,
+    cursor_screen: Option<(i32, i32)>,
+    layout: &ListeningLayout,
+    scale: f32,
+    mode: ListeningMode,
+) -> bool {
+    if !visible {
+        return true;
+    }
+    if editor || pressed {
+        return false;
+    }
+    let Some((screen_x, screen_y)) = cursor_screen else {
+        return true;
+    };
+    let lx = screen_x - layout.window_x;
+    let ly = screen_y - layout.window_y;
+    hit_listening_control(layout, scale, mode, lx, ly).is_none()
+}
+
 #[cfg(all(windows, not(test)))]
 mod win;
 #[cfg(all(windows, not(test)))]
@@ -732,6 +761,97 @@ mod tests {
             ListeningAction::TogglePause
         );
         assert_eq!(ListeningControl::Stop.action(), ListeningAction::Stop);
+    }
+
+    #[test]
+    fn overlay_is_click_through_except_over_visible_control_buttons() {
+        let layout = listening_layout((0, 0, 1920, 1040), 1.0);
+        let mode = ListeningMode::Listening;
+        let controls = listening_controls(&layout, 1.0, mode);
+        let screen = |lx: i32, ly: i32| Some((layout.window_x + lx, layout.window_y + ly));
+        // Pill body, waveform/text area, caption area and outside are click-through.
+        for local in [
+            (layout.pill_left + 120, layout.pill_top + layout.pill_height / 2),
+            (layout.pill_left + layout.pill_width / 2, 20),
+            (layout.window_width - 2, layout.window_height - 2),
+            (-50, -50),
+        ] {
+            assert!(
+                listening_wants_click_through(
+                    true,
+                    false,
+                    false,
+                    screen(local.0, local.1),
+                    &layout,
+                    1.0,
+                    mode
+                ),
+                "point {local:?} must be click-through"
+            );
+        }
+        // Every visible control button is interactive.
+        for (control, rect) in &controls {
+            assert!(
+                !listening_wants_click_through(
+                    true,
+                    false,
+                    false,
+                    screen(rect.left + rect.width() / 2, rect.top + rect.height() / 2),
+                    &layout,
+                    1.0,
+                    mode
+                ),
+                "control {control:?} must accept clicks"
+            );
+        }
+        // Working mode (Thinking) exposes only Mute in the Stop slot: the old
+        // Pause/Stop coordinates are click-through except that slot.
+        let thinking = ListeningMode::Thinking;
+        let thinking_controls = listening_controls(&layout, 1.0, thinking);
+        assert_eq!(thinking_controls.len(), 1);
+        let (mute_control, mute_rect) = thinking_controls[0];
+        assert_eq!(mute_control, ListeningControl::Mute);
+        let toggle = controls[1].1;
+        assert!(listening_wants_click_through(
+            true,
+            false,
+            false,
+            screen(toggle.left + 2, toggle.top + 2),
+            &layout,
+            1.0,
+            thinking
+        ));
+        assert!(!listening_wants_click_through(
+            true,
+            false,
+            false,
+            screen(mute_rect.left + 2, mute_rect.top + 2),
+            &layout,
+            1.0,
+            thinking
+        ));
+        // Hidden overlay, editor mode and held button press keep/interrupt
+        // click-through safely.
+        assert!(listening_wants_click_through(false, false, false, screen(0, 0), &layout, 1.0, mode));
+        assert!(listening_wants_click_through(true, false, false, None, &layout, 1.0, mode));
+        assert!(!listening_wants_click_through(
+            true,
+            true,
+            false,
+            screen(layout.pill_left + 120, layout.pill_top + 10),
+            &layout,
+            1.0,
+            mode
+        ));
+        assert!(!listening_wants_click_through(
+            true,
+            false,
+            true,
+            screen(layout.pill_left + 120, layout.pill_top + 10),
+            &layout,
+            1.0,
+            mode
+        ));
     }
 
     #[test]

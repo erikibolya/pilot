@@ -20,6 +20,7 @@ import {
   type AppearanceConfig,
   type AppInfo,
   type DebugTraceInfo,
+  type KnowledgeEntry,
   type OverlayLayoutConfig,
   type PilotConfig,
   type StatusSnapshot,
@@ -59,6 +60,10 @@ export interface PilotBackend {
   stopSttTest(): Promise<SttTestSnapshot>;
   listMicrophones(): Promise<string[]>;
   getAppInfo(): Promise<AppInfo>;
+  getKnowledge(): Promise<KnowledgeEntry[]>;
+  addKnowledgeEntry(topic: string, text: string): Promise<KnowledgeEntry[]>;
+  deleteKnowledgeEntry(id: number): Promise<KnowledgeEntry[]>;
+  clearKnowledge(): Promise<KnowledgeEntry[]>;
   openConfigFolder(): Promise<void>;
   openUrl(url: string): Promise<void>;
   diagnostics(): Promise<string[]>;
@@ -148,6 +153,22 @@ export class TauriBackend implements PilotBackend {
 
   getAppInfo(): Promise<AppInfo> {
     return invoke<AppInfo>("get_app_info");
+  }
+
+  getKnowledge(): Promise<KnowledgeEntry[]> {
+    return invoke<KnowledgeEntry[]>("get_knowledge");
+  }
+
+  addKnowledgeEntry(topic: string, text: string): Promise<KnowledgeEntry[]> {
+    return invoke<KnowledgeEntry[]>("add_knowledge_entry", { topic, text });
+  }
+
+  deleteKnowledgeEntry(id: number): Promise<KnowledgeEntry[]> {
+    return invoke<KnowledgeEntry[]>("delete_knowledge_entry", { id });
+  }
+
+  clearKnowledge(): Promise<KnowledgeEntry[]> {
+    return invoke<KnowledgeEntry[]>("clear_knowledge");
   }
 
   openConfigFolder(): Promise<void> {
@@ -244,6 +265,7 @@ function delay(ms: number): Promise<void> {
 interface MockPersisted {
   config: PilotConfig;
   secrets: string[];
+  knowledge?: KnowledgeEntry[];
 }
 
 export class MockBackend implements PilotBackend {
@@ -258,6 +280,8 @@ export class MockBackend implements PilotBackend {
   overlayEditor = false;
   previewAppearance: AppearanceConfig | null = null;
   private debugTraces: DebugTraceInfo[] = [];
+  private knowledge: KnowledgeEntry[] = [];
+  private nextKnowledgeId = 1;
   private readonly statusHandlers = new Set<(snapshot: StatusSnapshot) => void>();
   private readonly toggleHandlers = new Set<(payload: ToggleListeningPayload) => void>();
   private readonly checkUpdatesHandlers = new Set<() => void>();
@@ -285,6 +309,8 @@ export class MockBackend implements PilotBackend {
     this.overlayEditor = false;
     this.previewAppearance = null;
     this.debugTraces = [];
+    this.knowledge = [];
+    this.nextKnowledgeId = 1;
   }
 
   private restore(): void {
@@ -296,6 +322,20 @@ export class MockBackend implements PilotBackend {
       for (const key of parsed.secrets ?? []) {
         if (typeof key === "string" && isValidSecretKey(key)) this.secrets.set(key, "");
       }
+      if (Array.isArray(parsed.knowledge)) {
+        this.knowledge = parsed.knowledge
+          .filter(
+            (entry): entry is KnowledgeEntry =>
+              !!entry &&
+              typeof entry === "object" &&
+              typeof entry.id === "number" &&
+              typeof entry.topic === "string" &&
+              typeof entry.text === "string",
+          )
+          .map((entry) => ({ ...entry }));
+        this.nextKnowledgeId =
+          this.knowledge.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
+      }
     } catch {
       this.config = createDefaultConfig();
     }
@@ -306,6 +346,7 @@ export class MockBackend implements PilotBackend {
       const payload: MockPersisted = {
         config: this.config,
         secrets: [...this.secrets.keys()],
+        knowledge: this.knowledge.map((entry) => ({ ...entry })),
       };
       window.localStorage.setItem(MOCK_STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -469,6 +510,42 @@ export class MockBackend implements PilotBackend {
       data_dir: "%LOCALAPPDATA%\\Pilot",
       platform: "Web preview (mock backend)",
     };
+  }
+
+  async getKnowledge(): Promise<KnowledgeEntry[]> {
+    return this.knowledge.map((entry) => ({ ...entry }));
+  }
+
+  async addKnowledgeEntry(topic: string, text: string): Promise<KnowledgeEntry[]> {
+    const cleanText = text.trim();
+    const cleanTopic = topic.trim();
+    if (!cleanText) throw new Error("Knowledge text must not be empty.");
+    const existing = this.knowledge.find(
+      (entry) =>
+        entry.topic.toLowerCase() === cleanTopic.toLowerCase() &&
+        entry.text.toLowerCase() === cleanText.toLowerCase(),
+    );
+    if (!existing) {
+      this.knowledge.push({
+        id: this.nextKnowledgeId++,
+        topic: cleanTopic,
+        text: cleanText,
+      });
+      this.persist();
+    }
+    return this.getKnowledge();
+  }
+
+  async deleteKnowledgeEntry(id: number): Promise<KnowledgeEntry[]> {
+    this.knowledge = this.knowledge.filter((entry) => entry.id !== id);
+    this.persist();
+    return this.getKnowledge();
+  }
+
+  async clearKnowledge(): Promise<KnowledgeEntry[]> {
+    this.knowledge = [];
+    this.persist();
+    return [];
   }
 
   async openConfigFolder(): Promise<void> {
@@ -638,6 +715,10 @@ export const backend: PilotBackend = {
   stopSttTest: () => getBackend().stopSttTest(),
   listMicrophones: () => getBackend().listMicrophones(),
   getAppInfo: () => getBackend().getAppInfo(),
+  getKnowledge: () => getBackend().getKnowledge(),
+  addKnowledgeEntry: (topic, text) => getBackend().addKnowledgeEntry(topic, text),
+  deleteKnowledgeEntry: (id) => getBackend().deleteKnowledgeEntry(id),
+  clearKnowledge: () => getBackend().clearKnowledge(),
   openConfigFolder: () => getBackend().openConfigFolder(),
   openUrl: (url) => getBackend().openUrl(url),
   diagnostics: () => getBackend().diagnostics(),

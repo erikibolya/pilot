@@ -6,6 +6,7 @@
 //!   - `BrainHandle { addr: SocketAddr, provider: String }`, `url()`, `shutdown()`
 //!   - `preflight_provider(spec) -> Result<String, BrainError>`
 
+pub mod knowledge;
 pub mod prompt;
 pub mod providers;
 mod server;
@@ -41,6 +42,9 @@ pub struct BrainConfig {
     /// Emit structured `level="trace"` log messages for Settings → Debug & Logs.
     /// Off by default so normal sessions, UIs and tests see no extra traffic.
     pub debug_trace: bool,
+    /// Persistent knowledge file (`knowledge.json`). `None` keeps knowledge
+    /// in memory only (used by tests and temporary CLI sessions).
+    pub knowledge_path: Option<PathBuf>,
 }
 
 impl Default for BrainConfig {
@@ -54,6 +58,7 @@ impl Default for BrainConfig {
             opencode_url: "http://127.0.0.1:28894".to_string(),
             opencode_password_file: home.join(".config").join("opencode").join("service.json"),
             debug_trace: false,
+            knowledge_path: None,
         }
     }
 }

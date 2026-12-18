@@ -80,6 +80,50 @@ pub(crate) fn apply_autostart(app: &AppHandle, enabled: bool) {
 }
 
 // ---------------------------------------------------------------------------
+// Persistent knowledge / memory
+// ---------------------------------------------------------------------------
+
+fn open_knowledge_store() -> Result<pilot_brain::knowledge::KnowledgeStore, String> {
+    let path = pilot_brain::knowledge::default_knowledge_path();
+    pilot_brain::knowledge::KnowledgeStore::load_strict(&path)
+}
+
+/// Returns all durable knowledge items Pilot has saved.
+#[tauri::command]
+pub fn get_knowledge() -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
+    Ok(open_knowledge_store()?.entries().to_vec())
+}
+
+/// Adds a manual knowledge item from Settings and returns the full list.
+#[tauri::command]
+pub fn add_knowledge_entry(
+    topic: String,
+    text: String,
+) -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
+    let mut store = open_knowledge_store()?;
+    store.remember(&topic, &text)?;
+    Ok(store.entries().to_vec())
+}
+
+/// Removes one knowledge item by ID and returns the remaining list.
+#[tauri::command]
+pub fn delete_knowledge_entry(
+    id: u32,
+) -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
+    let mut store = open_knowledge_store()?;
+    store.forget(id)?;
+    Ok(store.entries().to_vec())
+}
+
+/// Removes all knowledge items and returns the empty list.
+#[tauri::command]
+pub fn clear_knowledge() -> Result<Vec<pilot_brain::knowledge::KnowledgeEntry>, String> {
+    let mut store = open_knowledge_store()?;
+    store.clear()?;
+    Ok(store.entries().to_vec())
+}
+
+// ---------------------------------------------------------------------------
 // Secrets (Windows Credential Manager via pilot-settings)
 // ---------------------------------------------------------------------------
 

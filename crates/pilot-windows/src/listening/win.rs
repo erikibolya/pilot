@@ -37,21 +37,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::{
     frame_phase, hit_listening_control, listening_controls, listening_layout_styled,
-    staggered_phase, truncate_partial, waveform_bar, ListeningAction, ListeningControl,
-    ListeningLayout, ListeningMode, ListeningRect, ListeningState, LISTENING_ACCENT_AMBER,
-    LISTENING_ACCENT_INDIGO, LISTENING_BORDER, LISTENING_MUTED_TEXT, LISTENING_TEXT,
-    LISTENING_TICK_MS,
+    listening_wants_click_through, staggered_phase, truncate_partial, waveform_bar,
+    ListeningAction, ListeningControl, ListeningLayout, ListeningMode, ListeningRect,
+    ListeningState, LISTENING_ACCENT_AMBER, LISTENING_ACCENT_INDIGO, LISTENING_BORDER,
+    LISTENING_MUTED_TEXT, LISTENING_TEXT, LISTENING_TICK_MS,
 };
 use crate::display::{cursor_screen_pos, monitor_at_cursor_or_primary};
 use crate::helpers::{scale_px, to_wide_nul};
@@ -123,6 +123,8 @@ struct ListeningUi {
     style: OverlayStyle,
     editor: Option<OverlayDragSender>,
     drag: Option<DragState>,
+    /// Current WS_EX_TRANSPARENT state; true everywhere except over buttons.
+    click_through: bool,
 }
 
 /// A handle to the listening overlay thread.
@@ -299,6 +301,7 @@ fn listening_thread(
         style: default_listening_style(),
         editor: None,
         drag: None,
+        click_through: true,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -355,9 +358,15 @@ unsafe fn create_window() -> Result<HWND, String> {
             ));
         }
     }
-    // Deliberately NOT WS_EX_TRANSPARENT: `WM_NCHITTEST` decides per pixel
-    // whether the control buttons receive the mouse or clicks fall through.
-    let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    // Starts fully click-through (WS_EX_TRANSPARENT). The UI timer removes the
+    // flag only while the cursor is over a visible control button, so opaque
+    // pill/caption pixels never swallow clicks aimed at apps underneath
+    // (WM_NCHITTEST returning HTTRANSPARENT is not reliable across processes).
+    let ex_style = WS_EX_LAYERED
+        | WS_EX_TOPMOST
+        | WS_EX_TOOLWINDOW
+        | WS_EX_NOACTIVATE
+        | WS_EX_TRANSPARENT;
     let hwnd = CreateWindowExW(
         ex_style,
         class.as_ptr(),
@@ -410,6 +419,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == TIMER_TICK => {
             if !state.is_null() && (*state).visible {
+                (*state).poll_pointer();
                 (*state).render_frame();
             }
             0
@@ -584,9 +594,73 @@ impl ListeningUi {
             if self.pressed.take().is_some() {
                 self.release_capture();
             }
-            if self.visible {
-                self.render_frame();
-            }
+        }
+        if self.visible {
+            self.poll_pointer();
+            self.render_frame();
+        }
+    }
+
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn set_click_through(&mut self, click_through: bool) {
+        if self.click_through == click_through {
+            return;
+        }
+        let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT as isize;
+        let has_flag = (ex & flag) != 0;
+        if has_flag != click_through {
+            let new_ex = if click_through { ex | flag } else { ex & !flag };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.click_through = click_through;
+    }
+
+    /// Poll the cursor position (mouse messages do not arrive while the window
+    /// is WS_EX_TRANSPARENT) and toggle click-through: only visible control
+    /// buttons accept the mouse; the pill body, caption and margins stay
+    /// transparent to clicks for user apps underneath.
+    // SAFETY: `self.hwnd` is a live window owned by the current thread.
+    unsafe fn poll_pointer(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let cursor = cursor_screen_pos();
+        let click_through = listening_wants_click_through(
+            self.visible,
+            self.editor.is_some(),
+            self.pressed.is_some(),
+            cursor,
+            &self.layout,
+            self.scale,
+            self.mode,
+        );
+        self.set_click_through(click_through);
+        if self.editor.is_some() {
+            return;
+        }
+        if self.pressed.is_some() {
+            return;
+        }
+        let hit = if click_through {
+            None
+        } else {
+            cursor.and_then(|(sx, sy)| {
+                self.hit_test(sx - self.layout.window_x, sy - self.layout.window_y)
+            })
+        };
+        if self.hover != hit {
+            self.hover = hit;
+            self.tracking_leave = false;
         }
     }
 
@@ -666,9 +740,9 @@ impl ListeningUi {
             );
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             SetTimer(self.hwnd, TIMER_TICK, LISTENING_TICK_MS, None);
-        } else {
-            self.render_frame();
         }
+        self.poll_pointer();
+        self.render_frame();
     }
 
     fn set_partial_now(&mut self, text: &str) {
@@ -709,6 +783,7 @@ impl ListeningUi {
             self.visible = false;
             ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.set_click_through(true);
         self.partial.clear();
         self.caption = None;
         self.caption_dirty = false;

@@ -66,6 +66,16 @@ fn clean_line(raw: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- planner
 
+/// One durable knowledge/memory item learned across sessions (user facts,
+/// computer details, app workflows). Stored in `knowledge.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KnowledgeEntry {
+    pub id: u32,
+    #[serde(default)]
+    pub topic: String,
+    pub text: String,
+}
+
 /// What the planner is asked to do.
 #[derive(Debug, Clone)]
 pub struct PlanRequest {
@@ -88,6 +98,8 @@ pub struct PlanRequest {
     /// The planner decides whether each is extra information for the task or
     /// an instruction to interrupt it and do something else.
     pub user_followups: Vec<String>,
+    /// Durable knowledge saved by the user or by Pilot in earlier tasks.
+    pub knowledge: Vec<KnowledgeEntry>,
 }
 
 #[derive(Debug, Clone, Error)]

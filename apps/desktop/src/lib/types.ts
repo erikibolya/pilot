@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.10";
+export const APP_VERSION = "0.2.11";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -245,6 +245,13 @@ export interface AppInfo {
   config_path: string;
   data_dir: string;
   platform: string;
+}
+
+/** One durable knowledge item saved by Pilot (`remember`) or the user. */
+export interface KnowledgeEntry {
+  id: number;
+  topic: string;
+  text: string;
 }
 
 /** Secret store keys used by the Settings UI. */

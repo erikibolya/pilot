@@ -11,6 +11,7 @@
 //! hold mouse [button]     release mouse [button]
 //! inspect X Y W H         say "short reply"                     done "summary"
 //! task add "..." | task activate ID | task done ID | note "..."
+//! remember ["topic"] "text"      forget ID
 //! open "..."              point X Y ["label"] | point #N ["label"]
 //! point "described target"   (pointer lane, phase 2)
 //! circle X Y R            arrow X1 Y1 X2 Y2    highlight X Y W H    clear
@@ -139,6 +140,16 @@ pub enum Command {
     Note {
         text: String,
     },
+    /// Save a durable knowledge item ("topic" + text, or empty topic) into
+    /// Pilot's persistent memory.
+    Remember {
+        topic: String,
+        text: String,
+    },
+    /// Remove a durable knowledge item by its numeric ID.
+    Forget {
+        id: u32,
+    },
     Point {
         target: PointTarget,
         label: Option<String>,
@@ -203,7 +214,9 @@ impl Command {
             | Command::TaskAdd { .. }
             | Command::TaskActivate { .. }
             | Command::TaskDone { .. }
-            | Command::Note { .. } => CommandKind::Control,
+            | Command::Note { .. }
+            | Command::Remember { .. }
+            | Command::Forget { .. } => CommandKind::Control,
         }
     }
 
@@ -436,6 +449,40 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
             let text = p.quoted()?;
             p.finish()?;
             Ok(Command::Note { text })
+        }
+        "remember" => {
+            let first = p.quoted()?;
+            if p.at_end() {
+                p.finish()?;
+                if first.trim().is_empty() {
+                    return Err(LineError::Invalid("remember potřebuje text".into()));
+                }
+                Ok(Command::Remember {
+                    topic: String::new(),
+                    text: first,
+                })
+            } else {
+                let text = p.quoted()?;
+                p.finish()?;
+                if text.trim().is_empty() {
+                    return Err(LineError::Invalid("remember potřebuje text".into()));
+                }
+                Ok(Command::Remember {
+                    topic: first.trim().to_string(),
+                    text,
+                })
+            }
+        }
+        "forget" => {
+            let word = p.word("ID")?;
+            p.finish()?;
+            let id: u32 = word
+                .parse()
+                .map_err(|_| LineError::ExpectedNumber(word.to_string()))?;
+            if id == 0 {
+                return Err(LineError::Invalid("ID znalosti musí být kladné".into()));
+            }
+            Ok(Command::Forget { id })
         }
         "task" => {
             let action = p.word("add|activate|done")?;
@@ -688,6 +735,14 @@ impl fmt::Display for Command {
             Command::TaskActivate { id } => write!(f, "task activate {id}"),
             Command::TaskDone { id } => write!(f, "task done {id}"),
             Command::Note { text } => write!(f, "note \"{}\"", escape(text)),
+            Command::Remember { topic, text } => {
+                if topic.is_empty() {
+                    write!(f, "remember \"{}\"", escape(text))
+                } else {
+                    write!(f, "remember \"{}\" \"{}\"", escape(topic), escape(text))
+                }
+            }
+            Command::Forget { id } => write!(f, "forget {id}"),
             Command::Point { target, label } => {
                 match target {
                     PointTarget::PointerLane(text) => write!(f, "point \"{}\"", escape(text))?,
@@ -883,6 +938,28 @@ mod tests {
                 text: "bez soli".into()
             }
         );
+        assert_eq!(
+            line("remember \"Messenger\" \"Používej existující tab facebook.com/messages\""),
+            Command::Remember {
+                topic: "Messenger".into(),
+                text: "Používej existující tab facebook.com/messages".into()
+            }
+        );
+        assert_eq!(
+            line("remember \"Uživatel se jmenuje Erik\""),
+            Command::Remember {
+                topic: String::new(),
+                text: "Uživatel se jmenuje Erik".into()
+            }
+        );
+        assert_eq!(line("forget 4"), Command::Forget { id: 4 });
+        assert_eq!(
+            line("remember \"Messenger\" \"Používej existující tab\"").to_string(),
+            "remember \"Messenger\" \"Používej existující tab\""
+        );
+        assert!(parse_line("remember \"\"").is_err());
+        assert!(parse_line("forget 0").is_err());
+        assert!(parse_line("forget abc").is_err());
         assert_eq!(
             line("open \"notepad\""),
             Command::Open {

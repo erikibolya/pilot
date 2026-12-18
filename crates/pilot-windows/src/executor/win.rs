@@ -352,8 +352,10 @@ fn execute_control(command: &Command, raw_line: &str, tag: &str) -> Result<Strin
         Command::TaskAdd { .. }
         | Command::TaskActivate { .. }
         | Command::TaskDone { .. }
-        | Command::Note { .. } => {
-            // Task list state lives in the brain.
+        | Command::Note { .. }
+        | Command::Remember { .. }
+        | Command::Forget { .. } => {
+            // Task list and knowledge state live in the brain.
         }
         _ => {}
     }

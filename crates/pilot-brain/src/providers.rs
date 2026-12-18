@@ -1416,6 +1416,7 @@ mod tests {
             active_app: None,
             app_notes: Vec::new(),
             user_followups: Vec::new(),
+            knowledge: Vec::new(),
         }
     }
 

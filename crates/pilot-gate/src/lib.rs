@@ -788,6 +788,14 @@ pub fn describe(command: &Command, ctx: &GateContext<'_>) -> String {
         Command::TaskActivate { id } => format!("aktivovat úkol {id}"),
         Command::TaskDone { id } => format!("označit úkol {id} jako hotový"),
         Command::Note { text } => format!("poznámka „{}“", truncate(text, 60)),
+        Command::Remember { topic, text } => {
+            if topic.is_empty() {
+                format!("zapamatovat „{}“", truncate(text, 60))
+            } else {
+                format!("zapamatovat [{}] „{}“", truncate(topic, 30), truncate(text, 60))
+            }
+        }
+        Command::Forget { id } => format!("zapomenout znalost #{id}"),
         Command::Point { target, label } => {
             let where_ = match target {
                 PointTarget::Element(index) => format!("na prvek {}", element(*index)),

@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.5";
+export const APP_VERSION = "0.2.6";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 

@@ -315,6 +315,46 @@ fn item_summary_added(item: &TaskItem) -> String {
     format!("Přidán úkol #{}: {}", item.id, item.text)
 }
 
+/// True when a `done` summary clearly promises another step in a future turn
+/// (for example "v dalším kole ověřím…" / "I will verify next turn"). Models
+/// sometimes write this despite the prompt; treating it as final would skip
+/// the remaining work.
+fn done_promises_more(summary: &str) -> bool {
+    let lower = summary.to_lowercase();
+    const CUES: &[&str] = &[
+        "v dalším kole",
+        "v dalsim kole",
+        "dalším kroku",
+        "dalsim kroku",
+        "dále ověř",
+        "dále otevř",
+        "ověřím",
+        "overim",
+        "zkusím",
+        "zkusim",
+        "budu pokračovat",
+        "budu pokracovat",
+        "pokračovat",
+        "pokracovat",
+        "počkám",
+        "pockam",
+        "následně",
+        "nasledne",
+        "next turn",
+        "next step",
+        "in the next",
+        "i will ",
+        "i'll ",
+        "will verify",
+        "will check",
+        "will open",
+        "will click",
+        "let me check",
+        "continuing",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
 /// Turn instant-command lines into a one-chunk plan script closed by `done`.
 fn instant_script(lines: Vec<String>) -> String {
     let mut script = lines.join("\n");
@@ -957,6 +997,15 @@ async fn run_task(
                 }
             };
 
+            let mut turn_outcome = turn_outcome;
+            if matches!(&turn_outcome, TurnOutcome::EndedWithoutDone)
+                && !dispatched.is_empty()
+                && turn_index + 1 >= MAX_PLANNER_TURNS
+            {
+                turn_outcome = TurnOutcome::Done {
+                    summary: TURN_LIMIT_SUMMARY.to_string(),
+                };
+            }
             let outcome_label = match &turn_outcome {
                 TurnOutcome::Done { .. } => "done",
                 TurnOutcome::Failed(_) => "failed",
@@ -981,76 +1030,84 @@ async fn run_task(
                 }),
             );
 
-            match turn_outcome {
-                TurnOutcome::Done { .. }
-                | TurnOutcome::Failed(_)
-                | TurnOutcome::Cancelled => break 'turns turn_outcome,
-                TurnOutcome::EndedWithoutDone => {
-                    if dispatched.is_empty() {
-                        break 'turns TurnOutcome::EndedWithoutDone;
+            // Decide whether to continue with another planner turn. A planner
+            // that ends its stream without `done` wants to observe the result
+            // and replan. A planner that writes `done` together with commands
+            // normally finishes immediately, EXCEPT when its summary promises
+            // more work in a "next turn" (a known model mistake) — then treat it
+            // as provisional, run the commands, and hand the model the fresh
+            // screenshot/outcomes for the real next step.
+            let wait_for_next_turn = match &turn_outcome {
+                TurnOutcome::Done { summary } => {
+                    let promises_more = !dispatched.is_empty()
+                        && turn_source != "instant"
+                        && turn_index + 1 < MAX_PLANNER_TURNS
+                        && done_promises_more(summary);
+                    if promises_more {
+                        context.log(
+                            "info",
+                            "Model ukončil kolo přes done, ale slibuje pokračování – čekám na výsledky a předám nový snímek.",
+                        );
                     }
-                    if turn_index + 1 >= MAX_PLANNER_TURNS {
-                        context.emit(BrainToClient::Speech {
-                            session: context.session.clone(),
-                            text: TURN_LIMIT_SUMMARY.to_string(),
-                            kind: SpeechKind::Done,
-                        });
-                        break 'turns TurnOutcome::Done {
-                            summary: TURN_LIMIT_SUMMARY.to_string(),
-                        };
-                    }
-                    let results = match wait_for_command_results(
-                        &context,
-                        &dispatched,
-                        &mut results_rx,
-                        &mut cancel_rx,
-                    )
-                    .await
-                    {
-                        ResultsWait::Ready(results) => results,
-                        ResultsWait::Cancelled => break 'turns TurnOutcome::Cancelled,
-                        ResultsWait::Timeout => {
-                            context.log(
-                                "warn",
-                                "Nepřišly výsledky příkazů včas – úkol končím.",
-                            );
-                            break 'turns TurnOutcome::EndedWithoutDone;
-                        }
-                    };
-                    for ((id, line), result) in dispatched.iter().zip(results) {
-                        let text = result.1.trim();
-                        let entry = if result.0 {
-                            format!("{id} {line} -> ok: {text}")
-                        } else if text.is_empty() {
-                            format!("{id} {line} -> chyba")
-                        } else {
-                            format!("{id} {line} -> chyba: {text}")
-                        };
-                        previous_outcomes.push(entry);
-                    }
-                    context.trace(
-                        "turn_results",
-                        serde_json::json!({
-                            "turn": turn_index + 1,
-                            "previous_outcomes": &previous_outcomes,
-                            "elements_received": *elements_rx.borrow(),
-                            "elements_baseline": elements_baseline,
-                            "frames_received": *frames_rx.borrow(),
-                            "frames_baseline": frames_baseline,
-                        }),
-                    );
-                    let fresh = wait_for_fresh_ui(
-                        &mut frames_rx,
-                        frames_baseline,
-                        &mut elements_rx,
-                        elements_baseline,
-                        &mut cancel_rx,
-                    )
-                    .await;
-                    if !fresh {
-                        break 'turns TurnOutcome::Cancelled;
-                    }
+                    promises_more
                 }
+                TurnOutcome::EndedWithoutDone => !dispatched.is_empty(),
+                TurnOutcome::Failed(_) | TurnOutcome::Cancelled => false,
+            };
+            if !wait_for_next_turn {
+                break 'turns turn_outcome;
+            }
+
+            let results = match wait_for_command_results(
+                &context,
+                &dispatched,
+                &mut results_rx,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                ResultsWait::Ready(results) => results,
+                ResultsWait::Cancelled => break 'turns TurnOutcome::Cancelled,
+                ResultsWait::Timeout => {
+                    context.log(
+                        "warn",
+                        "Nepřišly výsledky příkazů včas – úkol končím.",
+                    );
+                    break 'turns TurnOutcome::EndedWithoutDone;
+                }
+            };
+            for ((id, line), result) in dispatched.iter().zip(results) {
+                let text = result.1.trim();
+                let entry = if result.0 {
+                    format!("{id} {line} -> ok: {text}")
+                } else if text.is_empty() {
+                    format!("{id} {line} -> chyba")
+                } else {
+                    format!("{id} {line} -> chyba: {text}")
+                };
+                previous_outcomes.push(entry);
+            }
+            context.trace(
+                "turn_results",
+                serde_json::json!({
+                    "turn": turn_index + 1,
+                    "previous_outcomes": &previous_outcomes,
+                    "elements_received": *elements_rx.borrow(),
+                    "elements_baseline": elements_baseline,
+                    "frames_received": *frames_rx.borrow(),
+                    "frames_baseline": frames_baseline,
+                }),
+            );
+            let fresh = wait_for_fresh_ui(
+                &mut frames_rx,
+                frames_baseline,
+                &mut elements_rx,
+                elements_baseline,
+                &mut cancel_rx,
+            )
+            .await;
+            if !fresh {
+                break 'turns TurnOutcome::Cancelled;
             }
         }
         // Unreachable while MAX_PLANNER_TURNS > 0; kept as a safe fallback.
@@ -1065,6 +1122,13 @@ async fn run_task(
                 "task_finish",
                 serde_json::json!({"status": "done", "summary": &summary}),
             );
+            if !summary.is_empty() {
+                context.emit(BrainToClient::Speech {
+                    session: context.session.clone(),
+                    text: summary.clone(),
+                    kind: SpeechKind::Done,
+                });
+            }
             let reply = if summary.is_empty() {
                 last_speech.unwrap_or_default()
             } else {
@@ -1260,13 +1324,9 @@ async fn handle_events(
                 context.log("warn", format!("Nerozumím řádku `{line}`: {message}"));
             }
             TurnEvent::Done { summary } => {
-                if !summary.is_empty() {
-                    context.emit(BrainToClient::Speech {
-                        session: context.session.clone(),
-                        text: summary.clone(),
-                        kind: SpeechKind::Done,
-                    });
-                }
+                // The final Speech(Done) is emitted only once the task really
+                // finishes (see run_task), so a provisional done that promises
+                // another turn does not show a premature final message.
                 return EventFlow::Outcome(TurnOutcome::Done { summary });
             }
             TurnEvent::Command {
@@ -2257,6 +2317,113 @@ mod tests {
             !prompt3.contains("--- POZNÁMKY PRO APLIKACI ---"),
             "{prompt3}"
         );
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn done_with_commands_that_promises_more_continues_with_next_turn() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &[
+                "open \"https://mail.google.com\"\ndone \"Otevírám Gmail, v dalším kole ověřím načtení a otevřu poslední e-mail.\"\n",
+                "click 100 200\ndone \"Otevřel jsem poslední e-mail.\"\n",
+            ],
+            Mode::Drive,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Otevři Gmail a otevři poslední email.".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let commands = wait_for_commands(&mut ws).await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].id, "c1");
+        assert_eq!(commands[0].line, "open \"https://mail.google.com\"");
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::CommandResult {
+                session: session.clone(),
+                task_id: "t1".to_string(),
+                cmd_id: "c1".to_string(),
+                ok: true,
+                outcome: "[drive] open \"https://mail.google.com\"".to_string(),
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![frame(1, 1920, "GMAIL")],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Elements {
+                session: session.clone(),
+                elements: vec![ElementInfo::new(3, "Doručená pošta - Gmail")],
+                secure_focus: false,
+            },
+        )
+        .await;
+
+        // The provisional `done` must NOT have ended the task; the next
+        // planner call receives the outcome and fresh UI and dispatches click.
+        let commands2 = wait_for_commands(&mut ws).await;
+        assert_eq!(commands2.len(), 1);
+        assert_eq!(commands2[0].line, "click 100 200");
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::CommandResult {
+                session: session.clone(),
+                task_id: "t1".to_string(),
+                cmd_id: commands2[0].id.clone(),
+                ok: true,
+                outcome: "[drive] click 100 200".to_string(),
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![frame(1, 1920, "EMAIL")],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Elements {
+                session: session.clone(),
+                elements: vec![ElementInfo::new(1, "E-mail")],
+                secure_focus: false,
+            },
+        )
+        .await;
+
+        assert_eq!(wait_for_done(&mut ws).await, "Otevřel jsem poslední e-mail.");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2, "planner must be asked twice");
+        assert!(calls[1]
+            .request
+            .previous_outcomes
+            .iter()
+            .any(|entry| entry.contains("open \"https://mail.google.com\"")));
+        assert_eq!(calls[1].elements[0].name, "Doručená pošta - Gmail");
 
         drop(ws);
         handle.shutdown();

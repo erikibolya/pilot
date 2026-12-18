@@ -111,6 +111,17 @@ pub trait Presenter: Send {
 /// Answers a confirmation request from the brain.
 pub trait Confirmer: Send + Sync {
     fn confirm(&self, summary: &str, risk: RiskLevel) -> bool;
+
+    /// Async confirmation used by `run_text` so GUI confirmations can wait
+    /// without blocking a runtime worker (and can be cancelled by dropping the
+    /// future). Synchronous implementations get this default automatically.
+    fn confirm_async<'a>(
+        &'a self,
+        summary: &'a str,
+        risk: RiskLevel,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.confirm(summary, risk) })
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -138,6 +149,7 @@ pub struct FakeExecutor {
     /// Raw lines that actually executed (not dry-run / refused).
     pub executed: Vec<String>,
     pub elements: Vec<ElementInfo>,
+    pub secure_focus: bool,
 }
 
 impl FakeExecutor {
@@ -146,11 +158,17 @@ impl FakeExecutor {
             mode,
             executed: Vec::new(),
             elements: Vec::new(),
+            secure_focus: false,
         }
     }
 
     pub fn with_elements(mut self, elements: Vec<ElementInfo>) -> Self {
         self.elements = elements;
+        self
+    }
+
+    pub fn with_secure_focus(mut self, secure: bool) -> Self {
+        self.secure_focus = secure;
         self
     }
 }
@@ -181,6 +199,10 @@ impl Executor for FakeExecutor {
 
     fn snapshot_elements(&mut self) -> Vec<ElementInfo> {
         self.elements.clone()
+    }
+
+    fn secure_focus(&mut self) -> bool {
+        self.secure_focus
     }
 }
 

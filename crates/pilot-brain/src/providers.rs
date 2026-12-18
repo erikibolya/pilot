@@ -354,10 +354,11 @@ pub fn fake_plan(instruction: &str) -> String {
         return "say \"Ahoj! Jsem Pilot.\"\ndone \"\"\n".to_string();
     }
     if lower.contains("scroll") || lower.contains("roluj") {
+        // Positive DY scrolls up, negative DY scrolls down (matches instant.rs).
         let dy = if tokens.contains(&"up") || lower.contains("nahoru") {
-            -3
-        } else {
             3
+        } else {
+            -3
         };
         return format!("scroll 960 540 0 {dy}\ndone \"Posunuto.\"\n");
     }
@@ -1481,10 +1482,10 @@ mod tests {
         assert!(fake_case("hello").await.contains("done \"\""));
         assert!(fake_case("scroll down")
             .await
-            .contains("scroll 960 540 0 3"));
+            .contains("scroll 960 540 0 -3"));
         assert!(fake_case("roluj nahoru")
             .await
-            .contains("scroll 960 540 0 -3"));
+            .contains("scroll 960 540 0 3"));
         assert!(fake_case("klikni na tlačítko")
             .await
             .contains("click 640 360"));

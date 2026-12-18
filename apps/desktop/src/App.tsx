@@ -254,7 +254,10 @@ function SettingsShell({ initialConfig }: { initialConfig: PilotConfig }) {
   }, [applyStatus]);
 
   const toggleListening = useCallback(async () => {
-    const currentlyListening = statusRef.current?.status === "listening";
+    const current = statusRef.current?.status;
+    // Active work states (transcribing/thinking/acting) still have listening
+    // enabled; only idle/error mean Pilot is paused.
+    const currentlyListening = current !== undefined && current !== "idle" && current !== "error";
     setListeningBusy(true);
     setListeningError(null);
     try {

@@ -29,7 +29,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.0").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.1").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -467,7 +467,7 @@ describe("Pilot Settings shell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Download & install" }));
     expect(
       await screen.findByText(
-        "Update installer finished. Pilot will restart when installation completes.",
+        "Update installer started. Pilot may close while updating — open it again from the tray afterwards.",
       ),
     ).toBeInTheDocument();
   });

@@ -12,6 +12,7 @@
 //! - `pilot://toggle-listening` — `{ "enabled": bool }` emitted when listening is toggled
 //! - `pilot://check-updates` — asks the Settings window to run an update check
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -218,6 +219,14 @@ impl AppState {
         status.clone()
     }
 
+    /// Updates the resolved provider spec shown in the status snapshot.
+    pub fn set_provider(&self, provider: &str) -> StatusSnapshot {
+        let mut status = self.status_guard();
+        status.provider = provider.to_string();
+        status.updated_at = now_millis();
+        status.clone()
+    }
+
     /// Updates the last assistant reply without changing the coarse status.
     pub fn set_reply(&self, text: &str) -> StatusSnapshot {
         let mut status = self.status_guard();
@@ -244,6 +253,83 @@ impl AppState {
     pub fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::SeqCst)
     }
+}
+
+/// Local audit log path (next to `config.json`).
+pub fn audit_log_path() -> std::path::PathBuf {
+    let mut path = PilotConfig::config_path();
+    path.set_file_name("audit.log");
+    path
+}
+
+/// Redacts the text of `type "..."` commands so the audit log never stores
+/// dictated secrets or private messages.
+fn redact_audit_entry(entry: &str) -> String {
+    let mut out = entry.to_string();
+    let mut search = 0usize;
+    while let Some(relative) = out[search..].find("type ") {
+        let after = search + relative + 5;
+        let Some(quote_rel) = out[after..].find('"') else {
+            break;
+        };
+        let quote = after + quote_rel;
+        let Some(end_rel) = out[quote + 1..].find('"') else {
+            break;
+        };
+        let end = quote + 1 + end_rel;
+        out.replace_range(quote + 1..end, "***");
+        search = end + 1;
+    }
+    const MAX_ENTRY_CHARS: usize = 400;
+    let mut cleaned: String = out
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    if cleaned.chars().count() > MAX_ENTRY_CHARS {
+        cleaned = cleaned.chars().take(MAX_ENTRY_CHARS).collect();
+        cleaned.push('…');
+    }
+    cleaned
+}
+
+/// Appends one line to the local audit log (best effort, never logs secrets;
+/// typed text is redacted and the file is capped at ~256 KB).
+pub fn append_audit(entry: &str) {
+    let cleaned = redact_audit_entry(entry);
+    let line = format!("{} {}\n", now_millis(), cleaned.trim());
+    let path = audit_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        if metadata.len() > 256 * 1024 {
+            let lines = read_audit_tail(200);
+            let mut rotated = lines.join("\n");
+            rotated.push('\n');
+            let _ = std::fs::write(&path, rotated);
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Returns up to `max_lines` most recent non-empty audit entries (oldest first).
+pub fn read_audit_tail(max_lines: usize) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(audit_log_path()) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].to_vec()
 }
 
 /// Emits `pilot://status` with the given snapshot.
@@ -298,6 +384,19 @@ mod tests {
         let error = state.transition(STATUS_ERROR, "Microphone missing");
         assert_eq!(error.status, STATUS_ERROR);
         assert!(!state.is_listening());
+    }
+
+    #[test]
+    fn transcript_reply_provider_and_generation_helpers() {
+        let (state, _) = AppState::load();
+        let start = state.generation();
+        assert!(state.bump_generation() > start);
+        let snap = state.set_transcript("hello");
+        assert_eq!(snap.last_transcript, "hello");
+        let snap = state.set_reply("world");
+        assert_eq!(snap.last_reply, "world");
+        let snap = state.set_provider("opencode:deepseek/deepseek-flash");
+        assert_eq!(snap.provider, "opencode:deepseek/deepseek-flash");
     }
 
     #[test]

@@ -119,9 +119,11 @@ impl AutonomySettings {
         self.clamped().level != 4
     }
 
-    /// Whether sending (forms/messages) may proceed without confirmation.
+    /// Whether sending (forms/messages) may proceed without confirmation:
+    /// always at Full (4), at Independent (3) only with the explicit opt-in.
     pub fn can_send_without_confirm(&self) -> bool {
-        self.clamped().level >= 3
+        let clamped = self.clamped();
+        clamped.level == 4 || (clamped.level >= 3 && clamped.allow_send_without_confirm)
     }
 
     /// Whether typing passwords is allowed (level >= 3 and explicit opt-in).
@@ -137,6 +139,41 @@ impl AutonomySettings {
     }
 }
 
+/// Bounding rectangle of an accessibility element in screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl ElementRect {
+    pub fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// True when `(px, py)` lies inside a non-empty rectangle.
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        if self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        let px = i64::from(px);
+        let py = i64::from(py);
+        let left = i64::from(self.x);
+        let top = i64::from(self.y);
+        px >= left
+            && px < left + i64::from(self.width)
+            && py >= top
+            && py < top + i64::from(self.height)
+    }
+}
+
 /// One accessibility element the client can act on by number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementInfo {
@@ -147,6 +184,10 @@ pub struct ElementInfo {
     pub role: String,
     #[serde(default)]
     pub is_password: bool,
+    /// Optional bounding rectangle on screen; lets the gate judge raw
+    /// coordinate clicks that land on a risky control.
+    #[serde(default)]
+    pub rect: Option<ElementRect>,
 }
 
 impl ElementInfo {
@@ -156,7 +197,13 @@ impl ElementInfo {
             name: name.into(),
             role: String::new(),
             is_password: false,
+            rect: None,
         }
+    }
+
+    pub fn with_rect(mut self, rect: ElementRect) -> Self {
+        self.rect = Some(rect);
+        self
     }
 }
 
@@ -262,6 +309,9 @@ pub enum ClientToBrain {
     Elements {
         session: String,
         elements: Vec<ElementInfo>,
+        /// True when the focused control is a password field.
+        #[serde(default)]
+        secure_focus: bool,
     },
     /// Screenshot(s) for vision planning; replaces the previous frames.
     Frames {
@@ -472,7 +522,7 @@ mod tests {
             (0u8, false, false, true, false),
             (1, true, true, true, false),
             (2, true, false, true, false),
-            (3, true, false, true, true),
+            (3, true, false, true, false),
             (4, true, false, false, true),
         ];
         for (level, allow_actions, confirm_all, confirm_destructive, send) in expected {
@@ -494,6 +544,15 @@ mod tests {
             );
             assert!(!settings.can_use_passwords(), "level {level}");
             assert!(!settings.can_pay(), "level {level}");
+            let without_flag = AutonomySettings {
+                level,
+                ..Default::default()
+            };
+            assert_eq!(
+                without_flag.can_send_without_confirm(),
+                level == 4,
+                "level {level} without explicit send opt-in"
+            );
         }
 
         for level in 0..=4u8 {
@@ -557,6 +616,60 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn elements_rect_and_secure_focus_default_and_round_trip() {
+        // Older payloads without the new fields still parse.
+        let legacy = serde_json::json!({
+            "type": "elements",
+            "session": "s1",
+            "elements": [{"index": 1, "name": "Send"}]
+        });
+        let parsed: ClientToBrain = serde_json::from_value(legacy).unwrap();
+        match parsed {
+            ClientToBrain::Elements {
+                session,
+                elements,
+                secure_focus,
+            } => {
+                assert_eq!(session, "s1");
+                assert!(!secure_focus);
+                assert_eq!(elements[0].rect, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let element = ElementInfo::new(2, "Send").with_rect(ElementRect::new(10, 20, 100, 40));
+        let msg = ClientToBrain::Elements {
+            session: "s1".into(),
+            elements: vec![element.clone()],
+            secure_focus: true,
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["secure_focus"], true);
+        assert_eq!(json["elements"][0]["rect"]["x"], 10);
+        assert_eq!(json["elements"][0]["rect"]["width"], 100);
+        let back: ClientToBrain = serde_json::from_value(json).unwrap();
+        match back {
+            ClientToBrain::Elements {
+                elements,
+                secure_focus,
+                ..
+            } => {
+                assert!(secure_focus);
+                assert_eq!(elements, vec![element]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let rect = ElementRect::new(10, 20, 100, 40);
+        assert!(rect.contains(10, 20));
+        assert!(rect.contains(109, 59));
+        assert!(!rect.contains(110, 20));
+        assert!(!rect.contains(10, 60));
+        assert!(!ElementRect::new(10, 20, 0, 40).contains(10, 20));
+        assert!(!ElementRect::new(10, 20, -5, 40).contains(10, 20));
     }
 
     #[test]

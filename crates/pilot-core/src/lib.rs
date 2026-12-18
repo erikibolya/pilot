@@ -279,6 +279,7 @@ pub struct TurnProcessor {
     policy: GatePolicy,
     elements: Vec<ElementInfo>,
     secure_focus: bool,
+    typed_in_turn: bool,
     assembler: StreamAssembler,
     next_cmd: u32,
     done: bool,
@@ -292,6 +293,7 @@ impl TurnProcessor {
             policy: GatePolicy::default(),
             elements,
             secure_focus: false,
+            typed_in_turn: false,
             assembler: StreamAssembler::new(),
             next_cmd: 0,
             done: false,
@@ -376,8 +378,12 @@ impl TurnProcessor {
             _ => {
                 let ctx = GateContext::new(self.mode)
                     .with_elements(&self.elements)
-                    .secure_focus(self.secure_focus);
+                    .secure_focus(self.secure_focus)
+                    .typed_in_turn(self.typed_in_turn);
                 let decision = evaluate_with_policy(&command, &ctx, &self.policy);
+                if matches!(command, Command::Type { .. }) {
+                    self.typed_in_turn = true;
+                }
                 self.next_cmd += 1;
                 self.pending.push_back(TurnEvent::Command {
                     id: format!("c{}", self.next_cmd),
@@ -603,6 +609,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn decision_of(events: &[TurnEvent], index: usize) -> &GateDecision {
+        match &events[index] {
+            TurnEvent::Command { decision, .. } => decision,
+            other => panic!("expected command event, got {other:?}"),
+        }
+    }
+
+    fn processor(level: u8) -> TurnProcessor {
+        TurnProcessor::new(Mode::Drive, vec![]).with_autonomy(Some(AutonomySettings {
+            level,
+            allow_send_without_confirm: level >= 3,
+            ..AutonomySettings::default()
+        }))
+    }
+
+    #[test]
+    fn enter_after_typed_text_asks_at_cautious_and_allows_at_independent() {
+        let mut cautious = processor(2);
+        let events = cautious.push_chunk("type \"ahoj\"\npress enter\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(decision_of(&events, 0), &GateDecision::Allow);
+        match decision_of(&events, 1) {
+            GateDecision::Confirm {
+                reason, risk, summary
+            } => {
+                assert_eq!(*reason, "send_typed_text");
+                assert_eq!(*risk, RiskLevel::High);
+                assert!(summary.contains("Odeslat napsaný text"), "{summary}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let mut independent = processor(3);
+        let events = independent.push_chunk("type \"ahoj\"\npress enter\n");
+        assert_eq!(decision_of(&events, 1), &GateDecision::Allow);
+
+        // Enter alone stays harmless at level 2.
+        let mut alone = processor(2);
+        let events = alone.push_chunk("press enter\n");
+        assert_eq!(decision_of(&events, 0), &GateDecision::Allow);
+
+        // Newline/tab typing itself is a send-class risk below level 3.
+        let mut newline = processor(2);
+        let events = newline.push_chunk("type \"a\\nb\"\n");
+        match decision_of(&events, 0) {
+            GateDecision::Confirm { reason, risk, .. } => {
+                assert_eq!(*reason, "type_newline");
+                assert_eq!(*risk, RiskLevel::High);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let mut newline3 = processor(3);
+        let events = newline3.push_chunk("type \"a\\nb\"\n");
+        assert_eq!(decision_of(&events, 0), &GateDecision::Allow);
     }
 
     #[test]

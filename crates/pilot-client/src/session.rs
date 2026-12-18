@@ -186,13 +186,16 @@ pub async fn run_text(
         .await?;
     }
 
-    // 4. Always send the (possibly empty) element table, then the user text.
+    // 4. Always send the (possibly empty) element table and secure-focus flag,
+    // then the user text.
     let elements = executor.snapshot_elements();
+    let secure_focus = executor.secure_focus();
     send_msg(
         &mut socket,
         &ClientToBrain::Elements {
             session: session.clone(),
             elements,
+            secure_focus,
         },
     )
     .await?;
@@ -250,7 +253,7 @@ pub async fn run_text(
                 risk,
                 ..
             } => {
-                let approved = confirmer.confirm(&summary, risk);
+                let approved = confirmer.confirm_async(&summary, risk).await;
                 send_msg(
                     &mut socket,
                     &ClientToBrain::ConfirmationReply {
@@ -478,11 +481,16 @@ mod tests {
             send_session_created(&mut ws, Some("fake:demo"), &["OpenCode", "DeepSeek"]).await;
 
             match recv_client(&mut ws).await {
-                ClientToBrain::Elements { session, elements } => {
+                ClientToBrain::Elements {
+                    session,
+                    elements,
+                    secure_focus,
+                } => {
                     assert_eq!(session, "s1");
                     assert_eq!(elements.len(), 1);
                     assert_eq!(elements[0].index, 1);
                     assert_eq!(elements[0].name, "Save");
+                    assert!(!secure_focus);
                 }
                 other => panic!("expected Elements, got {other:?}"),
             }
@@ -1313,6 +1321,60 @@ mod tests {
         // Test frames are pre-built; they must not log a real capture.
         assert!(!presenter.has_log("info", "Snímek obrazovky:"));
 
+        mock.finish().await;
+    }
+
+    #[tokio::test]
+    async fn secure_focus_flag_is_sent_with_elements() {
+        let mock = MockBrain::start(|mut ws| async move {
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::SessionCreate(_)
+            ));
+            send_session_created(&mut ws, Some("fake:demo"), &[]).await;
+            match recv_client(&mut ws).await {
+                ClientToBrain::Elements {
+                    session,
+                    elements,
+                    secure_focus,
+                } => {
+                    assert_eq!(session, "s1");
+                    assert!(elements.is_empty());
+                    assert!(secure_focus, "executor secure_focus must reach the brain");
+                }
+                other => panic!("expected Elements, got {other:?}"),
+            }
+            assert!(matches!(
+                recv_client(&mut ws).await,
+                ClientToBrain::UserText { .. }
+            ));
+            send_brain(
+                &mut ws,
+                BrainToClient::TaskUpdate {
+                    session: "s1".into(),
+                    task_id: "t1".into(),
+                    status: TaskStatus::Done,
+                    summary: "Hotovo".into(),
+                },
+            )
+            .await;
+        })
+        .await;
+
+        let cfg = ClientConfig::new(&mock.url, Platform::Windows, Mode::Drive);
+        let mut executor = FakeExecutor::new(Mode::Drive).with_secure_focus(true);
+        let mut presenter = Recorder::default();
+
+        let outcome = run_with_limit(
+            &cfg,
+            "tajne",
+            &mut executor,
+            &mut presenter,
+            &DenyConfirmer,
+        )
+        .await
+        .expect("run_text failed");
+        assert_eq!(outcome.status, TaskStatus::Done);
         mock.finish().await;
     }
 

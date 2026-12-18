@@ -37,6 +37,38 @@ jobs:
           path: target/release/pilot.exe
           retention-days: 7
 
+  test-desktop:
+    name: Test desktop app (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Frontend typecheck, tests and build
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Tauri shell tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
+
   check-linux:
     name: Check (Linux)
     runs-on: ubuntu-latest

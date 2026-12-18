@@ -94,6 +94,9 @@ export function AutonomyPage({ config, update }: PageProps) {
         draft.autonomy.allow_passwords = false;
         draft.autonomy.allow_send_without_confirm = false;
       }
+      if (next >= 4) {
+        draft.autonomy.allow_send_without_confirm = true;
+      }
       if (next < 4) {
         draft.autonomy.allow_payments = false;
       }

@@ -36,6 +36,9 @@ _PROTOCOL_OUT = sys.stdout
 sys.stdout = sys.stderr
 
 
+_DLL_DIR_HANDLES: list = []
+
+
 def enable_cuda_dlls() -> None:
     """Zpřístupní cuBLAS/cuDNN z pip balíčků (Windows je sám nenajde)."""
     try:
@@ -52,7 +55,9 @@ def enable_cuda_dlls() -> None:
         ):
             if candidate.exists():
                 try:
-                    os.add_dll_directory(str(candidate))
+                    # Keep the cookie alive for the process lifetime; otherwise
+                    # CPython closes the DLL directory again immediately.
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(candidate)))
                 except Exception:
                     pass
                 found.append(str(candidate))
@@ -72,7 +77,9 @@ def read_wav(path: str):
     if samples.size == 0:
         return samples, rate
     peak = float(np.abs(samples).max())
-    if peak > 1e-6:
+    # Normalise quiet speech, but never amplify near-silent background noise
+    # (that makes Whisper hallucinate).
+    if 1e-3 < peak < 0.9:
         samples = samples * (0.9 / peak)
     return samples.astype(np.float32), rate
 
@@ -90,6 +97,12 @@ def load_model(model_name: str, device: str):
             model = WhisperModel(model_name, device="cuda", compute_type="float16")
             return model, "cuda"
         except Exception as exc:
+            if requested == "cuda":
+                # Explicit CUDA request: fail fast so the Rust side can switch
+                # to its local-cpu engine without loading the model twice.
+                raise RuntimeError(
+                    f"CUDA vyžadováno, ale faster-whisper na GPU nelze načíst: {exc}"
+                ) from exc
             print(f"GPU nedostupná ({exc}); zkouším CPU", file=sys.stderr)
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
     return model, "cpu"

@@ -57,6 +57,10 @@ jobs:
           Write-Host "Version: $v"
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace --no-fail-fast
+
       - name: Build release binary
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1

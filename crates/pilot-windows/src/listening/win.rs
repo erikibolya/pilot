@@ -1,37 +1,53 @@
 //! Windows implementation of the listening / voice assistant overlay.
 //!
-//! A dedicated UI thread owns one hidden, top-most, click-through,
-//! non-activating layered popup (`WS_POPUP` + `WS_EX_LAYERED | WS_EX_TOPMOST |
-//! WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`). Every animation
-//! frame is rasterised in software into a premultiplied BGRA DIB and presented
-//! with `UpdateLayeredWindow(ULW_ALPHA)`; a 33 ms `SetTimer` drives the
-//! animations while the overlay is visible.
+//! A dedicated UI thread owns one hidden, top-most, non-activating layered
+//! popup (`WS_POPUP` + `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+//! WS_EX_NOACTIVATE`, deliberately *without* `WS_EX_TRANSPARENT`). The pill
+//! stays click-through everywhere except its two round control buttons
+//! (Pause/Play and Stop) in the listening and paused modes: `WM_NCHITTEST`
+//! returns `HTCLIENT` only when the cursor is over a visible button and
+//! `HTTRANSPARENT` everywhere else, and `WM_MOUSEACTIVATE -> MA_NOACTIVATE`
+//! keeps focus on the user's application. Every animation frame is rasterised
+//! in software into a premultiplied BGRA DIB and presented with
+//! `UpdateLayeredWindow(ULW_ALPHA)`; a 33 ms `SetTimer` drives the animations
+//! while the overlay is visible. Button clicks are delivered to the app through
+//! a `tokio::sync::mpsc::unbounded_channel` as [`ListeningAction`] values.
 
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Instant;
+
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    UnregisterClassW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WS_POPUP,
 };
 
 use super::{
-    frame_phase, listening_layout, staggered_phase, truncate_partial, waveform_bar,
-    ListeningLayout, ListeningState, LISTENING_ACCENT_AMBER, LISTENING_ACCENT_INDIGO,
+    frame_phase, hit_listening_control, listening_controls, listening_layout, staggered_phase,
+    truncate_partial, waveform_bar, ListeningAction, ListeningControl, ListeningLayout,
+    ListeningMode, ListeningRect, ListeningState, LISTENING_ACCENT_AMBER, LISTENING_ACCENT_INDIGO,
     LISTENING_BORDER, LISTENING_MUTED_TEXT, LISTENING_TEXT, LISTENING_TICK_MS,
 };
 use crate::helpers::{scale_px, to_wide_nul};
@@ -45,6 +61,9 @@ const CLASS_NAME: &str = "PilotListeningOverlayWnd";
 const WM_APP_WAKE: u32 = WM_APP + 11;
 /// Animation timer id.
 const TIMER_TICK: usize = 1;
+/// `WM_MOUSELEAVE` (lives in Win32_UI_Controls in windows-sys; kept local to
+/// avoid pulling in the whole Controls feature for one constant).
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Fade-in duration in milliseconds.
 const FADE_IN_MS: u32 = 160;
 
@@ -52,6 +71,7 @@ const TAU: f32 = std::f32::consts::TAU;
 
 enum ListeningMsg {
     Show(ListeningState),
+    ShowPaused,
     Partial(String),
     Hide,
     Quit,
@@ -69,7 +89,7 @@ struct ListeningUi {
     layout: ListeningLayout,
     scale: f32,
     visible: bool,
-    state: ListeningState,
+    mode: ListeningMode,
     partial: String,
     shown_at: Instant,
     mode_at: Instant,
@@ -77,12 +97,17 @@ struct ListeningUi {
     subtitle: Option<TextMask>,
     caption: Option<CachedCaption>,
     caption_dirty: bool,
+    action_tx: UnboundedSender<ListeningAction>,
+    hover: Option<ListeningControl>,
+    pressed: Option<ListeningControl>,
+    tracking_leave: bool,
 }
 
 /// A handle to the listening overlay thread.
 pub struct ListeningOverlay {
     hwnd: isize,
     tx: MsgSender<ListeningMsg>,
+    actions: Mutex<Option<UnboundedReceiver<ListeningAction>>>,
     join: Option<JoinHandle<()>>,
     thread_id: ThreadId,
 }
@@ -91,10 +116,11 @@ impl ListeningOverlay {
     /// Start the overlay UI thread and create the hidden layered window.
     pub fn spawn() -> Result<ListeningOverlay, String> {
         let (tx, rx) = mpsc::channel::<ListeningMsg>();
+        let (action_tx, action_rx) = tokio_mpsc::unbounded_channel::<ListeningAction>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
         let join = thread::Builder::new()
             .name("pilot-listening".to_string())
-            .spawn(move || listening_thread(rx, ready_tx))
+            .spawn(move || listening_thread(rx, ready_tx, action_tx))
             .map_err(|e| format!("nelze spustit vlákno listening overlay: {e}"))?;
         let hwnd = match ready_rx.recv() {
             Ok(Ok(hwnd)) => hwnd,
@@ -111,6 +137,7 @@ impl ListeningOverlay {
         Ok(ListeningOverlay {
             hwnd,
             tx: MsgSender::new(tx),
+            actions: Mutex::new(Some(action_rx)),
             join: Some(join),
             thread_id,
         })
@@ -136,6 +163,13 @@ impl ListeningOverlay {
         self.post(ListeningMsg::Show(ListeningState::Acting));
     }
 
+    /// Show the compact paused state: title "Paused", subtitle "Click play to
+    /// resume", a play/resume button instead of pause, and the partial caption
+    /// cleared/hidden. Remains visible until hidden or another state is shown.
+    pub fn show_paused(&self) {
+        self.post(ListeningMsg::ShowPaused);
+    }
+
     /// Set the live partial transcript shown in the caption bubble above the
     /// pill. Text is whitespace-normalised and capped to ~2 lines / 120 chars;
     /// an empty string clears the caption.
@@ -146,6 +180,12 @@ impl ListeningOverlay {
     /// Hide the overlay immediately and clear any partial transcript.
     pub fn hide(&self) {
         self.post(ListeningMsg::Hide);
+    }
+
+    /// Returns a receiver of user actions from the overlay controls (only the
+    /// first call returns `Some`).
+    pub fn take_action_receiver(&self) -> Option<UnboundedReceiver<ListeningAction>> {
+        self.actions.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     fn post(&self, msg: ListeningMsg) {
@@ -180,7 +220,11 @@ impl Drop for ListeningOverlay {
 // UI thread and layered window
 // ---------------------------------------------------------------------------
 
-fn listening_thread(rx: Receiver<ListeningMsg>, ready_tx: Sender<Result<isize, String>>) {
+fn listening_thread(
+    rx: Receiver<ListeningMsg>,
+    ready_tx: Sender<Result<isize, String>>,
+    action_tx: UnboundedSender<ListeningAction>,
+) {
     // SAFETY: called on the dedicated UI thread; the window is created and
     // only ever touched from this thread.
     let hwnd = match unsafe { create_window() } {
@@ -197,7 +241,7 @@ fn listening_thread(rx: Receiver<ListeningMsg>, ready_tx: Sender<Result<isize, S
         layout: listening_layout((0, 0, 1, 1), 1.0),
         scale: 1.0,
         visible: false,
-        state: ListeningState::Listening,
+        mode: ListeningMode::Listening,
         partial: String::new(),
         shown_at: Instant::now(),
         mode_at: Instant::now(),
@@ -205,6 +249,10 @@ fn listening_thread(rx: Receiver<ListeningMsg>, ready_tx: Sender<Result<isize, S
         subtitle: None,
         caption: None,
         caption_dirty: false,
+        action_tx,
+        hover: None,
+        pressed: None,
+        tracking_leave: false,
     });
     // SAFETY: `state` is boxed and outlives the message loop; the pointer is
     // only read from window messages on this thread.
@@ -261,8 +309,9 @@ unsafe fn create_window() -> Result<HWND, String> {
             ));
         }
     }
-    let ex_style =
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    // Deliberately NOT WS_EX_TRANSPARENT: `WM_NCHITTEST` decides per pixel
+    // whether the control buttons receive the mouse or clicks fall through.
+    let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let hwnd = CreateWindowExW(
         ex_style,
         class.as_ptr(),
@@ -287,6 +336,15 @@ unsafe fn create_window() -> Result<HWND, String> {
     Ok(hwnd)
 }
 
+/// Decode the signed 16-bit x/y pair packed into a mouse-message `lParam`
+/// (client coordinates for `WM_MOUSEMOVE` / `WM_LBUTTON*`, screen coordinates
+/// for `WM_NCHITTEST`).
+fn mouse_pos(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
 // SAFETY: `hwnd` is a valid window created on this thread; the state pointer is
 // either null or the live `ListeningUi` box owned by `listening_thread`.
 unsafe extern "system" fn wnd_proc(
@@ -309,6 +367,63 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_MOUSEMOVE => {
+            if !state.is_null() {
+                (*state).on_mouse_move(mouse_pos(lparam));
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if !state.is_null() {
+                (*state).on_mouse_leave();
+            }
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if !state.is_null() {
+                (*state).on_mouse_down(mouse_pos(lparam));
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if !state.is_null() {
+                (*state).on_mouse_up(mouse_pos(lparam));
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if !state.is_null() {
+                (*state).on_capture_lost();
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if !state.is_null() && (*state).visible && (*state).hover.is_some() {
+                // SAFETY: IDC_HAND is a shared system cursor.
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        // Only the visible control buttons grab the mouse; the pill body,
+        // glow margins, caption bubble and modes without controls stay
+        // click-through to whatever is underneath.
+        WM_NCHITTEST => {
+            if !state.is_null() && (*state).visible {
+                let (screen_x, screen_y) = mouse_pos(lparam);
+                let lx = screen_x - (*state).layout.window_x;
+                let ly = screen_y - (*state).layout.window_y;
+                if hit_listening_control(&(*state).layout, (*state).scale, (*state).mode, lx, ly)
+                    .is_some()
+                {
+                    return HTCLIENT as LRESULT;
+                }
+            }
+            HTTRANSPARENT as LRESULT
+        }
+        // Clicking must never activate the overlay or steal focus.
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_PAINT => {
             // UpdateLayeredWindow presents the pixels; just validate the region.
             let mut ps = PAINTSTRUCT::default();
@@ -319,9 +434,6 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_ERASEBKGND => 1,
-        // Click-through even if the layered style were ignored.
-        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             if !state.is_null() && (*state).visible {
                 relayout(&mut *state);
@@ -348,7 +460,8 @@ unsafe fn process_messages(state: &mut ListeningUi) {
             }
             ListeningMsg::Hide => state.hide_now(),
             ListeningMsg::Partial(text) => state.set_partial_now(&text),
-            ListeningMsg::Show(mode) => state.show_mode(mode),
+            ListeningMsg::Show(mode) => state.show_mode(mode.into()),
+            ListeningMsg::ShowPaused => state.show_mode(ListeningMode::Paused),
         }
     }
 }
@@ -379,7 +492,7 @@ impl ListeningUi {
     fn ensure_masks(&mut self) {
         if self.title.is_none() {
             self.title = render_line(
-                self.state.label(),
+                self.mode.label(),
                 scale_px(20, self.scale),
                 WEIGHT_SEMIBOLD,
                 scale_px(250, self.scale),
@@ -388,7 +501,7 @@ impl ListeningUi {
         }
         if self.subtitle.is_none() {
             self.subtitle = render_line(
-                self.state.subtitle(),
+                self.mode.subtitle(),
                 scale_px(13, self.scale),
                 WEIGHT_REGULAR,
                 scale_px(250, self.scale),
@@ -402,15 +515,26 @@ impl ListeningUi {
     }
 
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
-    unsafe fn show_mode(&mut self, mode: ListeningState) {
+    unsafe fn show_mode(&mut self, mode: ListeningMode) {
         self.ensure_layout();
         if self.canvas.is_none() {
             return;
         }
-        self.state = mode;
+        self.mode = mode;
         self.title = None;
         self.subtitle = None;
         self.mode_at = Instant::now();
+        if mode == ListeningMode::Paused {
+            // The paused state is compact: no partial transcript caption.
+            self.partial.clear();
+            self.caption = None;
+            self.caption_dirty = false;
+        }
+        self.hover = None;
+        self.tracking_leave = false;
+        if self.pressed.take().is_some() {
+            self.release_capture();
+        }
         if !self.visible {
             self.visible = true;
             self.shown_at = Instant::now();
@@ -432,6 +556,20 @@ impl ListeningUi {
     }
 
     fn set_partial_now(&mut self, text: &str) {
+        if self.mode == ListeningMode::Paused {
+            // The partial caption stays cleared and hidden while paused.
+            let had_caption = self.caption.is_some() || !self.partial.is_empty();
+            self.partial.clear();
+            self.caption = None;
+            self.caption_dirty = false;
+            if self.visible && had_caption {
+                // SAFETY: `self.hwnd` is owned by the current (UI) thread.
+                unsafe {
+                    self.render_frame();
+                }
+            }
+            return;
+        }
         self.partial = truncate_partial(text);
         self.caption_dirty = true;
         if self.visible {
@@ -445,6 +583,11 @@ impl ListeningUi {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
     unsafe fn hide_now(&mut self) {
         KillTimer(self.hwnd, TIMER_TICK);
+        self.hover = None;
+        self.tracking_leave = false;
+        if self.pressed.take().is_some() {
+            self.release_capture();
+        }
         if self.visible {
             self.visible = false;
             ShowWindow(self.hwnd, SW_HIDE);
@@ -452,6 +595,88 @@ impl ListeningUi {
         self.partial.clear();
         self.caption = None;
         self.caption_dirty = false;
+    }
+
+    fn release_capture(&self) {
+        // SAFETY: only releases mouse capture held by this window.
+        unsafe {
+            if GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+        }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<ListeningControl> {
+        if !self.visible {
+            return None;
+        }
+        hit_listening_control(&self.layout, self.scale, self.mode, x, y)
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_move(&mut self, (x, y): (i32, i32)) {
+        if !self.visible {
+            return;
+        }
+        let hit = self.hit_test(x, y);
+        let changed = self.hover != hit;
+        self.hover = hit;
+        if !self.tracking_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            if TrackMouseEvent(&mut tme) != 0 {
+                self.tracking_leave = true;
+            }
+        }
+        if changed {
+            self.render_frame();
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_leave(&mut self) {
+        self.tracking_leave = false;
+        if self.hover.take().is_some() && self.visible {
+            self.render_frame();
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_down(&mut self, (x, y): (i32, i32)) {
+        let Some(control) = self.hit_test(x, y) else {
+            return;
+        };
+        self.pressed = Some(control);
+        self.hover = Some(control);
+        SetCapture(self.hwnd);
+        self.render_frame();
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_mouse_up(&mut self, (x, y): (i32, i32)) {
+        let hit = self.hit_test(x, y);
+        let pressed = self.pressed.take();
+        self.release_capture();
+        self.hover = hit;
+        if let (Some(pressed), Some(released)) = (pressed, hit) {
+            if pressed == released {
+                let _ = self.action_tx.send(pressed.action());
+            }
+        }
+        if self.visible {
+            self.render_frame();
+        }
+    }
+
+    // SAFETY: called from the UI thread for a live window.
+    unsafe fn on_capture_lost(&mut self) {
+        if self.pressed.take().is_some() && self.visible {
+            self.render_frame();
+        }
     }
 
     // SAFETY: `self.hwnd` is a live layered window owned by the current thread.
@@ -473,11 +698,17 @@ impl ListeningUi {
         let radius = h * 0.5;
 
         let elapsed_ms = self.mode_at.elapsed().as_millis() as u64;
-        let accent = match self.state {
-            ListeningState::Acting => LISTENING_ACCENT_AMBER,
+        let accent = match self.mode {
+            ListeningMode::Acting => LISTENING_ACCENT_AMBER,
             _ => LISTENING_ACCENT_INDIGO,
         };
         let breathe = 0.5 - 0.5 * (frame_phase(elapsed_ms, 1800) * TAU).cos();
+        let breathe_amp = if self.mode == ListeningMode::Paused {
+            0.35
+        } else {
+            1.0
+        };
+        let controls = listening_controls(&layout, s, self.mode);
 
         // Soft drop shadow + accent glow behind the glass pill.
         canvas.glow_rounded_rect(l, t, r, b, radius, 22.0 * s, [0, 0, 0], 0.42, 2.0);
@@ -489,7 +720,7 @@ impl ListeningUi {
             radius,
             26.0 * s,
             accent,
-            0.20 + 0.10 * breathe,
+            0.20 + 0.10 * breathe * breathe_amp,
             2.0,
         );
 
@@ -518,23 +749,30 @@ impl ListeningUi {
 
         let iy = t + h * 0.5;
         let ix = l + 56.0 * s;
-        match self.state {
-            ListeningState::Listening => {
+        match self.mode {
+            ListeningMode::Listening => {
                 let phase = frame_phase(elapsed_ms, 900);
                 draw_listening_icon(canvas, ix, iy, s, phase);
-                draw_listening_bars(canvas, r, iy, s, phase);
+                // Keep the waveform between the text block and the controls.
+                if let Some(controls) = controls.as_ref() {
+                    let toggle_left = controls[0].1.left as f32;
+                    draw_listening_bars(canvas, toggle_left - 18.0 * s, iy, s, phase);
+                }
             }
-            ListeningState::Transcribing => {
+            ListeningMode::Paused => {
+                draw_paused_icon(canvas, ix, iy, s);
+            }
+            ListeningMode::Transcribing => {
                 let phase = frame_phase(elapsed_ms, 1200);
                 draw_transcribing_icon(canvas, ix, iy, s, phase);
                 draw_dots(canvas, r, iy, s, phase, true);
             }
-            ListeningState::Thinking => {
+            ListeningMode::Thinking => {
                 let phase = frame_phase(elapsed_ms, 1100);
                 draw_thinking_icon(canvas, ix, iy, s, phase);
                 draw_dots(canvas, r, iy, s, phase, false);
             }
-            ListeningState::Acting => {
+            ListeningMode::Acting => {
                 let phase = frame_phase(elapsed_ms, 900);
                 let fast = frame_phase(elapsed_ms, 700);
                 draw_acting_icon(canvas, ix, iy, s, phase, fast);
@@ -542,7 +780,8 @@ impl ListeningUi {
             }
         }
 
-        // Title + subtitle block beside the icon.
+        // Title + subtitle block beside the icon (right ~94 logical px of the
+        // pill are reserved for the round control buttons).
         if let (Some(title), Some(subtitle)) = (self.title.as_ref(), self.subtitle.as_ref()) {
             let gap = 2.0 * s;
             let total = title.height as f32 + gap + subtitle.height as f32;
@@ -556,6 +795,15 @@ impl ListeningUi {
                 LISTENING_MUTED_TEXT,
                 0.88,
             );
+        }
+
+        // Round ghost control buttons on the right of the pill.
+        if let Some(controls) = controls {
+            for (control, rect) in controls {
+                let hovered = self.hover == Some(control);
+                let pressed = hovered && self.pressed == Some(control);
+                draw_control_button(canvas, rect, control, self.mode, s, hovered, pressed);
+            }
         }
 
         // Caption bubble with the live partial transcript above the pill.
@@ -636,12 +884,13 @@ fn draw_listening_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32, phase: f32
     canvas.fill_circle(ix - 5.0 * s, iy - 5.0 * s, 4.0 * s, [255, 255, 255], 0.32);
 }
 
-fn draw_listening_bars(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, phase: f32) {
+/// Waveform bars right-aligned so their right edge sits at `right_x`.
+fn draw_listening_bars(canvas: &mut Canvas, right_x: f32, cy: f32, s: f32, phase: f32) {
     let bar_count = 5usize;
     let bar_w = 5.5 * s;
     let gap = 6.5 * s;
     let total = bar_count as f32 * bar_w + (bar_count - 1) as f32 * gap;
-    let start_x = pill_right - 36.0 * s - total;
+    let start_x = right_x - total;
     let max_h = 44.0 * s;
     let min_h = 8.0 * s;
     for i in 0..bar_count {
@@ -801,4 +1050,205 @@ fn draw_acting_progress(canvas: &mut Canvas, pill_right: f32, cy: f32, s: f32, f
         LISTENING_ACCENT_AMBER,
         0.96,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Paused-state icon and pill control buttons
+// ---------------------------------------------------------------------------
+
+/// Calm paused indicator on the left of the pill: a dim indigo orb containing
+/// two pause bars, in place of the animated listening orb.
+fn draw_paused_icon(canvas: &mut Canvas, ix: f32, iy: f32, s: f32) {
+    canvas.radial_glow(ix, iy, 38.0 * s, LISTENING_ACCENT_INDIGO, 0.16, 2.0);
+    let radius = 17.0 * s;
+    canvas.ring_circle(ix, iy, radius, 2.0 * s, LISTENING_ACCENT_INDIGO, 0.55);
+    canvas.fill_circle(ix, iy, 12.5 * s, LISTENING_ACCENT_INDIGO, 0.20);
+    let bar_w = 4.4 * s;
+    let bar_h = 13.0 * s;
+    let gap = 4.0 * s;
+    let total = 2.0 * bar_w + gap;
+    let left = ix - total * 0.5;
+    let top = iy - bar_h * 0.5;
+    let color = mix(LISTENING_ACCENT_INDIGO, LISTENING_ACCENT_AMBER, 0.35);
+    canvas.fill_rounded_rect(
+        left,
+        top,
+        left + bar_w,
+        top + bar_h,
+        bar_w * 0.5,
+        color,
+        0.95,
+    );
+    canvas.fill_rounded_rect(
+        left + bar_w + gap,
+        top,
+        left + total,
+        top + bar_h,
+        bar_w * 0.5,
+        color,
+        0.95,
+    );
+}
+
+/// A round ghost button with hover/pressed highlight and a pause, play or
+/// stop glyph.
+#[allow(clippy::too_many_arguments)]
+fn draw_control_button(
+    canvas: &mut Canvas,
+    rect: ListeningRect,
+    control: ListeningControl,
+    mode: ListeningMode,
+    s: f32,
+    hovered: bool,
+    pressed: bool,
+) {
+    let left = rect.left as f32;
+    let top = rect.top as f32;
+    let right = rect.right as f32;
+    let bottom = rect.bottom as f32;
+    let cx = (left + right) * 0.5;
+    let cy = (top + bottom) * 0.5;
+    let radius = (right - left) * 0.5;
+    let stop_danger = control == ListeningControl::Stop && (hovered || pressed);
+    let (fill_color, fill_alpha, ring_color, ring_alpha) = if stop_danger {
+        (
+            [255, 86, 64],
+            if pressed { 0.26 } else { 0.18 },
+            [255, 130, 118],
+            0.42,
+        )
+    } else if pressed {
+        ([255, 255, 255], 0.20, [255, 255, 255], 0.30)
+    } else if hovered {
+        ([255, 255, 255], 0.14, [255, 255, 255], 0.24)
+    } else {
+        ([255, 255, 255], 0.065, [255, 255, 255], 0.10)
+    };
+    canvas.fill_circle(cx, cy, radius, fill_color, fill_alpha);
+    canvas.stroke_rounded_rect(
+        left + 0.5 * s,
+        top + 0.5 * s,
+        right - 0.5 * s,
+        bottom - 0.5 * s,
+        radius - 0.5 * s,
+        1.0 * s,
+        ring_color,
+        ring_alpha,
+    );
+
+    let icon_alpha = if hovered || pressed { 1.0 } else { 0.92 };
+    let icon_color = if stop_danger {
+        [255, 176, 166]
+    } else if hovered || pressed {
+        [255, 255, 255]
+    } else {
+        [236, 239, 247]
+    };
+    match (control, mode) {
+        (ListeningControl::TogglePause, ListeningMode::Paused) => {
+            draw_play_icon(canvas, cx, cy, s, icon_color, icon_alpha);
+        }
+        (ListeningControl::TogglePause, _) => {
+            draw_pause_icon(canvas, cx, cy, s, icon_color, icon_alpha);
+        }
+        (ListeningControl::Stop, _) => {
+            draw_stop_icon(canvas, cx, cy, s, icon_color, icon_alpha);
+        }
+    }
+}
+
+fn draw_pause_icon(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, color: [u8; 3], alpha: f32) {
+    let bar_w = 4.6 * s;
+    let bar_h = 15.0 * s;
+    let gap = 4.4 * s;
+    let total = 2.0 * bar_w + gap;
+    let left = cx - total * 0.5;
+    let top = cy - bar_h * 0.5;
+    let radius = bar_w * 0.5;
+    canvas.fill_rounded_rect(
+        left,
+        top,
+        left + bar_w,
+        top + bar_h,
+        radius,
+        color,
+        alpha,
+    );
+    canvas.fill_rounded_rect(
+        left + bar_w + gap,
+        top,
+        left + total,
+        top + bar_h,
+        radius,
+        color,
+        alpha,
+    );
+}
+
+fn draw_play_icon(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, color: [u8; 3], alpha: f32) {
+    // Shifted slightly right of the geometric centre for optical balance.
+    let left = cx - 3.6 * s;
+    let right = cx + 7.4 * s;
+    let half_h = 6.8 * s;
+    fill_triangle(
+        canvas,
+        (left, cy - half_h),
+        (left, cy + half_h),
+        (right, cy),
+        color,
+        alpha,
+    );
+}
+
+fn draw_stop_icon(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, color: [u8; 3], alpha: f32) {
+    let half = 5.8 * s;
+    canvas.fill_rounded_rect(
+        cx - half,
+        cy - half,
+        cx + half,
+        cy + half,
+        2.7 * s,
+        color,
+        alpha,
+    );
+}
+
+/// Fill an anti-aliased triangle into the software canvas using signed edge
+/// distances, so the alpha channel stays premultiplied-correct.
+fn fill_triangle(
+    canvas: &mut Canvas,
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let edge = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| -> f32 {
+        (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+    };
+    let area = edge(a, b, c);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+    let len_ab = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1e-6);
+    let len_bc = ((c.0 - b.0).powi(2) + (c.1 - b.1).powi(2)).sqrt().max(1e-6);
+    let len_ca = ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt().max(1e-6);
+    let min_x = (a.0.min(b.0).min(c.0).floor() as i32 - 1).max(0);
+    let max_x = (a.0.max(b.0).max(c.0).ceil() as i32 + 1).min(canvas.width());
+    let min_y = (a.1.min(b.1).min(c.1).floor() as i32 - 1).max(0);
+    let max_y = (a.1.max(b.1).max(c.1).ceil() as i32 + 1).min(canvas.height());
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let p = (x as f32 + 0.5, y as f32 + 0.5);
+            let d0 = sign * edge(a, b, p) / len_ab;
+            let d1 = sign * edge(b, c, p) / len_bc;
+            let d2 = sign * edge(c, a, p) / len_ca;
+            let inside = d0.min(d1).min(d2);
+            let cov = (inside + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                canvas.blend(x, y, color, alpha * cov);
+            }
+        }
+    }
 }

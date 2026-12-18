@@ -131,7 +131,7 @@ export const cs: Dictionary = {
       releaseNotes: "Poznámky k vydání",
       install: "Stáhnout a nainstalovat",
       installing: "Stahuji a instaluji…",
-      installSuccess: "Instalace aktualizace dokončena. Po dokončení instalace se Pilot restartuje.",
+      installSuccess: "Instalace aktualizace spuštěna. Pilot se může během aktualizace zavřít — po dokončení ho znovu otevři z tray.",
       installer: "Instalátor: {name}",
       viewRelease: "Zobrazit vydání na GitHubu",
     },
@@ -189,7 +189,7 @@ export const cs: Dictionary = {
       },
       "native-onnx": {
         name: "Nativní ONNX",
-        description: "Vestavěný ONNX runtime — bez Pythonu a bez nastavování GPU.",
+        description: "Plánovaný nativní ONNX runtime — zatím neimplementováno; při výběru se zobrazí jasná chyba.",
       },
       "cloud-http": {
         name: "Cloud HTTP",
@@ -198,12 +198,12 @@ export const cs: Dictionary = {
       },
       "cloud-stream": {
         name: "Cloud streaming",
-        description: "Živé průběžné přepisy přes WebSocket od Deepgram.",
+        description: "Deepgram WebSocket session — připojí se po skončení promluvy (živé partials v runtime zatím nejsou).",
       },
       hybrid: {
         name: "Hybridní",
         description:
-          "Průběžný přepis z cloudu a finální věta přepsaná zvoleným engine.",
+          "Lokální průběžné přepisy během mluvení, finální větu pak přes tvůj cloudový přepisovací endpoint (bez cloudu se vrátí na lokální engine).",
       },
     },
     settings: {
@@ -219,7 +219,7 @@ export const cs: Dictionary = {
     },
     device: {
       label: "Zařízení",
-      hint: "Auto použije CUDA, pokud je dostupné, jinak přejde na CPU.",
+      hint: "Local GPU zkusí CUDA a při selhání přejde na CPU engine; local CPU CUDA nikdy nepoužívá.",
       auto: "Auto",
       cuda: "CUDA (GPU)",
       cpu: "CPU",
@@ -231,7 +231,7 @@ export const cs: Dictionary = {
       en: "Angličtina (en)",
     },
     nativeNote:
-      "Nativní ONNX engine obsahuje vestavěný vícejazyčný model. Zde lze změnit jen jazyk rozpoznávání.",
+      "Nativní ONNX engine zatím není implementovaný. Použij local-gpu, local-cpu, cloud-http, cloud-stream nebo hybrid.",
     cloudHttp: {
       baseUrl: {
         label: "Základní URL API",
@@ -315,6 +315,10 @@ export const cs: Dictionary = {
     },
   },
   brain: {
+    privacy: {
+      title: "Co opouští tento počítač",
+      body: "Když mluvíš nebo spustíš úkol, Pilot pošle text požadavku, přepis řeči a (při zapnuté Vision) snímek primárního monitoru zvolenému poskytovateli: lokálnímu OpenCode na tomto počítači, nebo cloudovému poskytovateli, kterého nastavíš. API klíče zůstávají ve Windows Credential Manageru a nikdy se nezapisují do config.json. Žádná telemetrie.",
+    },
     provider: {
       title: "Poskytovatel modelu",
       description:
@@ -399,7 +403,7 @@ export const cs: Dictionary = {
       "Adresa endpointu se čte z proměnné prostředí PILOT_OPENAI_BASE_URL; API klíč se načítá ze zabezpečeného úložiště.",
     ollamaNote: "Ollama se očekává na http://127.0.0.1:11434/v1. Adresu lze změnit proměnnou OLLAMA_BASE_URL.",
     fakeNote: "Nepotřebuje síť ani API klíč. Pilot odpoví pevným demo plánem.",
-    autoNote: "Pilot automaticky vybere nejlepší dostupný provider — nejsou potřeba žádné další údaje.",
+    autoNote: "Použije lokální OpenCode, když běží; jinak přejde na offline fake:demo planner (na reálné ploše jen dry-run).",
     keyNote: "Klíč je uložen ve Správci přihlašovacích údajů Windows a nikdy se nezapisuje do config.json.",
     behaviour: {
       title: "Chování",
@@ -422,7 +426,7 @@ export const cs: Dictionary = {
     },
     fastModel: {
       label: "Rychlý model",
-      description: "Volitelný odlehčený model pro rychlé směrování a jednoduché odpovědi.",
+      description: "Vyhrazeno pro budoucí rychlé směrování (jen se ukládá; zatím se nepoužívá).",
       placeholder: "např. deepseek/deepseek-flash",
     },
     test: {

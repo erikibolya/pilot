@@ -320,6 +320,11 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
             let dx = p.int("dx")?;
             let dy = p.int("dy")?;
             p.finish()?;
+            if !(-120..=120).contains(&dx) || !(-120..=120).contains(&dy) {
+                return Err(LineError::Invalid(format!(
+                    "scroll dx/dy mimo rozsah -120..=120 (dx={dx}, dy={dy})"
+                )));
+            }
             Ok(Command::Scroll { x, y, dx, dy })
         }
         "type" => {
@@ -765,6 +770,24 @@ mod tests {
                 dy: -5
             }
         );
+    }
+
+    #[test]
+    fn scroll_amount_is_bounded() {
+        for ok in ["scroll 1 2 0 0", "scroll 1 2 120 -120", "scroll 1 2 -120 120"] {
+            assert!(parse_line(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "scroll 1 2 121 0",
+            "scroll 1 2 0 -121",
+            "scroll 1 2 1000 0",
+            "scroll 1 2 0 2147483647",
+        ] {
+            assert!(
+                matches!(parse_line(bad), Err(LineError::Invalid(_))),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]

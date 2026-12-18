@@ -83,9 +83,12 @@ impl GatePolicy {
         self.effective_level() != 4
     }
 
-    /// Whether sending may proceed without confirmation (level >= 3).
+    /// Whether sending may proceed without confirmation: always at Full (4),
+    /// at Independent (3) only with the explicit opt-in, matching
+    /// `pilot-settings::AutonomyPolicy`.
     pub fn can_send_without_confirm(&self) -> bool {
-        self.effective_level() >= 3
+        let level = self.effective_level();
+        level == 4 || (level >= 3 && self.allow_send_without_confirm)
     }
 
     /// Whether password fields may be used (level >= 3 and explicit opt-in).
@@ -133,6 +136,8 @@ pub struct GateContext<'a> {
     pub elements: &'a [ElementInfo],
     /// True when the focused control is a password field.
     pub secure_focus: bool,
+    /// True when the current turn already typed text before this command.
+    pub typed_in_turn: bool,
 }
 
 impl<'a> GateContext<'a> {
@@ -141,6 +146,7 @@ impl<'a> GateContext<'a> {
             mode,
             elements: &[],
             secure_focus: false,
+            typed_in_turn: false,
         }
     }
 
@@ -151,6 +157,11 @@ impl<'a> GateContext<'a> {
 
     pub fn secure_focus(mut self, secure: bool) -> Self {
         self.secure_focus = secure;
+        self
+    }
+
+    pub fn typed_in_turn(mut self, typed: bool) -> Self {
+        self.typed_in_turn = typed;
         self
     }
 
@@ -214,25 +225,8 @@ pub fn evaluate_with_policy(
                     message: "Do pole s heslem Pilot nezasahuje.".to_string(),
                 };
             }
-            let payment = is_payment_label(&element.name);
-            let send = is_send_label(&element.name);
-            let destructive = is_destructive_label(&element.name)
-                || (is_risky_label(&element.name) && !payment && !send);
-            if payment && !policy.can_pay() {
-                return GateDecision::Confirm {
-                    summary: format!(
-                        "Zaplatit / objednat „{}“? Platby nejsou povolené bez potvrzení.",
-                        display_name(element)
-                    ),
-                    risk: RiskLevel::High,
-                    reason: "payment",
-                };
-            }
-            if send && !policy.can_send_without_confirm() {
-                return risky_confirm(element);
-            }
-            if destructive && policy.confirm_destructive() {
-                return risky_confirm(element);
+            if let Some(confirm) = risky_action_confirm(element, policy) {
+                return confirm;
             }
         }
         // Ink on an element is always safe; continue to generic checks.
@@ -265,12 +259,24 @@ pub fn evaluate_with_policy(
                     code: "type_too_long",
                     message: "V Drive režimu lze napsat nejvýš 1000 znaků na řádek.".to_string(),
                 }
+            } else if text.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+                && !policy.can_send_without_confirm()
+            {
+                GateDecision::Confirm {
+                    summary: "Napsat text s odřádkováním/Enterem? Může to odeslat zprávu."
+                        .to_string(),
+                    risk: RiskLevel::High,
+                    reason: "type_newline",
+                }
             } else {
                 GateDecision::Allow
             }
         }
-        Command::Press { keys } => evaluate_keys(keys, policy),
+        Command::Press { keys } => evaluate_keys(keys, policy, ctx.typed_in_turn),
         Command::Open { target } => evaluate_open(target, policy),
+        Command::Click { x, y, .. } | Command::DoubleClick { x, y } => {
+            evaluate_coordinate_click(*x, *y, ctx, policy)
+        }
         _ => GateDecision::Allow,
     };
 
@@ -297,7 +303,56 @@ fn risky_confirm(element: &ElementInfo) -> GateDecision {
     }
 }
 
-fn evaluate_keys(keys: &str, policy: &GatePolicy) -> GateDecision {
+/// Label-risk confirmation for an element, ignoring the password rule (which
+/// is enforced separately). Shared by element presses and raw clicks that land
+/// on an element's bounding rectangle.
+fn risky_action_confirm(element: &ElementInfo, policy: &GatePolicy) -> Option<GateDecision> {
+    let payment = is_payment_label(&element.name);
+    let send = is_send_label(&element.name);
+    let destructive =
+        is_destructive_label(&element.name) || (is_risky_label(&element.name) && !payment && !send);
+    if payment && !policy.can_pay() {
+        return Some(GateDecision::Confirm {
+            summary: format!(
+                "Zaplatit / objednat „{}“? Platby nejsou povolené bez potvrzení.",
+                display_name(element)
+            ),
+            risk: RiskLevel::High,
+            reason: "payment",
+        });
+    }
+    if send && !policy.can_send_without_confirm() {
+        return Some(risky_confirm(element));
+    }
+    if destructive && policy.confirm_destructive() {
+        return Some(risky_confirm(element));
+    }
+    None
+}
+
+fn evaluate_coordinate_click(
+    x: i32,
+    y: i32,
+    ctx: &GateContext<'_>,
+    policy: &GatePolicy,
+) -> GateDecision {
+    for element in ctx.elements {
+        if element.is_password {
+            continue;
+        }
+        let Some(rect) = element.rect else {
+            continue;
+        };
+        if rect.contains(x, y) {
+            if let Some(confirm) = risky_action_confirm(element, policy) {
+                return confirm;
+            }
+        }
+    }
+    GateDecision::Allow
+}
+
+fn evaluate_keys(keys: &str, policy: &GatePolicy, typed_in_turn: bool) -> GateDecision {
     let combo = normalize_combo(keys);
     let risky = |summary: &str, risk: RiskLevel, reason: &'static str| {
         if policy.confirm_destructive() {
@@ -308,6 +363,13 @@ fn evaluate_keys(keys: &str, policy: &GatePolicy) -> GateDecision {
             }
         } else {
             GateDecision::Allow
+        }
+    };
+    let system_confirm = |summary: &str, risk: RiskLevel, reason: &'static str| {
+        GateDecision::Confirm {
+            summary: summary.to_string(),
+            risk,
+            reason,
         }
     };
     match combo.as_str() {
@@ -327,34 +389,131 @@ fn evaluate_keys(keys: &str, policy: &GatePolicy) -> GateDecision {
             RiskLevel::High,
             "delete",
         ),
-        "win+l" | "super+l" | "meta+l" => risky("Uzamknout počítač?", RiskLevel::Medium, "lock"),
-        "win+r" | "super+r" | "meta+r" => risky(
-            "Otevřít dialog Spustit?",
-            RiskLevel::High,
-            "run_dialog",
-        ),
-        "ctrl+alt+delete" | "alt+ctrl+delete" => risky(
+        // System-level dangerous shortcuts always ask, even at Full autonomy.
+        "win+l" => system_confirm("Uzamknout počítač?", RiskLevel::Medium, "lock"),
+        "win+r" => system_confirm("Otevřít dialog Spustit?", RiskLevel::High, "run_dialog"),
+        "ctrl+alt+delete" => system_confirm(
             "Otevřít zabezpečenou obrazovku?",
             RiskLevel::Medium,
             "secure_screen",
         ),
+        _ if typed_in_turn && (combo == "enter" || combo.ends_with("+enter")) => {
+            if policy.can_send_without_confirm() {
+                GateDecision::Allow
+            } else {
+                GateDecision::Confirm {
+                    summary: "Odeslat napsaný text klávesou Enter?".to_string(),
+                    risk: RiskLevel::High,
+                    reason: "send_typed_text",
+                }
+            }
+        }
         _ => GateDecision::Allow,
     }
 }
 
+const DANGEROUS_OPEN_NAMES: &[&str] = &[
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "wsl",
+    "bash",
+    "regedit",
+    "explorer",
+    "mshta",
+    "rundll32",
+    "cscript",
+    "wscript",
+    "taskmgr",
+    "control",
+    "terminal",
+];
+
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".msi", ".scr", ".com", ".lnk",
+    ".reg", ".hta", ".jar", ".py", ".sh",
+];
+
+fn is_drive_path(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn open_executable_confirm(target: &str) -> GateDecision {
+    GateDecision::Confirm {
+        summary: format!(
+            "Otevřít „{}“? Může spustit program nebo skript.",
+            truncate(target, 60)
+        ),
+        risk: RiskLevel::High,
+        reason: "open_executable",
+    }
+}
+
 fn evaluate_open(target: &str, policy: &GatePolicy) -> GateDecision {
-    let lower = target.trim().to_ascii_lowercase();
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return GateDecision::Allow;
+    }
     if lower.starts_with("mailto:") {
         if policy.can_send_without_confirm() {
             return GateDecision::Allow;
         }
         return GateDecision::Confirm {
-            summary: format!("Otevřít koncept e-mailu „{}“?", truncate(target, 60)),
+            summary: format!("Otevřít koncept e-mailu „{}“?", truncate(trimmed, 60)),
             risk: RiskLevel::Medium,
             reason: "open_mail_draft",
         };
     }
+    if is_drive_path(trimmed) {
+        return open_executable_confirm(trimmed);
+    }
+    if trimmed.contains(':') {
+        return GateDecision::Confirm {
+            summary: format!(
+                "Otevřít „{}“? Odkaz používá neznámé schéma a může spustit program.",
+                truncate(trimmed, 60)
+            ),
+            risk: RiskLevel::High,
+            reason: "open_scheme",
+        };
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return open_executable_confirm(trimmed);
+    }
+    let bare = lower.trim_end_matches('.');
+    if DANGEROUS_OPEN_NAMES.contains(&bare)
+        || EXECUTABLE_EXTENSIONS.iter().any(|ext| bare.ends_with(ext))
+    {
+        return open_executable_confirm(trimmed);
+    }
     GateDecision::Allow
+}
+
+fn canonical_key_token(part: &str) -> String {
+    let lower = part.to_ascii_lowercase();
+    match lower.as_str() {
+        "control" | "ctl" => "ctrl".to_string(),
+        "option" | "opt" => "alt".to_string(),
+        "cmd" | "command" | "super" | "windows" | "meta" => "win".to_string(),
+        "return" => "enter".to_string(),
+        "escape" => "esc".to_string(),
+        "spacebar" => "space".to_string(),
+        "del" => "delete".to_string(),
+        "ins" => "insert".to_string(),
+        "pgup" | "page_up" => "pageup".to_string(),
+        "pgdn" | "pgdown" | "page_down" => "pagedown".to_string(),
+        "back" | "bksp" => "backspace".to_string(),
+        "arrowup" | "uparrow" => "up".to_string(),
+        "arrowdown" | "downarrow" => "down".to_string(),
+        "arrowleft" | "leftarrow" => "left".to_string(),
+        "arrowright" | "rightarrow" => "right".to_string(),
+        _ => lower,
+    }
 }
 
 fn normalize_combo(keys: &str) -> String {
@@ -362,16 +521,17 @@ fn normalize_combo(keys: &str) -> String {
         .split('+')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .map(|part| part.to_ascii_lowercase())
+        .map(canonical_key_token)
         .collect();
     // Modifiers first, key last, so "shift+ctrl+delete" == "ctrl+shift+delete".
     parts.sort_by_key(|part| match part.as_str() {
-        "ctrl" | "control" => 0,
+        "ctrl" => 0,
         "shift" => 1,
         "alt" => 2,
-        "win" | "super" | "meta" => 3,
+        "win" => 3,
         _ => 4,
     });
+    parts.dedup();
     parts.join("+")
 }
 
@@ -654,12 +814,14 @@ mod tests {
                 name: "Password".into(),
                 role: "Edit".into(),
                 is_password: true,
+                rect: None,
             },
             ElementInfo {
                 index: 4,
                 name: "Smazat vše".into(),
                 role: "Button".into(),
                 is_password: false,
+                rect: None,
             },
         ]
     }
@@ -859,6 +1021,7 @@ mod tests {
     fn level_policy(level: u8) -> GatePolicy {
         GatePolicy {
             level,
+            allow_send_without_confirm: level >= 3,
             ..GatePolicy::default()
         }
     }
@@ -890,7 +1053,7 @@ mod tests {
             level: 3,
             allow_passwords: true,
             allow_payments: true,
-            allow_send_without_confirm: false,
+            allow_send_without_confirm: true,
         };
         let from_ref = GatePolicy::from(&settings);
         let from_owned: GatePolicy = settings.clone().into();
@@ -898,6 +1061,12 @@ mod tests {
         assert_eq!(from_owned, from_ref);
         assert!(from_ref.allow_actions());
         assert!(from_ref.can_send_without_confirm());
+        let no_send = GatePolicy::from_settings(&AutonomySettings {
+            level: 3,
+            allow_send_without_confirm: false,
+            ..Default::default()
+        });
+        assert!(!no_send.can_send_without_confirm());
         assert!(from_ref.can_use_passwords());
         assert!(!from_ref.can_pay(), "payments need level 4");
 
@@ -1197,9 +1366,6 @@ mod tests {
             ("press ctrl+w", "close_tab"),
             ("press shift+delete", "delete"),
             ("press ctrl+shift+w", "close_window"),
-            ("press win+l", "lock"),
-            ("press win+r", "run_dialog"),
-            ("press ctrl+alt+delete", "secure_screen"),
         ] {
             for policy in [&level1, &level2, &level3] {
                 match policy_eval(line, Mode::Drive, policy) {
@@ -1214,6 +1380,24 @@ mod tests {
                 GateDecision::Allow,
                 "{line} at level 4"
             );
+        }
+        // System-level dangerous combos always ask, even at Full autonomy.
+        for (line, reason) in [
+            ("press win+l", "lock"),
+            ("press win+r", "run_dialog"),
+            ("press ctrl+alt+delete", "secure_screen"),
+            ("press windows+r", "run_dialog"),
+            ("press cmd+l", "lock"),
+            ("press control+alt+del", "secure_screen"),
+        ] {
+            for policy in [&level1, &level2, &level3, &level4] {
+                match policy_eval(line, Mode::Drive, policy) {
+                    GateDecision::Confirm { reason: got, .. } => {
+                        assert_eq!(got, reason, "{line} at level {}", policy.level)
+                    }
+                    other => panic!("{line} at level {}: {other:?}", policy.level),
+                }
+            }
         }
         match policy_eval("press enter", Mode::Drive, &level1) {
             GateDecision::Confirm { reason, .. } => assert_eq!(reason, "confirm_all"),
@@ -1321,5 +1505,321 @@ mod tests {
             assert!(!is_destructive_label(label), "not destructive: {label}");
         }
         assert!(!is_risky_label("Payload"));
+    }
+
+    #[test]
+    fn key_aliases_canonicalise_to_the_same_rules() {
+        for (line, reason) in [
+            ("press control+w", "close_tab"),
+            ("press ctl+w", "close_tab"),
+            ("press shift+del", "delete"),
+            ("press del+shift", "delete"),
+            ("press option+f4", "close_window"),
+            ("press opt+f4", "close_window"),
+            ("press windows+r", "run_dialog"),
+            ("press win+r", "run_dialog"),
+            ("press cmd+l", "lock"),
+            ("press command+l", "lock"),
+            ("press super+l", "lock"),
+            ("press control+alt+del", "secure_screen"),
+            ("press alt+ctrl+delete", "secure_screen"),
+        ] {
+            match eval(line, Mode::Drive) {
+                GateDecision::Confirm { reason: got, .. } => assert_eq!(got, reason, "{line}"),
+                other => panic!("{line}: unexpected {other:?}"),
+            }
+        }
+        assert_eq!(normalize_combo("control+shift+DEL"), "ctrl+shift+delete");
+        assert_eq!(normalize_combo("option+f4"), "alt+f4");
+        assert_eq!(normalize_combo("command+return"), "win+enter");
+        assert_eq!(normalize_combo("escape"), "esc");
+        assert_eq!(normalize_combo("spacebar"), "space");
+        assert_eq!(normalize_combo("pgup"), "pageup");
+        assert_eq!(normalize_combo("pgdn"), "pagedown");
+        assert_eq!(normalize_combo("ins"), "insert");
+        assert_eq!(normalize_combo("ctrl+control+w"), "ctrl+w");
+        // Aliases with a safe target remain allowed.
+        assert_eq!(eval("press control+t", Mode::Drive), GateDecision::Allow);
+        assert_eq!(eval("press option+tab", Mode::Drive), GateDecision::Allow);
+    }
+
+    #[test]
+    fn typed_newlines_are_send_class() {
+        for line in [
+            "type \"a\\nb\"",
+            "type \"a\\rb\"",
+            "type \"a\\tb\"",
+            "type #1 \"a\\nb\"",
+        ] {
+            match policy_eval(line, Mode::Drive, &level_policy(2)) {
+                GateDecision::Confirm {
+                    reason, risk, summary, ..
+                } => {
+                    assert_eq!(reason, "type_newline", "{line}");
+                    assert_eq!(risk, RiskLevel::High);
+                    assert!(summary.contains("odřádkováním"), "{summary}");
+                }
+                other => panic!("level 2 {line}: {other:?}"),
+            }
+            assert_eq!(
+                policy_eval(line, Mode::Drive, &level_policy(3)),
+                GateDecision::Allow,
+                "level 3 {line}"
+            );
+            assert_eq!(
+                policy_eval(line, Mode::Drive, &level_policy(4)),
+                GateDecision::Allow,
+                "level 4 {line}"
+            );
+            match policy_eval(line, Mode::Drive, &level_policy(0)) {
+                GateDecision::Deny { code, .. } => assert_eq!(code, "autonomy_prepare"),
+                other => panic!("level 0 {line}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            policy_eval("type \"ahoj\"", Mode::Drive, &level_policy(2)),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn enter_after_typing_in_turn_is_send_class() {
+        let table = elements();
+        let ctx_level = |level: u8| {
+            let policy = level_policy(level);
+            let typed = GateContext::new(Mode::Drive)
+                .with_elements(&table)
+                .typed_in_turn(true);
+            evaluate_with_policy(&cmd("press enter"), &typed, &policy)
+        };
+        for key in ["enter", "return", "ctrl+enter", "shift+return"] {
+            let typed = GateContext::new(Mode::Drive)
+                .with_elements(&table)
+                .typed_in_turn(true);
+            match evaluate_with_policy(&cmd(&format!("press {key}")), &typed, &level_policy(2))
+            {
+                GateDecision::Confirm {
+                    reason, risk, summary
+                } => {
+                    assert_eq!(reason, "send_typed_text", "{key}");
+                    assert_eq!(risk, RiskLevel::High);
+                    assert!(summary.contains("Odeslat napsaný text"), "{summary}");
+                }
+                other => panic!("level 2 {key}: {other:?}"),
+            }
+            let typed = GateContext::new(Mode::Drive).typed_in_turn(true);
+            assert_eq!(
+                evaluate_with_policy(&cmd(&format!("press {key}")), &typed, &level_policy(3)),
+                GateDecision::Allow,
+                "level 3 {key}"
+            );
+        }
+        // Without typing earlier in the turn Enter stays harmless at level 2.
+        let plain = GateContext::new(Mode::Drive).with_elements(&table);
+        assert_eq!(
+            evaluate_with_policy(&cmd("press enter"), &plain, &level_policy(2)),
+            GateDecision::Allow
+        );
+        assert!(matches!(
+            ctx_level(2),
+            GateDecision::Confirm { reason: "send_typed_text", .. }
+        ));
+    }
+
+    #[test]
+    fn open_hardening_distinguishes_safe_targets_from_executables() {
+        let level4 = level_policy(4);
+        for target in [
+            "notepad",
+            "Downloads",
+            "calculator",
+            "https://example.com",
+            "http://example.com/path",
+        ] {
+            assert_eq!(
+                policy_eval(&format!("open \"{target}\""), Mode::Drive, &level4),
+                GateDecision::Allow,
+                "{target}"
+            );
+        }
+        for target in [
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "wsl",
+            "bash",
+            "regedit",
+            "explorer",
+            "mshta",
+            "rundll32",
+            "cscript",
+            "wscript",
+            "taskmgr",
+            "control",
+            "terminal",
+            "C:\\Windows\\System32\\cmd.exe",
+            "C:\\Users\\erik\\script.bat",
+            "\\\\server\\share\\tool.exe",
+            "./script.bat",
+            "folder/tool.py",
+            "setup.msi",
+            "notes.txt.lnk",
+            "script.ps1",
+            "helper.vbs",
+            "app.js",
+            "evil.hta",
+            "lib.jar",
+            "run.sh",
+            "regfile.reg",
+            "thing.scr",
+            "old.com",
+        ] {
+            for policy in [&level_policy(2), &level4] {
+                match policy_eval(&format!("open \"{target}\""), Mode::Drive, policy) {
+                    GateDecision::Confirm {
+                        reason, risk, summary, ..
+                    } => {
+                        assert_eq!(reason, "open_executable", "{target}");
+                        assert_eq!(risk, RiskLevel::High);
+                        assert!(summary.contains("Otevřít"), "{summary}");
+                        assert!(summary.contains("Může spustit program nebo skript"), "{summary}");
+                    }
+                    other => panic!("{target} at level {}: {other:?}", policy.level),
+                }
+            }
+        }
+        for target in [
+            "ms-settings:display",
+            "file:foo",
+            "file:///C:/Windows/System32/cmd.exe",
+            "shell:startup",
+            "custom:thing",
+        ] {
+            for policy in [&level_policy(2), &level4] {
+                match policy_eval(&format!("open \"{target}\""), Mode::Drive, policy) {
+                    GateDecision::Confirm {
+                        reason, risk, summary, ..
+                    } => {
+                        assert_eq!(reason, "open_scheme", "{target}");
+                        assert_eq!(risk, RiskLevel::High);
+                        assert!(summary.contains("neznámé schéma"), "{summary}");
+                    }
+                    other => panic!("{target} at level {}: {other:?}", policy.level),
+                }
+            }
+        }
+        // Mail draft stays policy-aware send-class.
+        match policy_eval("open \"mailto:a@b.cz\"", Mode::Drive, &level_policy(2)) {
+            GateDecision::Confirm { reason, risk, .. } => {
+                assert_eq!(reason, "open_mail_draft");
+                assert_eq!(risk, RiskLevel::Medium);
+            }
+            other => panic!("mailto level 2: {other:?}"),
+        }
+        assert_eq!(
+            policy_eval("open \"mailto:a@b.cz\"", Mode::Drive, &level_policy(3)),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn coordinate_clicks_on_risky_elements_use_label_risk_floor() {
+        use pilot_protocol::ElementRect;
+        let table = vec![
+            ElementInfo {
+                index: 1,
+                name: "Send".into(),
+                role: "Button".into(),
+                is_password: false,
+                rect: Some(ElementRect::new(100, 100, 80, 30)),
+            },
+            ElementInfo {
+                index: 2,
+                name: "Zaplatit objednávku".into(),
+                role: "Button".into(),
+                is_password: false,
+                rect: Some(ElementRect::new(200, 100, 80, 30)),
+            },
+            ElementInfo {
+                index: 3,
+                name: "Smazat vše".into(),
+                role: "Button".into(),
+                is_password: false,
+                rect: Some(ElementRect::new(300, 100, 80, 30)),
+            },
+            ElementInfo {
+                index: 4,
+                name: "Password".into(),
+                role: "Edit".into(),
+                is_password: true,
+                rect: Some(ElementRect::new(400, 100, 80, 30)),
+            },
+            ElementInfo {
+                index: 5,
+                name: "Search".into(),
+                role: "Button".into(),
+                is_password: false,
+                rect: Some(ElementRect::new(500, 100, 80, 30)),
+            },
+        ];
+        let eval_at = |line: &str, level: u8| {
+            let ctx = GateContext::new(Mode::Drive).with_elements(&table);
+            evaluate_with_policy(&cmd(line), &ctx, &level_policy(level))
+        };
+        // Inside Send: level 2 confirms, level 3 allows.
+        match eval_at("click 120 110", 2) {
+            GateDecision::Confirm {
+                reason, risk, summary, ..
+            } => {
+                assert_eq!(reason, "risky_element");
+                assert_eq!(risk, RiskLevel::High);
+                assert!(summary.contains("Send"), "{summary}");
+            }
+            other => panic!("level 2 send click: {other:?}"),
+        }
+        assert_eq!(eval_at("click 120 110", 3), GateDecision::Allow);
+        match eval_at("double 120 110", 2) {
+            GateDecision::Confirm { reason, risk, .. } => {
+                assert_eq!(reason, "risky_element");
+                assert_eq!(risk, RiskLevel::High);
+            }
+            other => panic!("double click send: {other:?}"),
+        }
+        // Payment confirms unless Full + opt-in.
+        match eval_at("click 220 110", 4) {
+            GateDecision::Confirm { reason, risk, .. } => {
+                assert_eq!(reason, "payment");
+                assert_eq!(risk, RiskLevel::High);
+            }
+            other => panic!("level 4 payment click: {other:?}"),
+        }
+        let full_pay = GatePolicy {
+            level: 4,
+            allow_payments: true,
+            ..GatePolicy::default()
+        };
+        let ctx = GateContext::new(Mode::Drive).with_elements(&table);
+        assert_eq!(
+            evaluate_with_policy(&cmd("click 220 110"), &ctx, &full_pay),
+            GateDecision::Allow
+        );
+        // Destructive confirms below Full, allows at Full.
+        match eval_at("click 320 110", 3) {
+            GateDecision::Confirm { reason, .. } => assert_eq!(reason, "risky_element"),
+            other => panic!("level 3 delete click: {other:?}"),
+        }
+        assert_eq!(eval_at("click 320 110", 4), GateDecision::Allow);
+        // Password element rects are ignored, ordinary elements and empty space allow.
+        assert_eq!(eval_at("click 420 110", 2), GateDecision::Allow);
+        assert_eq!(eval_at("click 520 110", 2), GateDecision::Allow);
+        assert_eq!(eval_at("click 50 50", 2), GateDecision::Allow);
+        // Clicking at/after the right edge does not match; the top-left corner does.
+        assert_eq!(eval_at("click 180 110", 2), GateDecision::Allow);
+        match eval_at("click 100 100", 2) {
+            GateDecision::Confirm { reason, .. } => assert_eq!(reason, "risky_element"),
+            other => panic!("corner click: {other:?}"),
+        }
     }
 }

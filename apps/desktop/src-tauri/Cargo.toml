@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "pilot-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pilot Desktop — native Tauri v2 tray shell and Settings app for Pilot"
 authors = ["Erik Ibolya"]
 license = "MIT"

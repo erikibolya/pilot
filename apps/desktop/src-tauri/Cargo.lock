@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-brain"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-capture"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jpeg-encoder",
  "thiserror 2.0.21",
@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "pilot-gate",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "open",
  "pilot-brain",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-gate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pilot-lines",
  "pilot-protocol",
@@ -2907,21 +2907,21 @@ dependencies = [
 
 [[package]]
 name = "pilot-lines"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "pilot-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pilot-settings"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "keyring",
  "serde",
@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-update"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-voice"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "reqwest 0.12.28",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-windows"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pilot-client",
  "pilot-lines",

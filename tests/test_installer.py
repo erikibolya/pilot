@@ -79,32 +79,26 @@ def test_launch_predava_argumenty():
     assert skript.count("run.py %*") == 3
 
 
-def test_release_workflow_ma_cistou_instalaci():
+def test_release_workflow_builds_rust_installer():
     workflow = _text(".github/workflows/release.yml")
 
-    assert "VERYSILENT" in workflow
-    assert "install.log" in workflow
-    assert "sys.prefix" in workflow
-    # Skrytí systémového Pythonu, aby test nebyl falešně zelený.
-    assert '-notmatch "python"' in workflow
-    # Import pilot.live musí běžet z $app, ne z checkoutu.
-    assert "Push-Location $app" in workflow
-    assert "pilot.live se nenačetl z instalace" in workflow
+    # Rust release: binárky + instalátor + SHA256SUMS + GitHub Release.
+    assert "scripts\\build-release.ps1" in workflow
+    assert "scripts\\build-installer.ps1" in workflow
+    assert "Pilot-Setup-" in workflow
+    assert "SHA256SUMS" in workflow
+    assert "softprops/action-gh-release" in workflow
+    assert "pilot-desktop.exe" in workflow
 
 
-def test_release_workflow_ma_live_smoke():
+def test_release_workflow_ships_tray_app_and_tests():
     workflow = _text(".github/workflows/release.yml")
 
-    assert "vendor_deps.ps1" in workflow
-    assert "import google.genai" in workflow
-    assert "--live-check" in workflow
-    assert "--live" in workflow
-    assert "GEMINI_API_KEY" in workflow
-    # Klíč se nikam necommituje, bere se jen z prostředí runneru.
-    assert "ci-placeholder" in workflow
-    # --live se startuje s limitem; jinak by reconnect loop mohl viset.
-    assert "WaitForExit(45000)" in workflow
-    assert "Stop-Process" in workflow
+    # Sestavení ověří workspace testy a přiloží tray aplikaci.
+    assert "cargo test --workspace" in workflow
+    assert "actions/setup-node" in workflow
+    assert "pilot-desktop.exe" in workflow
+    assert "SHA256SUMS" in workflow
 
 
 def test_release_checklist_obsahuje_live_smoke():

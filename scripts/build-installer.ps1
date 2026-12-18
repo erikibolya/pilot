@@ -27,10 +27,13 @@ if (-not $iscc) {
 }
 
 $distExe = Join-Path $repo 'dist\pilot.exe'
-if (-not (Test-Path -LiteralPath $distExe)) {
-    Write-Host 'dist\pilot.exe chybí, sestavuji release…'
+$distDesktop = Join-Path $repo 'dist\pilot-desktop.exe'
+if (-not (Test-Path -LiteralPath $distExe) -or -not (Test-Path -LiteralPath $distDesktop)) {
+    Write-Host 'dist\pilot.exe nebo dist\pilot-desktop.exe chybí, sestavuji release…'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-release.ps1')
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $distExe)) { throw 'build-release.ps1 selhal' }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $distExe) -or -not (Test-Path -LiteralPath $distDesktop)) {
+        throw 'build-release.ps1 selhal (chybí pilot.exe nebo pilot-desktop.exe)'
+    }
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $repo 'installer\pilot.ico'))) {

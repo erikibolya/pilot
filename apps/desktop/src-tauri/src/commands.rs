@@ -347,15 +347,97 @@ pub async fn test_brain(state: State<'_, AppState>, spec: String) -> Result<Stri
     .map_err(|error| format!("Preflight task failed: {error}"))?
 }
 
-/// Validates the selected STT engine. The live microphone/STT probe arrives
-/// with the voice runtime; until then this confirms the engine wiring honestly.
+/// Checks the selected STT engine configuration honestly without loading a
+/// model (which can take tens of seconds on first run).
 #[tauri::command]
-pub fn test_stt(engine: String) -> Result<String, String> {
+pub fn test_stt(state: State<'_, AppState>, engine: String) -> Result<String, String> {
     let kind = SttEngineKind::parse(&engine)
         .ok_or_else(|| format!("Unknown speech recognition engine: {engine}"))?;
-    Ok(format!(
-        "Engine '{kind}' is configured and recognised. Live microphone testing becomes available once the voice runtime is active."
-    ))
+    let config = state.config();
+    let store = state.secret_store();
+    let has_secret = |key: &str| {
+        store
+            .get(key)
+            .ok()
+            .flatten()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    match kind {
+        SttEngineKind::NativeOnnx => Err(
+            "The native ONNX engine is not implemented yet. Use local-gpu, local-cpu, cloud-http, cloud-stream or hybrid."
+                .to_string(),
+        ),
+        SttEngineKind::LocalGpu | SttEngineKind::LocalCpu => {
+            let python = pilot_voice::find_local_python(
+                std::env::var("PILOT_STT_PYTHON").ok().as_deref(),
+            )
+            .ok_or_else(|| {
+                "Local Python with faster-whisper was not found. Set PILOT_STT_PYTHON or use a cloud engine."
+                    .to_string()
+            })?;
+            let mut message = format!(
+                "Local engine '{kind}' is ready: Python {} and model '{}' (device {}). The worker starts when the settings are saved.",
+                python.display(),
+                config.voice.local_model,
+                if kind == SttEngineKind::LocalGpu {
+                    "cuda (falls back to CPU when unavailable)"
+                } else {
+                    "cpu"
+                }
+            );
+            if kind == SttEngineKind::LocalGpu && config.voice.local_model == "small" {
+                message.push_str(" Tip: 'medium' or 'large-v3-turbo' improves Czech accuracy on the RTX GPU.");
+            }
+            Ok(message)
+        }
+        SttEngineKind::CloudHttp => {
+            let base = config.voice.cloud_http_base_url.trim();
+            if base.is_empty() {
+                return Err("Cloud HTTP needs a base URL (for example https://api.groq.com/openai/v1).".to_string());
+            }
+            let loopback = base.starts_with("http://127.0.0.1")
+                || base.starts_with("http://localhost")
+                || base.starts_with("http://[::1]");
+            if !loopback && !has_secret("stt_cloud_http_api_key") {
+                return Err("Cloud HTTP needs an API key saved in Settings (local loopback endpoints may omit it).".to_string());
+            }
+            Ok(format!(
+                "Cloud HTTP looks configured: {} (model {}).",
+                base, config.voice.cloud_http_model
+            ))
+        }
+        SttEngineKind::CloudStream => {
+            if !has_secret("stt_cloud_stream_api_key") {
+                return Err("Cloud streaming needs a Deepgram API key saved in Settings.".to_string());
+            }
+            Ok(format!(
+                "Cloud streaming key is saved ({}); the streaming session connects when listening starts.",
+                config.voice.cloud_stream_provider
+            ))
+        }
+        SttEngineKind::Hybrid => {
+            let python = pilot_voice::find_local_python(
+                std::env::var("PILOT_STT_PYTHON").ok().as_deref(),
+            )
+            .ok_or_else(|| {
+                "Hybrid needs the local Python faster-whisper worker (not found).".to_string()
+            })?;
+            let cloud_ready = !config.voice.cloud_http_base_url.trim().is_empty()
+                && has_secret("stt_cloud_http_api_key");
+            if cloud_ready {
+                Ok(format!(
+                    "Hybrid is ready: local partials via {} and cloud final via {}.",
+                    python.display(),
+                    config.voice.cloud_http_base_url
+                ))
+            } else {
+                Ok(format!(
+                    "Hybrid will use local partials via {}, but cloud final is not configured yet, so final transcripts fall back to local.",
+                    python.display()
+                ))
+            }
+        }
+    }
 }
 
 /// `pilot-voice` currently captures the system default device (`WAVE_MAPPER`)
@@ -566,7 +648,7 @@ pub async fn diagnostics(app: AppHandle, state: State<'_, AppState>) -> Result<V
 /// here once actions run on their own.
 #[tauri::command]
 pub fn get_audit_log() -> Vec<String> {
-    Vec::new()
+    state::read_audit_tail(80)
 }
 
 #[cfg(test)]

@@ -97,6 +97,9 @@ export function BrainPage({ config, update }: PageProps) {
 
   return (
     <div className="space-y-5">
+      <Notice tone="info" icon={Info} title={t("brain.privacy.title")}>
+        {t("brain.privacy.body")}
+      </Notice>
       <SettingsCard
         icon={BrainCircuit}
         title={t("brain.provider.title")}

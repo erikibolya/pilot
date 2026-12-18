@@ -42,7 +42,7 @@ pub use chip::{show_chip_blocking, Chip};
 pub use confirm::{ConfirmBar, ConfirmDecision};
 pub use control_frame::{ControlFrame, ControlFrameState};
 pub use executor::WindowsExecutor;
-pub use listening::ListeningOverlay;
+pub use listening::{ListeningAction, ListeningOverlay};
 pub use stop::StopWatcher;
 
 /// True on a real Windows build.

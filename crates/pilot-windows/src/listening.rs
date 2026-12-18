@@ -1,12 +1,15 @@
 //! Listening / voice assistant state overlay.
 //!
-//! On Windows this is a top-most, click-through, non-activating layered popup
-//! owned by a dedicated UI thread: a bottom-centre dark-glass pill with an
-//! animated visualizer (listening waveform orb + bars, transcribing shimmer,
-//! thinking spinner, acting pulse) and an optional live partial transcript in a
-//! caption bubble above the pill. On other platforms it is a stub. In unit-test
-//! builds a no-op test double is selected so `cargo test` never creates desktop
-//! windows; the pure helpers below are always compiled and tested.
+//! On Windows this is a top-most, non-activating layered popup owned by a
+//! dedicated UI thread: a bottom-centre dark-glass pill with an animated
+//! visualizer (listening waveform orb + bars, transcribing shimmer, thinking
+//! spinner, acting pulse) and an optional live partial transcript in a caption
+//! bubble above the pill. The pill is click-through everywhere except on its
+//! two round control buttons (Pause/Play and Stop) in the listening and
+//! paused states, so the user can pause or stop without opening the app. On
+//! other platforms it is a stub. In unit-test builds a test double backed by
+//! real `tokio::sync::mpsc` channels is selected so `cargo test` never creates
+//! desktop windows; the pure helpers below are always compiled and tested.
 
 /// Amber accent (`#FFB020`).
 pub const LISTENING_ACCENT_AMBER: [u8; 3] = [0xFF, 0xB0, 0x20];
@@ -29,6 +32,12 @@ pub const LISTENING_MAX_PARTIAL_CHARS: usize = 120;
 pub const LISTENING_PILL_WIDTH: i32 = 460;
 /// Pill height in logical pixels at 96 DPI.
 pub const LISTENING_PILL_HEIGHT: i32 = 104;
+/// Diameter of a round overlay control button in logical pixels at 96 DPI.
+pub const LISTENING_BUTTON_SIZE: i32 = 34;
+/// Horizontal gap between the two control buttons in logical pixels.
+pub const LISTENING_BUTTON_GAP: i32 = 8;
+/// Distance from the pill's right edge to the stop button in logical pixels.
+pub const LISTENING_BUTTON_MARGIN: i32 = 16;
 /// Overlay window width in logical pixels (pill + glow margins).
 pub const LISTENING_WINDOW_WIDTH: i32 = 540;
 /// Overlay window height in logical pixels (caption area + pill + glow).
@@ -65,6 +74,66 @@ impl ListeningState {
             ListeningState::Thinking => "Planning the next step…",
             ListeningState::Acting => "Carrying out the action…",
         }
+    }
+}
+
+/// User action emitted by the controls inside the listening overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListeningAction {
+    /// Pause listening, or resume when the overlay is in the paused state.
+    TogglePause,
+    /// Stop listening / cancel the current session.
+    Stop,
+}
+
+/// Internal visual mode of the overlay: the four states of [`ListeningState`]
+/// plus the compact paused state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ListeningMode {
+    Listening,
+    Transcribing,
+    Thinking,
+    Acting,
+    Paused,
+}
+
+impl From<ListeningState> for ListeningMode {
+    fn from(state: ListeningState) -> Self {
+        match state {
+            ListeningState::Listening => ListeningMode::Listening,
+            ListeningState::Transcribing => ListeningMode::Transcribing,
+            ListeningState::Thinking => ListeningMode::Thinking,
+            ListeningState::Acting => ListeningMode::Acting,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl ListeningMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ListeningMode::Listening => ListeningState::Listening.label(),
+            ListeningMode::Transcribing => ListeningState::Transcribing.label(),
+            ListeningMode::Thinking => ListeningState::Thinking.label(),
+            ListeningMode::Acting => ListeningState::Acting.label(),
+            ListeningMode::Paused => "Paused",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ListeningMode::Listening => ListeningState::Listening.subtitle(),
+            ListeningMode::Transcribing => ListeningState::Transcribing.subtitle(),
+            ListeningMode::Thinking => ListeningState::Thinking.subtitle(),
+            ListeningMode::Acting => ListeningState::Acting.subtitle(),
+            ListeningMode::Paused => "Click play to resume",
+        }
+    }
+
+    /// Whether this mode shows the pill's control buttons.
+    pub fn has_controls(self) -> bool {
+        matches!(self, ListeningMode::Listening | ListeningMode::Paused)
     }
 }
 
@@ -182,6 +251,113 @@ pub fn listening_layout(work: (i32, i32, i32, i32), scale: f32) -> ListeningLayo
         pill_height,
         caption_bottom,
     }
+}
+
+/// A rectangle in overlay window (canvas) pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub(crate) struct ListeningRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[allow(dead_code)]
+impl ListeningRect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// Which control button an overlay pointer position hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ListeningControl {
+    /// Pause while listening, play/resume while paused.
+    TogglePause,
+    /// Stop listening / cancel the paused session.
+    Stop,
+}
+
+#[allow(dead_code)]
+impl ListeningControl {
+    /// Action emitted when this control is clicked.
+    pub fn action(self) -> ListeningAction {
+        match self {
+            ListeningControl::TogglePause => ListeningAction::TogglePause,
+            ListeningControl::Stop => ListeningAction::Stop,
+        }
+    }
+}
+
+/// Rectangles of the two pill control buttons (`[TogglePause, Stop]`),
+/// relative to the overlay window, or `None` when the mode hides the controls.
+/// The buttons are round, 34 logical px in diameter, vertically centred inside
+/// the pill and anchored to its right edge.
+#[allow(dead_code)]
+pub(crate) fn listening_controls(
+    layout: &ListeningLayout,
+    scale: f32,
+    mode: ListeningMode,
+) -> Option<[(ListeningControl, ListeningRect); 2]> {
+    use crate::helpers::scale_px;
+    if !mode.has_controls() {
+        return None;
+    }
+    let size = scale_px(LISTENING_BUTTON_SIZE, scale);
+    let gap = scale_px(LISTENING_BUTTON_GAP, scale);
+    let margin = scale_px(LISTENING_BUTTON_MARGIN, scale);
+    let pill_right = layout.pill_left + layout.pill_width;
+    let top = layout.pill_top + (layout.pill_height - size) / 2;
+    let bottom = top + size;
+    let stop_right = pill_right - margin;
+    let stop_left = stop_right - size;
+    let toggle_right = stop_left - gap;
+    let toggle_left = toggle_right - size;
+    let toggle = ListeningRect {
+        left: toggle_left,
+        top,
+        right: toggle_right,
+        bottom,
+    };
+    let stop = ListeningRect {
+        left: stop_left,
+        top,
+        right: stop_right,
+        bottom,
+    };
+    Some([
+        (ListeningControl::TogglePause, toggle),
+        (ListeningControl::Stop, stop),
+    ])
+}
+
+/// Hit-test a point in window-local pixels against the visible control
+/// buttons. Returns `None` outside the buttons, in the shadow/caption margins,
+/// and in modes without controls.
+#[allow(dead_code)]
+pub(crate) fn hit_listening_control(
+    layout: &ListeningLayout,
+    scale: f32,
+    mode: ListeningMode,
+    x: i32,
+    y: i32,
+) -> Option<ListeningControl> {
+    listening_controls(layout, scale, mode).and_then(|controls| {
+        controls
+            .iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(control, _)| *control)
+    })
 }
 
 #[cfg(all(windows, not(test)))]
@@ -337,5 +513,337 @@ mod tests {
         ] {
             assert!(!state.subtitle().is_empty());
         }
+    }
+
+    #[test]
+    fn paused_mode_and_control_actions() {
+        assert_eq!(ListeningMode::Paused.label(), "Paused");
+        assert_eq!(ListeningMode::Paused.subtitle(), "Click play to resume");
+        for state in [
+            ListeningState::Listening,
+            ListeningState::Transcribing,
+            ListeningState::Thinking,
+            ListeningState::Acting,
+        ] {
+            let mode = ListeningMode::from(state);
+            assert_eq!(mode.label(), state.label());
+            assert_eq!(mode.subtitle(), state.subtitle());
+        }
+        assert!(ListeningMode::Listening.has_controls());
+        assert!(ListeningMode::Paused.has_controls());
+        assert!(!ListeningMode::Transcribing.has_controls());
+        assert!(!ListeningMode::Thinking.has_controls());
+        assert!(!ListeningMode::Acting.has_controls());
+
+        assert_eq!(
+            ListeningControl::TogglePause.action(),
+            ListeningAction::TogglePause
+        );
+        assert_eq!(ListeningControl::Stop.action(), ListeningAction::Stop);
+    }
+
+    #[test]
+    fn control_buttons_layout_and_hit_testing() {
+        let layout = listening_layout((0, 0, 1920, 1040), 1.0);
+        let controls =
+            listening_controls(&layout, 1.0, ListeningMode::Listening).expect("listening controls");
+        let (toggle_control, toggle) = controls[0];
+        let (stop_control, stop) = controls[1];
+        assert_eq!(toggle_control, ListeningControl::TogglePause);
+        assert_eq!(stop_control, ListeningControl::Stop);
+
+        let pill_right = layout.pill_left + layout.pill_width;
+        let pill_cy = layout.pill_top + layout.pill_height / 2;
+        for rect in [toggle, stop] {
+            assert_eq!(rect.width(), LISTENING_BUTTON_SIZE);
+            assert_eq!(rect.height(), LISTENING_BUTTON_SIZE);
+            assert!(rect.left >= layout.pill_left);
+            assert!(rect.right <= pill_right);
+            assert!(rect.top >= layout.pill_top);
+            assert!(rect.bottom <= layout.pill_top + layout.pill_height);
+            assert_eq!(rect.top + rect.height() / 2, pill_cy);
+        }
+        // Both buttons sit in the right half of the pill, separated by the
+        // gap, and the stop button honours the right margin.
+        assert!(toggle.left > layout.pill_left + layout.pill_width / 2);
+        assert_eq!(toggle.right + LISTENING_BUTTON_GAP, stop.left);
+        assert_eq!(stop.right, pill_right - LISTENING_BUTTON_MARGIN);
+
+        // Hit-testing in the listening state: [pause][stop].
+        let mode = ListeningMode::Listening;
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, toggle.left, toggle.top),
+            Some(ListeningControl::TogglePause)
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, toggle.right - 1, toggle.bottom - 1),
+            Some(ListeningControl::TogglePause)
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, stop.left, stop.top),
+            Some(ListeningControl::Stop)
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, stop.right - 1, stop.bottom - 1),
+            Some(ListeningControl::Stop)
+        );
+        // Rectangles are half-open: the right/bottom edges are outside.
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, toggle.right, toggle.top),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, stop.right, stop.top),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, stop.left, stop.bottom),
+            None
+        );
+        // Gap between the buttons, pill body (icon and text area), caption
+        // area, glow margins and points outside the window never hit.
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, toggle.right + 1, toggle.top + 5),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, layout.pill_left + 56, pill_cy),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, layout.pill_left + 120, pill_cy),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(
+                &layout,
+                1.0,
+                mode,
+                layout.window_width / 2,
+                layout.caption_bottom - 5
+            ),
+            None
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, mode, layout.pill_left - 1, pill_cy),
+            None
+        );
+        assert_eq!(hit_listening_control(&layout, 1.0, mode, 0, 0), None);
+        assert_eq!(hit_listening_control(&layout, 1.0, mode, -5, -5), None);
+        assert_eq!(
+            hit_listening_control(
+                &layout,
+                1.0,
+                mode,
+                layout.window_width + 10,
+                layout.window_height + 10
+            ),
+            None
+        );
+
+        // Paused state: same two buttons, the left one is now play/resume.
+        let paused =
+            listening_controls(&layout, 1.0, ListeningMode::Paused).expect("paused controls");
+        assert_eq!(paused, controls);
+        assert_eq!(
+            hit_listening_control(
+                &layout,
+                1.0,
+                ListeningMode::Paused,
+                toggle.left + 4,
+                toggle.top + 4
+            ),
+            Some(ListeningControl::TogglePause)
+        );
+        assert_eq!(
+            hit_listening_control(
+                &layout,
+                1.0,
+                ListeningMode::Paused,
+                stop.right - 1,
+                stop.top
+            ),
+            Some(ListeningControl::Stop)
+        );
+        assert_eq!(
+            hit_listening_control(&layout, 1.0, ListeningMode::Paused, layout.pill_left + 20, pill_cy),
+            None
+        );
+
+        // Control buttons only exist and hit-test in the listening/paused modes.
+        for hidden in [
+            ListeningMode::Transcribing,
+            ListeningMode::Thinking,
+            ListeningMode::Acting,
+        ] {
+            assert!(listening_controls(&layout, 1.0, hidden).is_none());
+            for rect in [toggle, stop] {
+                let cx = rect.left + rect.width() / 2;
+                let cy = rect.top + rect.height() / 2;
+                assert_eq!(hit_listening_control(&layout, 1.0, hidden, cx, cy), None);
+            }
+        }
+
+        // At 150 % DPI the buttons scale with the layout and remain inside.
+        let scaled_layout = listening_layout((0, 0, 1920, 1040), 1.5);
+        let scaled = listening_controls(&scaled_layout, 1.5, ListeningMode::Listening)
+            .expect("scaled controls");
+        let scaled_toggle = scaled[0].1;
+        let scaled_stop = scaled[1].1;
+        assert_eq!(scaled_toggle.width(), 51);
+        assert_eq!(scaled_toggle.height(), 51);
+        assert_eq!(scaled_stop.width(), 51);
+        assert!(scaled_stop.right <= scaled_layout.pill_left + scaled_layout.pill_width - 24);
+        assert!(scaled_toggle.left > scaled_layout.pill_left + scaled_layout.pill_width / 2);
+        let tcx = scaled_toggle.left + scaled_toggle.width() / 2;
+        let tcy = scaled_toggle.top + scaled_toggle.height() / 2;
+        assert_eq!(
+            hit_listening_control(
+                &scaled_layout,
+                1.5,
+                ListeningMode::Listening,
+                tcx,
+                tcy
+            ),
+            Some(ListeningControl::TogglePause)
+        );
+        let scx = scaled_stop.left + scaled_stop.width() / 2;
+        let scy = scaled_stop.top + scaled_stop.height() / 2;
+        assert_eq!(
+            hit_listening_control(&scaled_layout, 1.5, ListeningMode::Paused, scx, scy),
+            Some(ListeningControl::Stop)
+        );
+
+        // An invalid scale falls back to 1.0, matching `listening_layout`.
+        assert_eq!(
+            listening_controls(&layout, f32::NAN, ListeningMode::Listening),
+            Some(controls)
+        );
+    }
+
+    #[test]
+    fn test_double_delivers_actions_from_controls() {
+        let overlay = ListeningOverlay::spawn().expect("test double spawn");
+        let mut rx = overlay
+            .take_action_receiver()
+            .expect("first take returns the receiver");
+        assert!(
+            overlay.take_action_receiver().is_none(),
+            "second take returns None"
+        );
+
+        // Hidden overlay: clicks are not delivered.
+        assert!(!overlay.click_control(ListeningControl::Stop));
+        assert!(rx.try_recv().is_err());
+
+        overlay.show_listening();
+        assert!(overlay.click_control(ListeningControl::TogglePause));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
+        assert!(overlay.click_control(ListeningControl::Stop));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
+
+        // Paused: play emits TogglePause, stop emits Stop.
+        overlay.show_paused();
+        assert!(overlay.click_control(ListeningControl::TogglePause));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
+        assert!(overlay.click_control(ListeningControl::Stop));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
+
+        // Transcribing / thinking / acting hide the controls.
+        for show in [
+            ListeningOverlay::show_transcribing as fn(&ListeningOverlay),
+            ListeningOverlay::show_thinking,
+            ListeningOverlay::show_acting,
+        ] {
+            show(&overlay);
+            assert!(!overlay.click_control(ListeningControl::TogglePause));
+            assert!(!overlay.click_control(ListeningControl::Stop));
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Test hook: simulated actions arrive through the same channel.
+        overlay.push_action(ListeningAction::Stop);
+        overlay.push_action(ListeningAction::TogglePause);
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
+        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_double_show_paused_and_hide_transitions() {
+        let overlay = ListeningOverlay::spawn().expect("test double spawn");
+        assert!(!overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Listening);
+
+        // Listening with a partial caption.
+        overlay.show_listening();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Listening);
+        overlay.set_partial("  ahoj   svete ");
+        assert_eq!(overlay.partial(), "ahoj svete");
+
+        // Paused clears/hides the partial caption and stays visible.
+        overlay.show_paused();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Paused);
+        assert_eq!(overlay.partial(), "");
+        overlay.set_partial("stale partial while paused");
+        assert_eq!(overlay.partial(), "", "caption stays hidden while paused");
+
+        // Resume: show_listening switches back; partial works again.
+        overlay.show_listening();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Listening);
+        assert_eq!(overlay.partial(), "");
+        overlay.set_partial("novy text");
+        assert_eq!(overlay.partial(), "novy text");
+
+        // Paused -> hide clears everything; show_paused from hidden re-shows.
+        overlay.show_paused();
+        overlay.hide();
+        assert!(!overlay.is_visible());
+        assert_eq!(overlay.partial(), "");
+        overlay.show_paused();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Paused);
+        assert_eq!(overlay.partial(), "");
+
+        // Other states switch away from paused and the overlay stays visible.
+        overlay.show_transcribing();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Transcribing);
+        overlay.show_paused();
+        overlay.show_thinking();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Thinking);
+        overlay.show_paused();
+        overlay.show_acting();
+        assert!(overlay.is_visible());
+        assert_eq!(overlay.mode(), ListeningMode::Acting);
+
+        overlay.hide();
+        assert!(!overlay.is_visible());
+        assert_eq!(overlay.partial(), "");
+    }
+
+    #[test]
+    fn overlay_and_action_types_are_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_action_traits<T: Send + Sync + Copy + Clone + PartialEq + Eq + std::fmt::Debug>() {
+        }
+        assert_send_sync::<ListeningOverlay>();
+        assert_action_traits::<ListeningAction>();
+
+        let action = ListeningAction::TogglePause;
+        let copied = action;
+        assert_eq!(action, copied);
+        assert_ne!(ListeningAction::TogglePause, ListeningAction::Stop);
+        assert!(format!("{:?}", ListeningAction::Stop).contains("Stop"));
+
+        // The handle is Sync, so it can be shared and the receiver taken from
+        // another thread.
+        let overlay = std::sync::Arc::new(ListeningOverlay::spawn().expect("test double spawn"));
+        let handle = std::thread::spawn(move || overlay.take_action_receiver().is_some());
+        assert!(handle.join().expect("thread joins"));
     }
 }

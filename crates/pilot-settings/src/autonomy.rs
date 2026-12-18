@@ -162,10 +162,9 @@ impl PilotConfig {
             allow_actions: level != AutonomyLevel::Prepare,
             confirm_all: level == AutonomyLevel::ConfirmEverything,
             confirm_destructive: level != AutonomyLevel::Full,
-            allow_send_without_confirm: matches!(
-                level,
-                AutonomyLevel::Independent | AutonomyLevel::Full
-            ),
+            allow_send_without_confirm: level == AutonomyLevel::Full
+                || (level == AutonomyLevel::Independent
+                    && self.autonomy.allow_send_without_confirm),
             allow_passwords: level.as_u8() >= AutonomyLevel::Independent.as_u8()
                 && self.autonomy.allow_passwords,
             allow_payments: level == AutonomyLevel::Full && self.autonomy.allow_payments,
@@ -261,11 +260,12 @@ mod tests {
     #[test]
     fn autonomy_policy_truth_table_all_levels_without_opt_in() {
         // level, allow_actions, confirm_all, confirm_destructive, allow_send_without_confirm
+        // Without the explicit send opt-in, sending always asks for confirmation.
         let expected = [
             (0u8, false, false, true, false),
             (1, true, true, true, false),
             (2, true, false, true, false),
-            (3, true, false, true, true),
+            (3, true, false, true, false),
             (4, true, false, false, true),
         ];
         for (raw, allow_actions, confirm_all, confirm_destructive, allow_send) in expected {
@@ -327,7 +327,7 @@ mod tests {
                 let policy = config.autonomy_policy();
                 assert_eq!(
                     policy.allow_send_without_confirm,
-                    level >= 3,
+                    level == 4 || (flag && level == 3),
                     "level {level}, flag {flag}"
                 );
             }
@@ -340,6 +340,7 @@ mod tests {
         config.autonomy.level = 200;
         config.autonomy.allow_passwords = true;
         config.autonomy.allow_payments = true;
+        config.autonomy.allow_send_without_confirm = true;
         assert_eq!(config.autonomy_level(), AutonomyLevel::Full);
         let policy = config.autonomy_policy();
         assert_eq!(policy.level, AutonomyLevel::Full);

@@ -132,7 +132,7 @@ export const en = {
       releaseNotes: "Release notes",
       install: "Download & install",
       installing: "Downloading & installing…",
-      installSuccess: "Update installer finished. Pilot will restart when installation completes.",
+      installSuccess: "Update installer started. Pilot may close while updating — open it again from the tray afterwards.",
       installer: "Installer: {name}",
       viewRelease: "View release on GitHub",
     },
@@ -190,7 +190,7 @@ export const en = {
       },
       "native-onnx": {
         name: "Native ONNX",
-        description: "Built-in ONNX runtime — no Python or GPU setup required.",
+        description: "Planned native ONNX runtime — not implemented yet; selecting it reports a clear error.",
       },
       "cloud-http": {
         name: "Cloud HTTP",
@@ -199,12 +199,12 @@ export const en = {
       },
       "cloud-stream": {
         name: "Cloud streaming",
-        description: "Live partial transcripts over WebSocket with Deepgram.",
+        description: "Deepgram WebSocket session — connects when an utterance ends (no live partials in the runtime yet).",
       },
       hybrid: {
         name: "Hybrid",
         description:
-          "Stream partials from the cloud, then transcribe the final sentence with your chosen engine.",
+          "Local partial transcripts while you speak, then the final sentence through your cloud transcription endpoint (falls back to local if cloud is not configured).",
       },
     },
     settings: {
@@ -220,7 +220,7 @@ export const en = {
     },
     device: {
       label: "Device",
-      hint: "Auto uses CUDA when available and falls back to the CPU.",
+      hint: "Local GPU tries CUDA first and falls back to the CPU engine; local CPU never uses CUDA.",
       auto: "Auto",
       cuda: "CUDA (GPU)",
       cpu: "CPU",
@@ -232,7 +232,7 @@ export const en = {
       en: "English (en)",
     },
     nativeNote:
-      "The native ONNX engine ships with a bundled multilingual model. Only the recognition language can be changed here.",
+      "The native ONNX engine is not implemented yet. Use local-gpu, local-cpu, cloud-http, cloud-stream or hybrid.",
     cloudHttp: {
       baseUrl: {
         label: "API base URL",
@@ -270,7 +270,7 @@ export const en = {
       testing: "Testing…",
       successTitle: "Test completed",
       errorTitle: "Test failed",
-      hint: "Checks that the selected engine configuration is accepted.",
+      hint: "Validates the engine configuration (dependencies, URL and saved key); it does not load the model or open the microphone.",
     },
     activation: {
       title: "Activation & input",
@@ -316,6 +316,10 @@ export const en = {
     },
   },
   brain: {
+    privacy: {
+      title: "What leaves this computer",
+      body: "When you speak or run a task, Pilot sends your request text, voice transcript and (when Vision is on) a screenshot of the primary monitor to the selected provider: local OpenCode on this computer, or the cloud provider you configured. API keys stay in Windows Credential Manager and are never written to config.json. There is no telemetry.",
+    },
     provider: {
       title: "Model provider",
       description:
@@ -400,7 +404,7 @@ export const en = {
       "The endpoint URL is read from the PILOT_OPENAI_BASE_URL environment variable; the API key is loaded from the secure store.",
     ollamaNote: "Ollama is expected at http://127.0.0.1:11434/v1. Override it with OLLAMA_BASE_URL.",
     fakeNote: "No network or API key is needed. Pilot replies with a deterministic demo plan.",
-    autoNote: "Pilot picks the best available provider automatically — no extra credentials required.",
+    autoNote: "Uses local OpenCode when running; otherwise falls back to the offline fake:demo planner (dry-run only on a real desktop).",
     keyNote: "The key is stored in Windows Credential Manager and never written to config.json.",
     behaviour: {
       title: "Behaviour",
@@ -423,7 +427,7 @@ export const en = {
     },
     fastModel: {
       label: "Fast model",
-      description: "Optional lighter model for quick routing and simple replies.",
+      description: "Reserved for future fast routing (stored only; not used yet).",
       placeholder: "e.g. deepseek/deepseek-flash",
     },
     test: {

@@ -216,7 +216,9 @@ async fn confirmation_denied_does_not_dispatch_command() {
                 name: "Send".to_string(),
                 role: "Button".to_string(),
                 is_password: false,
+                rect: None,
             }],
+            secure_focus: false,
         },
     )
     .await;
@@ -330,7 +332,9 @@ async fn confirmation_approved_dispatches_command() {
                 name: "Send".to_string(),
                 role: "Button".to_string(),
                 is_password: false,
+                rect: None,
             }],
+            secure_focus: false,
         },
     )
     .await;
@@ -408,7 +412,9 @@ async fn stop_cancels_task_waiting_for_confirmation() {
                 name: "Send".to_string(),
                 role: "Button".to_string(),
                 is_password: false,
+                rect: None,
             }],
+            secure_focus: false,
         },
     )
     .await;
@@ -902,6 +908,7 @@ async fn send_elements_and_text(ws: &mut Ws, session: &str, elements: Vec<Elemen
         &ClientToBrain::Elements {
             session: session.to_string(),
             elements,
+            secure_focus: false,
         },
     )
     .await;
@@ -922,6 +929,7 @@ async fn session_autonomy_changes_gate_behavior_for_same_script() {
         name: "Send".to_string(),
         role: "Button".to_string(),
         is_password: false,
+        rect: None,
     }];
     let script = "plan: press #2\ndone \"\"";
 
@@ -1199,6 +1207,235 @@ async fn instant_commands_respect_session_autonomy() {
         }
     }
     assert!(saw_deny_log, "level 0 must log autonomy_prepare");
+    drop(ws);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn secure_focus_from_elements_requires_password_opt_in_for_typing() {
+    let handle = start_brain(fake_config()).await.expect("start brain");
+    let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+    send_client(
+        &mut ws,
+        &ClientToBrain::SessionCreate(SessionCreate {
+            protocol: PROTOCOL_VERSION,
+            client: "pilot-brain-test/0.1.0".to_string(),
+            platform: Platform::Fake,
+            mode: Mode::Drive,
+            private_app: None,
+            language: Some("cs".to_string()),
+            autonomy: Some(AutonomySettings {
+                level: 2,
+                ..AutonomySettings::default()
+            }),
+        }),
+    )
+    .await;
+    let session = match recv_msg(&mut ws).await {
+        BrainToClient::SessionCreated(created) => created.session,
+        other => panic!("expected session_created, got {other:?}"),
+    };
+
+    send_client(
+        &mut ws,
+        &ClientToBrain::Elements {
+            session: session.clone(),
+            elements: vec![],
+            secure_focus: true,
+        },
+    )
+    .await;
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "plan: type \"tajne\"\ndone \"\"".to_string(),
+        },
+    )
+    .await;
+
+    let confirm_id = loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::ConfirmationRequest {
+                confirm_id,
+                summary,
+                risk,
+                ..
+            } => {
+                assert!(summary.contains("heslem"), "{summary}");
+                assert_eq!(risk, RiskLevel::High);
+                break confirm_id;
+            }
+            BrainToClient::Commands { .. } => panic!("secure typing dispatched before confirmation"),
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => panic!("task finished before confirmation"),
+            _ => {}
+        }
+    };
+
+    send_client(
+        &mut ws,
+        &ClientToBrain::ConfirmationReply {
+            session: session.clone(),
+            confirm_id,
+            approved: false,
+        },
+    )
+    .await;
+
+    let mut saw_commands = false;
+    let mut saw_denied_log = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Commands { .. } => saw_commands = true,
+            BrainToClient::Log { message, .. } if message.contains("Nepotvrzeno") => {
+                saw_denied_log = true;
+            }
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(!saw_commands, "denied secure typing must not dispatch");
+    assert!(saw_denied_log, "expected Czech denial log");
+
+    drop(ws);
+    let mut handle = handle;
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn demo_provider_is_dry_run_only_on_real_platforms() {
+    let handle = start_brain(fake_config()).await.expect("start brain");
+    let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+    send_client(
+        &mut ws,
+        &ClientToBrain::SessionCreate(SessionCreate {
+            protocol: PROTOCOL_VERSION,
+            client: "pilot-brain-test/0.1.0".to_string(),
+            platform: Platform::Windows,
+            mode: Mode::Drive,
+            private_app: None,
+            language: Some("cs".to_string()),
+            autonomy: Some(AutonomySettings {
+                level: 4,
+                ..AutonomySettings::default()
+            }),
+        }),
+    )
+    .await;
+    let session = match recv_msg(&mut ws).await {
+        BrainToClient::SessionCreated(created) => created,
+        other => panic!("expected session_created, got {other:?}"),
+    };
+    assert_eq!(session.provider.as_deref(), Some("fake:demo"));
+    let session = session.session;
+
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "plan: click 10 20\ndone \"\"".to_string(),
+        },
+    )
+    .await;
+
+    let mut logs: Vec<(String, String)> = Vec::new();
+    let mut saw_commands = false;
+    let mut saw_confirmation = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Log { level, message, .. } => logs.push((level, message)),
+            BrainToClient::Commands { .. } => saw_commands = true,
+            BrainToClient::ConfirmationRequest { .. } => saw_confirmation = true,
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_commands,
+        "demo provider must never dispatch raw Commands to a real desktop"
+    );
+    assert!(!saw_confirmation, "demo dry-run must not ask for confirmations");
+    assert!(
+        logs.iter().any(|(level, message)| {
+            level == "warn"
+                && message.contains("Demo provider běží jen v dry-run; nastav OpenCode/model pro reálné akce.")
+        }),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|(level, message)| level == "info" && message.contains("Demo (dry-run): click 10 20")),
+        "{logs:?}"
+    );
+
+    // Instant commands in the demo are also dry-run only on a real platform.
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session: session.clone(),
+            text: "scroll down".to_string(),
+        },
+    )
+    .await;
+    let mut saw_commands = false;
+    let mut saw_dry_log = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Log { message, .. }
+                if message.contains("Demo (dry-run): scroll 960 540 0 -3") =>
+            {
+                saw_dry_log = true;
+            }
+            BrainToClient::Commands { .. } => saw_commands = true,
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(!saw_commands, "demo instant command must not dispatch");
+    assert!(saw_dry_log, "expected demo dry-run log for instant command");
+
+    drop(ws);
+    let mut handle = handle;
+    handle.shutdown();
+
+    // On the fake platform (CLI/tests) the demo provider still dispatches.
+    let (mut handle, mut ws, session) =
+        connect_and_create(fake_config(), Mode::Drive, Some("cs")).await;
+    send_client(
+        &mut ws,
+        &ClientToBrain::UserText {
+            session,
+            text: "plan: click 10 20\ndone \"\"".to_string(),
+        },
+    )
+    .await;
+    let mut dispatched = false;
+    loop {
+        match recv_msg(&mut ws).await {
+            BrainToClient::Commands { commands, .. } => {
+                assert_eq!(commands[0].line, "click 10 20");
+                dispatched = true;
+            }
+            BrainToClient::TaskUpdate {
+                status: TaskStatus::Done,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(dispatched, "fake platform demo must still dispatch commands");
     drop(ws);
     handle.shutdown();
 }

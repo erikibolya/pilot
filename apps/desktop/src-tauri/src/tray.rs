@@ -5,7 +5,8 @@
 //! Check for Updates, separator, Quit Pilot. Left click toggles the Settings
 //! window (hide when visible and focused, otherwise show + focus).
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::image::Image;
+use tauri::menu::{IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, Wry};
 
@@ -14,10 +15,10 @@ use crate::state::{self, AppState};
 /// Tray icon identifier registered with Tauri.
 pub const TRAY_ID: &str = "pilot-tray";
 
-/// Managed tray menu handles whose labels change at runtime.
+/// Managed tray menu handles whose labels/icons change at runtime.
 pub struct TrayHandles {
-    /// "Pause Listening" / "Resume Listening" item.
-    pub toggle_listening: MenuItem<Wry>,
+    /// "Pause Listening" / "Resume Listening" item with pause/play icon.
+    pub toggle_listening: IconMenuItem<Wry>,
 }
 
 /// Label of the listening toggle menu item for the current state.
@@ -29,16 +30,31 @@ pub fn toggle_listening_label(listening: bool) -> &'static str {
     }
 }
 
+/// Icon bytes for the listening toggle: pause bars while listening, play
+/// triangle while paused.
+pub fn toggle_listening_icon_bytes(listening: bool) -> &'static [u8] {
+    if listening {
+        include_bytes!("../icons/menu-pause.png")
+    } else {
+        include_bytes!("../icons/menu-play.png")
+    }
+}
+
+fn toggle_listening_icon(listening: bool) -> tauri::Result<Image<'static>> {
+    Image::from_bytes(toggle_listening_icon_bytes(listening))
+}
+
 /// Registers the Pilot tray icon and its menu.
 pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
     let listening = app.state::<AppState>().is_listening();
 
     let open_settings = MenuItem::with_id(app, "open-settings", "Open Settings", true, None::<&str>)?;
-    let toggle_listening = MenuItem::with_id(
+    let toggle_listening = IconMenuItem::with_id(
         app,
         "toggle-listening",
         toggle_listening_label(listening),
         true,
+        Some(toggle_listening_icon(listening)?),
         None::<&str>,
     )?;
     let check_updates =
@@ -135,12 +151,15 @@ pub fn toggle_listening_from_tray(app: &AppHandle) {
     state::emit_toggle_listening(app, enabled);
 }
 
-/// Keeps the tray toggle menu item text in sync with the listening state.
+/// Keeps the tray toggle menu item text and icon in sync with the listening state.
 pub fn update_tray_toggle(app: &AppHandle, listening: bool) {
     if let Some(handles) = app.try_state::<TrayHandles>() {
         let _ = handles
             .toggle_listening
             .set_text(toggle_listening_label(listening));
+        if let Ok(icon) = toggle_listening_icon(listening) {
+            let _ = handles.toggle_listening.set_icon(Some(icon));
+        }
     }
 }
 

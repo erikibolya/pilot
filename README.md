@@ -6,7 +6,7 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.0** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.1** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
@@ -20,7 +20,7 @@ Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like
 - **Any brain** — OpenCode locally (`opencode:deepseek/deepseek-flash`), OpenAI-compatible endpoints with SSE streaming (OpenRouter, DeepSeek, OpenAI, Ollama, LM Studio, vLLM), or the offline `fake:demo`.
 - **Instant commands** — common requests (`scroll down`, `next tab`, `zoom in`, `open notepad`, `type …`) run without a model call through the same safety gate.
 - **MCP server** — expose Pilot to Claude Code, Codex and Cursor over stdio: `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`.
-- **Installer + in-app updates** — signed-checksum GitHub Release installer (`Pilot-Setup-<version>.exe`), one-click update check and silent install from Settings or `pilot update`.
+- **Installer + in-app updates** — GitHub Release installer (`Pilot-Setup-<version>.exe`) verified against the release's `SHA256SUMS` (not code-signed yet), one-click update check and silent install from Settings or `pilot update`.
 
 ## Install
 
@@ -29,7 +29,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.0.exe
+dist\Pilot-Setup-0.2.1.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.

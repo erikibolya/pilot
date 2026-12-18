@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use pilot_client::Executor;
 use pilot_lines::{Button, Command, PointTarget};
-use pilot_protocol::{ElementInfo, Mode};
+use pilot_protocol::{ElementInfo, ElementRect, Mode};
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -50,6 +50,8 @@ const DRAG_STEPS: i64 = 12;
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(15);
 /// Number of keyboard events per `SendInput` call while typing.
 const TYPE_BATCH: usize = 64;
+/// Maximum wheel notches per axis for one `scroll` command.
+const MAX_SCROLL_NOTCHES: i32 = 120;
 
 /// Desktop executor backed by Windows APIs: `SendInput`/`ShellExecuteW` for
 /// raw `Drive` actions and UI Automation for element snapshots and `#N`
@@ -312,12 +314,7 @@ impl Executor for WindowsExecutor {
         self.snapshot
             .entries
             .iter()
-            .map(|entry| ElementInfo {
-                index: entry.index,
-                name: entry.name.clone(),
-                role: entry.role.clone(),
-                is_password: entry.is_password,
-            })
+            .map(element_info_from_entry)
             .collect()
     }
 
@@ -599,15 +596,41 @@ fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
     result
 }
 
+/// Convert an element snapshot entry into the wire element table, including
+/// its bounding rectangle when UIA reported a valid one.
+fn element_info_from_entry(entry: &uia::SnapshotEntry) -> ElementInfo {
+    let rect = entry
+        .rect
+        .filter(|rect| rect.is_valid())
+        .map(|rect| ElementRect::new(rect.left, rect.top, rect.width(), rect.height()));
+    ElementInfo {
+        index: entry.index,
+        name: entry.name.clone(),
+        role: entry.role.clone(),
+        is_password: entry.is_password,
+        rect,
+    }
+}
+
+/// Clamp wheel notches to a safe range and convert them to `mouseData` units.
+/// Pure integer math: no overflow even for extreme plan values.
+fn scroll_delta_units(notches: i32) -> i32 {
+    notches
+        .clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES)
+        .saturating_mul(WHEEL_DELTA as i32)
+}
+
 fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
     move_cursor(x, y)?;
     thread::sleep(MOVE_SETTLE);
     let mut inputs = Vec::new();
+    let dy = dy.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+    let dx = dx.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
     if dy != 0 {
         inputs.push(mouse_input(
             0,
             0,
-            dy.saturating_mul(WHEEL_DELTA as i32) as u32,
+            scroll_delta_units(dy) as u32,
             MOUSEEVENTF_WHEEL,
         ));
     }
@@ -615,7 +638,7 @@ fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
         inputs.push(mouse_input(
             0,
             0,
-            dx.saturating_mul(WHEEL_DELTA as i32) as u32,
+            scroll_delta_units(dx) as u32,
             MOUSEEVENTF_HWHEEL,
         ));
     }
@@ -1147,6 +1170,50 @@ mod tests {
             assert_eq!(inputs[0].Anonymous.ki.wScan, 0xD83D);
             assert_eq!(inputs[2].Anonymous.ki.wScan, 0xDE00);
         }
+    }
+
+    #[test]
+    fn scroll_deltas_are_clamped_and_do_not_overflow() {
+        let delta = WHEEL_DELTA as i32;
+        assert_eq!(scroll_delta_units(0), 0);
+        assert_eq!(scroll_delta_units(3), 3 * delta);
+        assert_eq!(scroll_delta_units(-3), -3 * delta);
+        assert_eq!(scroll_delta_units(120), 120 * delta);
+        assert_eq!(scroll_delta_units(-120), -120 * delta);
+        assert_eq!(scroll_delta_units(121), 120 * delta);
+        assert_eq!(scroll_delta_units(-121), -120 * delta);
+        assert_eq!(scroll_delta_units(i32::MAX), 120 * delta);
+        assert_eq!(scroll_delta_units(i32::MIN), -120 * delta);
+        // Negative deltas survive the u32 wire encoding bit-for-bit.
+        assert_eq!(scroll_delta_units(-1) as u32, (-delta) as u32);
+    }
+
+    #[test]
+    fn element_info_carries_valid_rect_only() {
+        let mut base = entry(3, "Send", false);
+        base.rect = None;
+        assert_eq!(element_info_from_entry(&base).rect, None);
+
+        base.rect = Some(uia::ElementRect {
+            left: 10,
+            top: 20,
+            right: 10,
+            bottom: 50,
+        });
+        assert_eq!(element_info_from_entry(&base).rect, None);
+
+        base.rect = Some(uia::ElementRect {
+            left: 10,
+            top: 20,
+            right: 110,
+            bottom: 60,
+        });
+        let info = element_info_from_entry(&base);
+        assert_eq!(info.rect, Some(ElementRect::new(10, 20, 100, 40)));
+        assert_eq!(info.index, 3);
+        assert_eq!(info.name, "Send");
+        assert_eq!(info.role, "textové pole");
+        assert!(!info.is_password);
     }
 
     #[test]

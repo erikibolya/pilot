@@ -5,8 +5,9 @@
 //! The runtime watches the persisted settings generation and rebuilds its STT
 //! engine, embedded brain and hotkey when settings/secrets change.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pilot_brain::{start_brain, BrainConfig, BrainHandle};
@@ -19,8 +20,8 @@ use pilot_voice::{
     SttConfig, SttEngine, SAMPLE_RATE,
 };
 use pilot_windows::{
-    Chip, ConfirmBar, ConfirmDecision, ControlFrame, ControlFrameState, ListeningOverlay,
-    StopWatcher, WindowsExecutor,
+    Chip, ConfirmBar, ConfirmDecision, ControlFrame, ControlFrameState, ListeningAction,
+    ListeningOverlay, StopWatcher, WindowsExecutor,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -28,8 +29,7 @@ use crate::state::{self, AppState, STATUS_LISTENING, STATUS_THINKING, STATUS_TRA
 
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(400);
-const MAX_TURN: Duration = Duration::from_secs(20);
-const CHIP_LINGER: Duration = Duration::from_millis(2200);
+const MAX_TURN: Duration = Duration::from_secs(32);
 
 /// Starts the voice runtime on its own background thread.
 pub fn start(app: AppHandle) {
@@ -71,6 +71,23 @@ fn transition(app: &AppHandle, status: &str, detail: impl Into<String>) {
     state::emit_status(app, &snapshot);
 }
 
+/// User toggled listening from the tray or Settings.
+fn set_listening_external(app: &AppHandle, enabled: bool) {
+    let snapshot = {
+        let state = app.state::<AppState>();
+        state.apply_listening(enabled)
+    };
+    crate::tray::update_tray_toggle(app, enabled);
+    state::emit_status(app, &snapshot);
+    state::emit_toggle_listening(app, enabled);
+}
+
+fn original_env_backup() -> &'static Mutex<HashMap<&'static str, Option<std::ffi::OsString>>> {
+    static BACKUP: OnceLock<Mutex<HashMap<&'static str, Option<std::ffi::OsString>>>> =
+        OnceLock::new();
+    BACKUP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn apply_brain_secrets(app: &AppHandle) {
     let store = app.state::<AppState>().secret_store_arc();
     for (secret_key, env_name) in [
@@ -82,10 +99,31 @@ fn apply_brain_secrets(app: &AppHandle) {
             "PILOT_OPENAI_API_KEY",
         ),
     ] {
-        if let Ok(Some(value)) = store.get(secret_key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                std::env::set_var(env_name, trimmed);
+        {
+            let mut backup = original_env_backup()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            backup
+                .entry(env_name)
+                .or_insert_with(|| std::env::var_os(env_name));
+        }
+        match store.get(secret_key) {
+            Ok(Some(value)) if !value.trim().is_empty() => {
+                std::env::set_var(env_name, value.trim());
+            }
+            // Deleted secret: restore the environment the user started with
+            // (never delete their pre-existing OS env key).
+            Ok(_) | Err(_) => {
+                let original = original_env_backup()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(env_name)
+                    .cloned()
+                    .flatten();
+                match original {
+                    Some(value) => std::env::set_var(env_name, value),
+                    None => std::env::remove_var(env_name),
+                }
             }
         }
     }
@@ -116,15 +154,37 @@ fn cloud_stream_config(app: &AppHandle, config: &PilotConfig) -> CloudStreamConf
 }
 
 fn build_engine(app: &AppHandle, config: &PilotConfig) -> Result<SttEngine, String> {
-    let voice = &config.voice;
-    let kind = match voice.engine {
+    let kind = map_engine_kind(config.voice.engine);
+    match build_engine_kind(app, config, kind) {
+        Ok(engine) => Ok(engine),
+        Err(primary_error) if kind == EngineKind::LocalGpu => {
+            // CUDA libraries can be missing or broken: fall back to the CPU
+            // worker instead of leaving the app permanently stuck on an error.
+            build_engine_kind(app, config, EngineKind::LocalCpu).map_err(|cpu_error| {
+                format!("local-gpu: {primary_error}; local-cpu: {cpu_error}")
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn map_engine_kind(kind: SttEngineKind) -> EngineKind {
+    match kind {
         SttEngineKind::LocalGpu => EngineKind::LocalGpu,
         SttEngineKind::LocalCpu => EngineKind::LocalCpu,
         SttEngineKind::NativeOnnx => EngineKind::NativeOnnx,
         SttEngineKind::CloudHttp => EngineKind::CloudHttp,
         SttEngineKind::CloudStream => EngineKind::CloudStream,
         SttEngineKind::Hybrid => EngineKind::Hybrid,
-    };
+    }
+}
+
+fn build_engine_kind(
+    app: &AppHandle,
+    config: &PilotConfig,
+    kind: EngineKind,
+) -> Result<SttEngine, String> {
+    let voice = &config.voice;
     let python = find_local_python(std::env::var("PILOT_STT_PYTHON").ok().as_deref())
         .unwrap_or_else(|| PathBuf::from("python.exe"));
     let device = match kind {
@@ -180,6 +240,29 @@ fn build_engine(app: &AppHandle, config: &PilotConfig) -> Result<SttEngine, Stri
         cloud_stream,
     })
     .map_err(|error| error.to_string())
+}
+
+/// Fingerprints for the expensive resources: STT engine and embedded brain.
+/// Includes relevant secret values so key changes in Settings rebuild them,
+/// while appearance/language/autonomy edits do not restart the worker.
+fn runtime_keys(app: &AppHandle, config: &PilotConfig) -> (String, String) {
+    let store = app.state::<AppState>().secret_store_arc();
+    let secret = |key: &str| store.get(key).ok().flatten().unwrap_or_default();
+    let engine_key = format!(
+        "{}|{}|{}",
+        serde_json::to_string(&config.voice).unwrap_or_default(),
+        secret("stt_cloud_http_api_key"),
+        secret("stt_cloud_stream_api_key")
+    );
+    let brain_key = format!(
+        "{}|{}|{}|{}|{}",
+        serde_json::to_string(&config.brain).unwrap_or_default(),
+        secret("brain_openai_api_key"),
+        secret("brain_openrouter_api_key"),
+        secret("brain_deepseek_api_key"),
+        secret("brain_openai_compatible_api_key")
+    );
+    (engine_key, brain_key)
 }
 
 async fn start_embedded_brain(
@@ -244,7 +327,7 @@ async fn transcribe_cloud_stream(
 
 struct RuntimePresenter {
     app: AppHandle,
-    chip: Option<Chip>,
+    chip: Option<Arc<Chip>>,
 }
 
 impl Presenter for RuntimePresenter {
@@ -265,6 +348,12 @@ impl Presenter for RuntimePresenter {
     }
 
     fn log(&mut self, level: &str, message: &str) {
+        let noisy = message.starts_with("Připojeno k mozku")
+            || message.starts_with("Snímek obrazovky")
+            || message.starts_with("Služby, které");
+        if !noisy {
+            state::append_audit(&format!("[{level}] {message}"));
+        }
         if level == "warn" || level == "error" {
             let snapshot = {
                 let state = self.app.state::<AppState>();
@@ -279,27 +368,37 @@ impl Presenter for RuntimePresenter {
 
 struct GuiConfirmer {
     bar: Option<Arc<ConfirmBar>>,
+    control_frame: Option<Arc<ControlFrame>>,
     timeout: Duration,
 }
 
 impl Confirmer for GuiConfirmer {
-    fn confirm(&self, summary: &str, risk: RiskLevel) -> bool {
-        let Some(bar) = &self.bar else {
-            return false;
-        };
-        let Ok(receiver) = bar.ask(summary, None, risk, self.timeout) else {
-            return false;
-        };
-        let (tx, std_rx) = std::sync::mpsc::channel::<ConfirmDecision>();
-        let bridge = tokio::spawn(async move {
+    fn confirm(&self, _summary: &str, _risk: RiskLevel) -> bool {
+        // The voice runtime always uses `confirm_async` (non-blocking).
+        false
+    }
+
+    fn confirm_async<'a>(
+        &'a self,
+        summary: &'a str,
+        risk: RiskLevel,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(bar) = &self.bar else {
+                return false;
+            };
+            if let Some(frame) = &self.control_frame {
+                frame.show(ControlFrameState::WaitingConfirmation);
+            }
+            let Ok(receiver) = bar.ask(summary, None, risk, self.timeout) else {
+                return false;
+            };
             let decision = receiver.await.unwrap_or(ConfirmDecision::Deny);
-            let _ = tx.send(decision);
-        });
-        let decision = std_rx
-            .recv_timeout(self.timeout + Duration::from_secs(5))
-            .unwrap_or(ConfirmDecision::Timeout);
-        bridge.abort();
-        matches!(decision, ConfirmDecision::Allow)
+            if let Some(frame) = &self.control_frame {
+                frame.show(ControlFrameState::Acting);
+            }
+            matches!(decision, ConfirmDecision::Allow)
+        })
     }
 }
 
@@ -310,20 +409,28 @@ enum TaskFinished {
 
 async fn voice_loop(app: AppHandle) {
     let listening_overlay = ListeningOverlay::spawn().ok();
-    let control_frame = ControlFrame::spawn().ok();
+    let mut overlay_actions = listening_overlay
+        .as_ref()
+        .and_then(|overlay| overlay.take_action_receiver());
+    let mut paused_overlay = false;
+    let control_frame = ControlFrame::spawn().ok().map(Arc::new);
     let confirm_bar = ConfirmBar::spawn().ok().map(Arc::new);
+    let chip = Chip::spawn().ok().map(Arc::new);
     let stop_watcher = StopWatcher::start().ok();
 
     let mut engine: Option<SttEngine> = None;
-    let mut engine_generation: u64 = 0;
+    let mut engine_key = String::new();
     let mut engine_retry_after = Instant::now();
     let mut brain: Option<BrainHandle> = None;
-    let mut brain_generation: u64 = 0;
+    let mut brain_key = String::new();
+    let mut brain_retry_after = Instant::now();
+    let mut observed_generation: u64;
 
-    // Start listening automatically when hands-free is enabled (default).
+    // Arm the voice loop on startup both for hands-free and push-to-talk
+    // (push-to-talk waits for its hotkey inside the active branch).
     {
         let state = app.state::<AppState>();
-        if state.config().voice.hands_free && !state.is_listening() {
+        if !state.is_listening() {
             let snapshot = state.apply_listening(true);
             crate::tray::update_tray_toggle(&app, true);
             state::emit_status(&app, &snapshot);
@@ -335,13 +442,37 @@ async fn voice_loop(app: AppHandle) {
             let state = app.state::<AppState>();
             (state.generation(), state.config())
         };
+        observed_generation = generation;
         let active = {
             let state = app.state::<AppState>();
             state.is_listening() && !state.is_exiting()
         };
         if !active {
-            if let Some(overlay) = &listening_overlay {
-                overlay.hide();
+            // Controls on the paused overlay stay alive even when we are not
+            // listening: play resumes, stop dismisses the paused pill.
+            if let Some(receiver) = overlay_actions.as_mut() {
+                while let Ok(action) = receiver.try_recv() {
+                    match action {
+                        ListeningAction::TogglePause => {
+                            set_listening_external(&app, true);
+                            paused_overlay = false;
+                            if let Some(overlay) = &listening_overlay {
+                                overlay.hide();
+                            }
+                        }
+                        ListeningAction::Stop => {
+                            paused_overlay = false;
+                            if let Some(overlay) = &listening_overlay {
+                                overlay.hide();
+                            }
+                        }
+                    }
+                }
+            }
+            if !paused_overlay {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.hide();
+                }
             }
             if let Some(frame) = &control_frame {
                 frame.hide();
@@ -349,26 +480,48 @@ async fn voice_loop(app: AppHandle) {
             tokio::time::sleep(Duration::from_millis(140)).await;
             continue;
         }
+        paused_overlay = false;
+        let (next_engine_key, next_brain_key) = runtime_keys(&app, &config);
 
-        // --- STT engine (rebuilt on settings/secrets changes) ----------------
-        if engine.is_none() && engine_generation == generation && Instant::now() < engine_retry_after {
+        // --- STT engine (rebuilt only when voice settings/secrets change) ----
+        if engine.is_none()
+            && engine_key == next_engine_key
+            && Instant::now() < engine_retry_after
+        {
             tokio::time::sleep(Duration::from_millis(150)).await;
             continue;
         }
-        if engine_generation != generation || engine.is_none() {
+        if engine_key != next_engine_key || engine.is_none() {
             engine = None;
             set_listening_detail(&app, "Starting speech engine…");
-            match build_engine(&app, &config) {
-                Ok(built) => {
+            let build_app = app.clone();
+            let build_config = config.clone();
+            let build_result = tokio::task::spawn_blocking(move || {
+                build_engine(&build_app, &build_config)
+            })
+            .await;
+            match build_result {
+                Ok(Ok(built)) => {
                     let describe = built.describe();
                     engine = Some(built);
-                    engine_generation = generation;
+                    engine_key = next_engine_key.clone();
+                    engine_retry_after = Instant::now();
                     set_listening_detail(&app, format!("Listening · {describe}"));
                 }
-                Err(error) => {
-                    engine_generation = generation;
+                Ok(Err(error)) => {
+                    engine_key = next_engine_key.clone();
                     engine_retry_after = Instant::now() + Duration::from_secs(5);
                     set_listening_detail(&app, format!("Speech recognition error: {error}"));
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+                Err(join_error) => {
+                    engine_key = next_engine_key.clone();
+                    engine_retry_after = Instant::now() + Duration::from_secs(5);
+                    set_listening_detail(
+                        &app,
+                        format!("Speech recognition error: builder failed ({join_error})"),
+                    );
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue;
                 }
@@ -378,20 +531,35 @@ async fn voice_loop(app: AppHandle) {
             continue;
         };
 
-        // --- Embedded brain (rebuilt on settings/secrets changes) ------------
-        if brain_generation != generation || brain.is_none() {
+        // --- Embedded brain (rebuilt only when brain settings/secrets change)
+        if brain.is_none()
+            && brain_key == next_brain_key
+            && Instant::now() < brain_retry_after
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        }
+        if brain_key != next_brain_key || brain.is_none() {
             if let Some(mut old) = brain.take() {
                 old.shutdown();
             }
             match start_embedded_brain(&app, &config).await {
                 Ok(handle) => {
+                    let resolved_provider = handle.provider.clone();
                     brain = Some(handle);
-                    brain_generation = generation;
+                    brain_key = next_brain_key.clone();
+                    brain_retry_after = Instant::now();
+                    let snapshot = {
+                        let state = app.state::<AppState>();
+                        state.set_provider(&resolved_provider)
+                    };
+                    state::emit_status(&app, &snapshot);
                 }
                 Err(error) => {
-                    brain_generation = generation;
+                    brain_key = next_brain_key.clone();
+                    brain_retry_after = Instant::now() + Duration::from_secs(2);
                     set_listening_detail(&app, format!("Brain error: {error}"));
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                     continue;
                 }
             }
@@ -448,15 +616,14 @@ async fn voice_loop(app: AppHandle) {
             if let Some(overlay) = &listening_overlay {
                 overlay.show_listening();
             }
+        } else if let Some(overlay) = &listening_overlay {
+            overlay.hide();
         }
         transition(
             &app,
             STATUS_LISTENING,
             format!("Listening · {}", engine_ref.describe()),
         );
-        if config.voice.hands_free {
-            // Transition already set status/listening flag above.
-        }
 
         let threshold = config.voice.vad_threshold.clamp(0.001, 0.2);
         let silence_limit = Duration::from_millis(config.voice.silence_ms.clamp(200, 5000));
@@ -465,14 +632,47 @@ async fn voice_loop(app: AppHandle) {
         let mut speech_started = false;
         let mut last_voice = Instant::now();
         let mut last_partial = Instant::now() - PARTIAL_INTERVAL;
+        let mut partial_task: Option<
+            tokio::task::JoinHandle<Result<String, String>>,
+        > = None;
         let mut manual_stop = false;
+        let mut paused_via_overlay = false;
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
+            if partial_task.as_ref().is_some_and(|task| task.is_finished()) {
+                if let Some(task) = partial_task.take() {
+                    if let Ok(Ok(text)) = task.await {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() {
+                            if config.appearance.listening_animation {
+                                if let Some(overlay) = &listening_overlay {
+                                    overlay.set_partial(&text);
+                                }
+                            }
+                            let _ = app.emit(
+                                state::EVENT_TRANSCRIPT,
+                                serde_json::json!({ "text": text, "final": false }),
+                            );
+                        }
+                    }
+                }
+            }
             {
                 let state = app.state::<AppState>();
-                if state.is_exiting() || state.generation() != generation {
+                if state.is_exiting() {
                     manual_stop = true;
+                }
+                let current_generation = state.generation();
+                if current_generation != observed_generation {
+                    let current_config = state.config();
+                    let (ek, bk) = runtime_keys(&app, &current_config);
+                    observed_generation = current_generation;
+                    // Only voice/brain changes interrupt an utterance; theme,
+                    // language or autonomy edits are applied next turn.
+                    if ek != engine_key || bk != brain_key {
+                        manual_stop = true;
+                    }
                 }
                 if !state.is_listening() {
                     manual_stop = true;
@@ -482,6 +682,25 @@ async fn voice_loop(app: AppHandle) {
                 while let Ok(event) = receiver.try_recv() {
                     if matches!(event, HotkeyEvent::Pressed) {
                         manual_stop = true;
+                    }
+                }
+            }
+            if let Some(receiver) = overlay_actions.as_mut() {
+                while let Ok(action) = receiver.try_recv() {
+                    match action {
+                        ListeningAction::TogglePause => {
+                            set_listening_external(&app, false);
+                            if let Some(overlay) = &listening_overlay {
+                                overlay.show_paused();
+                            }
+                            paused_overlay = true;
+                            paused_via_overlay = true;
+                            manual_stop = true;
+                        }
+                        ListeningAction::Stop => {
+                            // Cancel this utterance and keep listening.
+                            manual_stop = true;
+                        }
                     }
                 }
             }
@@ -507,8 +726,10 @@ async fn voice_loop(app: AppHandle) {
                 break;
             }
 
-            // Live partial transcript while speaking (streaming UI).
-            if speech_started
+            // Live partial transcript while speaking (streaming UI). Run in a
+            // background task so a slow CPU pass never delays VAD/Stop polling.
+            if partial_task.is_none()
+                && speech_started
                 && config.voice.streaming_partials
                 && engine_ref.supports_partials()
                 && engine_ref.kind() != EngineKind::CloudStream
@@ -523,21 +744,19 @@ async fn voice_loop(app: AppHandle) {
                 last_partial = Instant::now();
                 if trimmed.len() > SAMPLE_RATE as usize / 2 {
                     let wav = encode_wav_pcm16_mono(&trimmed, SAMPLE_RATE);
-                    if let Ok(transcript) = engine_ref.transcribe_partial(&wav).await {
-                        let text = transcript.text.trim().to_string();
-                        if !text.is_empty() {
-                            if let Some(overlay) = &listening_overlay {
-                                overlay.set_partial(&text);
-                            }
-                            let _ = app.emit(
-                                state::EVENT_TRANSCRIPT,
-                                serde_json::json!({ "text": text, "final": false }),
-                            );
-                        }
-                    }
-                    last_partial = Instant::now();
+                    let engine_for_partial = engine_ref.clone();
+                    partial_task = Some(tokio::spawn(async move {
+                        engine_for_partial
+                            .transcribe_partial(&wav)
+                            .await
+                            .map(|transcript| transcript.text)
+                            .map_err(|error| error.to_string())
+                    }));
                 }
             }
+        }
+        if let Some(task) = partial_task.take() {
+            task.abort();
         }
 
         let samples = match recorder.stop() {
@@ -549,15 +768,19 @@ async fn voice_loop(app: AppHandle) {
         };
         drop(ptt);
         if manual_stop || !speech_started || samples.len() < SAMPLE_RATE as usize / 4 {
-            if let Some(overlay) = &listening_overlay {
-                overlay.hide();
+            if !paused_via_overlay {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.hide();
+                }
             }
             continue 'outer;
         }
 
         // --- Final transcription ---------------------------------------------
-        if let Some(overlay) = &listening_overlay {
-            overlay.show_transcribing();
+        if config.appearance.listening_animation {
+            if let Some(overlay) = &listening_overlay {
+                overlay.show_transcribing();
+            }
         }
         transition(&app, STATUS_TRANSCRIBING, "Transcribing…");
         let trimmed = trim_silence(&samples, (threshold * 0.25).clamp(0.001, 0.05), 150);
@@ -574,9 +797,15 @@ async fn voice_loop(app: AppHandle) {
         let text = match result {
             Ok(text) => text.trim().to_string(),
             Err(error) => {
+                // A dead local worker must be rebuilt on the next cycle.
+                engine = None;
+                engine_key.clear();
+                engine_retry_after = Instant::now() + Duration::from_secs(1);
                 set_listening_detail(&app, format!("Transcription error: {error}"));
-                if let Some(overlay) = &listening_overlay {
-                    overlay.show_listening();
+                if config.appearance.listening_animation {
+                    if let Some(overlay) = &listening_overlay {
+                        overlay.show_listening();
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'outer;
@@ -595,8 +824,10 @@ async fn voice_loop(app: AppHandle) {
             let _ = state.set_transcript(&text);
         }
         transition(&app, STATUS_THINKING, format!("TY: {text}"));
-        if let Some(overlay) = &listening_overlay {
-            overlay.show_thinking();
+        if config.appearance.listening_animation {
+            if let Some(overlay) = &listening_overlay {
+                overlay.show_thinking();
+            }
         }
 
         // --- Run the task ------------------------------------------------------
@@ -632,10 +863,11 @@ async fn voice_loop(app: AppHandle) {
         };
         let mut presenter = RuntimePresenter {
             app: app.clone(),
-            chip: Chip::spawn().ok(),
+            chip: chip.clone(),
         };
         let confirmer = GuiConfirmer {
             bar: confirm_bar.clone(),
+            control_frame: control_frame.clone(),
             timeout: Duration::from_secs(config.brain.confirm_timeout_secs.clamp(5, 300)),
         };
         if config.appearance.control_frame && active_mode != Mode::DryRun {
@@ -655,25 +887,46 @@ async fn voice_loop(app: AppHandle) {
                 &mut presenter,
                 &confirmer,
             ));
-            match &stop_watcher {
-                Some(watcher) => loop {
+            if stop_watcher.is_some() || overlay_actions.is_some() {
+                loop {
                     tokio::select! {
                         result = &mut task => break TaskFinished::Outcome(result),
                         _ = tokio::time::sleep(Duration::from_millis(80)) => {
-                            if watcher.stop_requested() {
+                            let mut stop_now = stop_watcher
+                                .as_ref()
+                                .is_some_and(|watcher| watcher.stop_requested());
+                            if !app.state::<AppState>().is_listening() {
+                                stop_now = true;
+                            }
+                            if let Some(receiver) = overlay_actions.as_mut() {
+                                while let Ok(action) = receiver.try_recv() {
+                                    match action {
+                                        ListeningAction::Stop => stop_now = true,
+                                        ListeningAction::TogglePause => {
+                                            set_listening_external(&app, false);
+                                            stop_now = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if stop_now {
                                 break TaskFinished::Stopped;
                             }
                         }
                     }
-                },
-                None => TaskFinished::Outcome(task.await),
+                }
+            } else {
+                TaskFinished::Outcome(task.await)
             }
         };
 
         match finished {
             TaskFinished::Stopped => {
+                if let Some(bar) = &confirm_bar {
+                    bar.cancel();
+                }
                 executor.release_all();
-                presenter.speech("Stopped (Esc Esc)", SpeechKind::Info);
+                presenter.speech("Stopped", SpeechKind::Info);
             }
             TaskFinished::Outcome(Ok(outcome)) => {
                 if outcome.status == TaskStatus::Cancelled {
@@ -700,7 +953,6 @@ async fn voice_loop(app: AppHandle) {
         if let Some(overlay) = &listening_overlay {
             overlay.hide();
         }
-        tokio::time::sleep(CHIP_LINGER).await;
         drop(presenter);
     }
 }

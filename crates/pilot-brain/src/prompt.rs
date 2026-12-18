@@ -17,7 +17,7 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
   click X Y [left|right|middle] [xN]   klikne myší (xN = počet kliknutí)
   double X Y                     dvojklik
   drag X1 Y1 X2 Y2               táhne myší
-  scroll X Y DX DY               roluje kolečkem (kladné DY = dolů, záporné = nahoru)
+  scroll X Y DX DY               roluje kolečkem (kladné DY = nahoru, záporné = dolů)
   type "text"                    napíše text
   type #N "text"                 napíše text do prvku #N
   press KEY[+KEY]                stiskne klávesu nebo kombinaci (např. press ctrl+s, press enter)
@@ -74,7 +74,7 @@ pub fn autonomy_description(level: u8) -> &'static str {
         0 => "Pilot jen připravuje plán a nic neprovádí",
         1 => "všechny akce potvrzuje uživatel",
         2 => "běžné akce jdou, nevratné akce, platby a hesla se potvrzují",
-        3 => "odesílání jde bez potvrzení, mazání a platby se potvrzují",
+        3 => "odesílání jen se zapnutým oprávněním (jinak se potvrzuje), mazání a platby se potvrzují",
         _ => "plná autonomie podle přepínačů – platby a hesla jen se zapnutým oprávněním",
     }
 }
@@ -254,12 +254,14 @@ mod tests {
                 name: "Hledat".into(),
                 role: "Edit".into(),
                 is_password: false,
+                rect: None,
             },
             ElementInfo {
                 index: 2,
                 name: "Send".into(),
                 role: "Button".into(),
                 is_password: false,
+                rect: None,
             },
         ];
         let req = request("Klikni na Send");
@@ -280,6 +282,10 @@ mod tests {
         assert!(prompt.contains("background"));
         assert!(prompt.contains("čeština"));
         assert!(prompt.contains("potvrdí uživatelem"));
+        assert!(
+            prompt.contains("kladné DY = nahoru, záporné = dolů"),
+            "scroll semantics must be explicit: {prompt}"
+        );
     }
 
     #[test]
@@ -303,6 +309,7 @@ mod tests {
             name: "Heslo".into(),
             role: "Edit".into(),
             is_password: true,
+            rect: None,
         }];
         let prompt = build_prompt(&req, &elements, "", Mode::Drive);
         assert!(prompt.contains("PŘEDCHOZÍ ROZHOVOR"));
@@ -373,7 +380,7 @@ mod tests {
             (0u8, "prepare", "jen připravuje plán"),
             (1, "confirm-everything", "všechny akce potvrzuje uživatel"),
             (2, "cautious", "běžné akce jdou"),
-            (3, "independent", "odesílání jde bez potvrzení"),
+            (3, "independent", "odesílání jen se zapnutým oprávněním"),
             (4, "full", "plná autonomie"),
         ];
         let mut prompts = Vec::new();

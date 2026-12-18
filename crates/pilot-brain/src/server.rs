@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use pilot_gate::GateDecision;
 use pilot_lines::Command;
 use pilot_protocol::{
     AutonomySettings, BrainToClient, ClientToBrain, CommandLine, ElementInfo, FrameImage, Mode,
-    SessionCreated, SpeechKind, TaskStatus, PROTOCOL_VERSION,
+    Platform, SessionCreated, SpeechKind, TaskStatus, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -39,6 +39,7 @@ struct AppState {
 
 struct SessionMeta {
     id: String,
+    platform: Platform,
     mode: Mode,
     language: String,
     autonomy: AutonomySettings,
@@ -61,6 +62,7 @@ struct TaskContext {
     session: String,
     task_id: String,
     mode: Mode,
+    demo_dry_run_only: bool,
     autonomy: AutonomySettings,
     confirm_timeout: Duration,
     tx: mpsc::UnboundedSender<TaskMsg>,
@@ -68,6 +70,7 @@ struct TaskContext {
     tasks: Arc<Mutex<TaskStore>>,
     history: Arc<Mutex<Vec<(String, String)>>>,
     elements: Arc<Mutex<Vec<ElementInfo>>>,
+    secure_focus: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<FrameImage>>>,
 }
 
@@ -341,6 +344,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let number = state.sessions.fetch_add(1, Ordering::Relaxed) + 1;
     let meta = SessionMeta {
         id: format!("s{number}"),
+        platform: create.platform,
         mode: create.mode,
         language: resolve_language(create.language.as_deref(), &state.config.language),
         autonomy: create.autonomy.unwrap_or_default().clamped(),
@@ -359,6 +363,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let (mut sink, mut receiver) = socket.split();
     let (task_tx, mut task_rx) = mpsc::unbounded_channel::<TaskMsg>();
     let elements: Arc<Mutex<Vec<ElementInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let secure_focus = Arc::new(AtomicBool::new(false));
     let frames: Arc<Mutex<Vec<FrameImage>>> = Arc::new(Mutex::new(Vec::new()));
     let tasks: Arc<Mutex<TaskStore>> = Arc::new(Mutex::new(TaskStore::new()));
     let history: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -401,6 +406,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                                     &meta,
                                     &state,
                                     &elements,
+                                    &secure_focus,
                                     &frames,
                                     &tasks,
                                     &history,
@@ -459,6 +465,7 @@ async fn handle_client_message(
     meta: &SessionMeta,
     state: &AppState,
     elements: &Arc<Mutex<Vec<ElementInfo>>>,
+    secure_focus: &Arc<AtomicBool>,
     frames: &Arc<Mutex<Vec<FrameImage>>>,
     tasks: &Arc<Mutex<TaskStore>>,
     history: &Arc<Mutex<Vec<(String, String)>>>,
@@ -534,13 +541,25 @@ async fn handle_client_message(
                 return Flow::Close;
             }
 
+            // The demo provider must never drive a real desktop: on non-fake
+            // platforms outside dry-run it is forced into dry-run and acting
+            // commands are only logged, never dispatched.
+            let demo_dry_run_only = state.provider.as_str() == "fake:demo"
+                && meta.platform != Platform::Fake
+                && meta.mode != Mode::DryRun;
+            let effective_mode = if demo_dry_run_only {
+                Mode::DryRun
+            } else {
+                meta.mode
+            };
+
             // Instant commands skip the planner entirely and still run through
             // the normal turn processor, gate and confirmation flow.
             let instant = pilot_core::instant::instant_commands(&instruction).map(instant_script);
             let history_snapshot = history.lock().await.clone();
             let request = PlanRequest {
                 instruction,
-                mode: meta.mode,
+                mode: effective_mode,
                 language: meta.language.clone(),
                 history: history_snapshot,
                 autonomy: meta.autonomy.clone(),
@@ -550,7 +569,8 @@ async fn handle_client_message(
                 backend: state.backend.clone(),
                 session: meta.id.clone(),
                 task_id: task_id.clone(),
-                mode: meta.mode,
+                mode: effective_mode,
+                demo_dry_run_only,
                 autonomy: meta.autonomy.clone(),
                 confirm_timeout: state.config.confirm_timeout,
                 tx: task_tx.clone(),
@@ -558,6 +578,7 @@ async fn handle_client_message(
                 tasks: tasks.clone(),
                 history: history.clone(),
                 elements: elements.clone(),
+                secure_focus: secure_focus.clone(),
                 frames: frames.clone(),
             };
             let handle = tokio::spawn(run_task(context, cancel_rx, request, instant));
@@ -595,6 +616,7 @@ async fn handle_client_message(
         ClientToBrain::Elements {
             session,
             elements: fresh,
+            secure_focus: secure,
         } => {
             if session != meta.id {
                 if send_log(sink, &meta.id, "warn", "Neznámá session – prvky ignoruji.")
@@ -606,6 +628,7 @@ async fn handle_client_message(
                 return Flow::Continue;
             }
             *elements.lock().await = fresh;
+            secure_focus.store(secure, Ordering::Relaxed);
             Flow::Continue
         }
         ClientToBrain::Frames {
@@ -656,9 +679,17 @@ async fn run_task(
     instant: Option<String>,
 ) {
     let elements = context.elements.lock().await.clone();
+    let secure_focus = context.secure_focus.load(Ordering::Relaxed);
     let instruction = request.instruction.clone();
+    if context.demo_dry_run_only {
+        context.log(
+            "warn",
+            "Demo provider běží jen v dry-run; nastav OpenCode/model pro reálné akce.",
+        );
+    }
     let mut processor = TurnProcessor::new(context.mode, elements.clone())
-        .with_autonomy(Some(context.autonomy.clone()));
+        .with_autonomy(Some(context.autonomy.clone()))
+        .secure_focus(secure_focus);
     let mut stream: PlanStream = match instant {
         Some(script) => {
             let item: Result<String, PlannerError> = Ok(script);
@@ -863,6 +894,13 @@ async fn handle_command(
             return EventFlow::Continue;
         }
         _ => {}
+    }
+
+    if context.demo_dry_run_only {
+        // Never dispatch raw commands from the demo provider to a real
+        // desktop, even if the client asked for Drive mode.
+        context.log("info", format!("Demo (dry-run): {line}"));
+        return EventFlow::Continue;
     }
 
     match decision {

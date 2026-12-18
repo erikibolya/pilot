@@ -254,6 +254,7 @@ unsafe fn create_window() -> Result<HWND, String> {
         UnregisterClassW(class.as_ptr(), hinstance);
         return Err(format!("nelze vytvořit okno ink overlay (chyba {err})"));
     }
+    crate::helpers::exclude_window_from_capture(hwnd);
     Ok(hwnd)
 }
 

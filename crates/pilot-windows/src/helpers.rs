@@ -28,6 +28,21 @@ pub const CHIP_MAX_WIDTH_FRACTION: f32 = 0.65;
 /// this tag so Pilot never stops itself.
 pub const INJECTED_EXTRA_INFO: usize = 0x5049_4C54;
 
+/// Marks a Pilot overlay window so Windows excludes it from screen capture
+/// APIs (WDA_EXCLUDEFROMCAPTURE, Windows 10 2004+); it stays visible on screen
+/// for the user but never hides the user's app in Pilot's vision screenshots.
+/// Failure (e.g. an older Windows build) is harmless and ignored.
+#[cfg(windows)]
+pub(crate) fn exclude_window_from_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    // SAFETY: `hwnd` is a valid window created on the owning overlay thread.
+    unsafe {
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
+            hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
+        );
+    }
+}
+
 /// One keyboard key currently held down by the executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldKey {

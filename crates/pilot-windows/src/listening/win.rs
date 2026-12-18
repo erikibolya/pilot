@@ -379,6 +379,7 @@ unsafe fn create_window() -> Result<HWND, String> {
             "nelze vytvořit okno listening overlay (chyba {err})"
         ));
     }
+    crate::helpers::exclude_window_from_capture(hwnd);
     Ok(hwnd)
 }
 

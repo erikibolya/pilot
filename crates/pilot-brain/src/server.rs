@@ -48,6 +48,11 @@ const COMMAND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 const FRESH_UI_WAIT: Duration = Duration::from_millis(2500);
 /// Summary sent when the planner uses all turns without finishing.
 const TURN_LIMIT_SUMMARY: &str = "Limit kroků vyčerpán";
+/// How many consecutive turns containing only invalid lines (or prose instead
+/// of commands) are sent back to the planner for correction before giving up.
+const MAX_INVALID_RETRIES: usize = 2;
+/// Maximum number of parse errors repeated back in the next planner prompt.
+const MAX_PARSE_REPORT: usize = 4;
 
 struct SessionMeta {
     id: String,
@@ -938,6 +943,7 @@ async fn run_task(
     let mut user_followups: Vec<String> = Vec::new();
     let mut last_speech: Option<String> = None;
     let mut instant_script = instant;
+    let mut invalid_retries: usize = 0;
     const MAX_FOLLOWUPS: usize = 10;
 
     let trim_followups = |followups: &mut Vec<String>| {
@@ -1020,6 +1026,7 @@ async fn run_task(
                                 "height": f.height,
                                 "mime": f.mime,
                                 "base64_chars": f.data_base64.len(),
+                                "crop": f.crop,
                             })).collect::<Vec<_>>(),
                             "prompt": &prompt,
                         }),
@@ -1030,6 +1037,8 @@ async fn run_task(
                 }
             };
             let mut dispatched: Vec<(String, String)> = Vec::new();
+            let mut parse_errors: Vec<String> = Vec::new();
+            let mut valid_output = false;
             let mut raw_output = String::new();
 
             let turn_outcome = 'turn: loop {
@@ -1048,6 +1057,8 @@ async fn run_task(
                             &mut cancel_rx,
                             &mut last_speech,
                             &mut dispatched,
+                            &mut parse_errors,
+                            &mut valid_output,
                         )
                         .await
                         {
@@ -1064,6 +1075,8 @@ async fn run_task(
                             &mut cancel_rx,
                             &mut last_speech,
                             &mut dispatched,
+                            &mut parse_errors,
+                            &mut valid_output,
                         )
                         .await
                         {
@@ -1081,6 +1094,21 @@ async fn run_task(
                 followup_during_turn = true;
             }
             trim_followups(&mut user_followups);
+
+            let within_turn_budget = turn_index + 1 < MAX_PLANNER_TURNS;
+            if valid_output || !dispatched.is_empty() {
+                invalid_retries = 0;
+            }
+            // A turn where the model wrote nothing but invalid lines (prose
+            // instead of commands, a malformed command, …) must not silently
+            // end the task. Feed the parse errors back within the turn budget
+            // so the planner can correct itself.
+            let parse_retry = matches!(&turn_outcome, TurnOutcome::EndedWithoutDone)
+                && dispatched.is_empty()
+                && !valid_output
+                && !parse_errors.is_empty()
+                && within_turn_budget
+                && invalid_retries < MAX_INVALID_RETRIES;
 
             let mut turn_outcome = turn_outcome;
             if matches!(&turn_outcome, TurnOutcome::EndedWithoutDone)
@@ -1113,6 +1141,8 @@ async fn run_task(
                     "outcome": outcome_label,
                     "done_summary": &done_summary,
                     "followup_during_turn": followup_during_turn,
+                    "parse_errors": &parse_errors,
+                    "parse_retry": parse_retry,
                 }),
             );
 
@@ -1125,7 +1155,7 @@ async fn run_task(
             // screenshot/outcomes for the real next step. New speech captured
             // while the turn ran also keeps the task alive for another turn so
             // the planner can decide whether to incorporate or switch goals.
-            let within_turn_budget = turn_index + 1 < MAX_PLANNER_TURNS;
+            // A turn containing only parse errors is sent back for correction.
             let wait_for_next_turn = match &turn_outcome {
                 TurnOutcome::Done { summary } => {
                     let promises_more = !dispatched.is_empty()
@@ -1146,16 +1176,34 @@ async fn run_task(
                     promises_more || followup_continues
                 }
                 TurnOutcome::EndedWithoutDone => {
-                    !dispatched.is_empty() || (followup_during_turn && within_turn_budget)
+                    parse_retry
+                        || !dispatched.is_empty()
+                        || (followup_during_turn && within_turn_budget)
                 }
                 TurnOutcome::Failed(_) | TurnOutcome::Cancelled => false,
             };
             if !wait_for_next_turn {
                 break 'turns turn_outcome;
             }
+            if parse_retry {
+                invalid_retries += 1;
+                for error in parse_errors.iter().take(MAX_PARSE_REPORT) {
+                    let snippet: String = error.chars().take(180).collect();
+                    previous_outcomes.push(format!(
+                        "CHYBA PŘEDCHOZÍ ODPOVĚDI: {snippet} – to není platný příkaz. Odpověz znovu POUZE platnými příkazy podle přehledu (žádná próza ani vysvětlování)."
+                    ));
+                }
+                context.log(
+                    "info",
+                    format!(
+                        "Model vrátil jen neplatné řádky – vracím chybu k opravě (pokus {} z {}).",
+                        invalid_retries, MAX_INVALID_RETRIES
+                    ),
+                );
+            }
             if dispatched.is_empty() {
-                // A follow-up arrived while the planner was only talking (no
-                // commands to execute): go straight to the next turn.
+                // A follow-up or parse-error retry needs no command execution:
+                // go straight to the next turn with the updated context.
                 continue;
             }
 
@@ -1405,6 +1453,8 @@ async fn handle_events(
     cancel_rx: &mut watch::Receiver<bool>,
     last_speech: &mut Option<String>,
     dispatched: &mut Vec<(String, String)>,
+    parse_errors: &mut Vec<String>,
+    valid_output: &mut bool,
 ) -> EventFlow {
     for event in events {
         if *cancel_rx.borrow() {
@@ -1412,6 +1462,7 @@ async fn handle_events(
         }
         match event {
             TurnEvent::Speech { text, kind } => {
+                *valid_output = true;
                 if matches!(kind, SpeechKind::Say | SpeechKind::Reply) {
                     *last_speech = Some(text.clone());
                 }
@@ -1423,8 +1474,12 @@ async fn handle_events(
             }
             TurnEvent::ParseError { line, message } => {
                 context.log("warn", format!("Nerozumím řádku `{line}`: {message}"));
+                if parse_errors.len() < 8 {
+                    parse_errors.push(format!("`{line}`: {message}"));
+                }
             }
             TurnEvent::Done { summary } => {
+                *valid_output = true;
                 // The final Speech(Done) is emitted only once the task really
                 // finishes (see run_task), so a provisional done that promises
                 // another turn does not show a premature final message.
@@ -1435,20 +1490,23 @@ async fn handle_events(
                 line,
                 command,
                 decision,
-            } => match handle_command(
-                context,
-                id,
-                line,
-                command,
-                decision,
-                cancel_rx,
-                dispatched,
-            )
-            .await
-            {
-                EventFlow::Continue => {}
-                outcome => return outcome,
-            },
+            } => {
+                *valid_output = true;
+                match handle_command(
+                    context,
+                    id,
+                    line,
+                    command,
+                    decision,
+                    cancel_rx,
+                    dispatched,
+                )
+                .await
+                {
+                    EventFlow::Continue => {}
+                    outcome => return outcome,
+                }
+            }
         }
     }
     EventFlow::Continue
@@ -1635,6 +1693,7 @@ mod tests {
             height: 32,
             mime: "image/jpeg".into(),
             data_base64: data.into(),
+            crop: None,
         }
     }
 
@@ -2418,6 +2477,78 @@ mod tests {
             !prompt3.contains("--- POZNÁMKY PRO APLIKACI ---"),
             "{prompt3}"
         );
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn invalid_only_output_is_returned_to_planner_for_correction() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &[
+                "scroll 1000 700 0 -600\n",
+                "done \"Opraveno\"\n",
+            ],
+            Mode::Drive,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Zkus to znovu!".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Opraveno");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2, "invalid must be retried within the turn budget");
+        let context = calls[1].request.previous_outcomes.join("\n");
+        assert!(context.contains("CHYBA PŘEDCHOZÍ ODPOVĚDI"), "{context}");
+        assert!(context.contains("scroll 1000 700 0 -600"), "{context}");
+        assert!(context.contains("mimo rozsah"), "{context}");
+        assert!(context.contains("POUZE platnými příkazy"), "{context}");
+
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn repeated_prose_only_output_stops_after_retry_cap() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &[
+                "I'll wait briefly for the screen to update before checking the result.\n",
+                "I will not write any valid command.\n",
+                "Still just prose.\n",
+            ],
+            Mode::Drive,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Odpověz na Messengeru".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 3, "two correction retries, then stop");
+        assert!(calls[1].request.previous_outcomes.join("\n").contains("CHYBA PŘEDCHOZÍ ODPOVĚDI"));
+        assert!(calls[2].request.previous_outcomes.join("\n").contains("CHYBA PŘEDCHOZÍ ODPOVĚDI"));
 
         drop(ws);
         handle.shutdown();

@@ -518,11 +518,7 @@ impl OpenCodePlanner {
             let mut temp_files = TempFiles(Vec::new());
             let mut files = Vec::with_capacity(frames.len());
             for (index, frame) in frames.iter().enumerate() {
-                let number = if frame.monitor == 0 {
-                    index as u32 + 1
-                } else {
-                    frame.monitor
-                };
+                let file_number = index + 1;
                 let ext = match frame.mime.trim().to_ascii_lowercase().as_str() {
                     "image/png" => "png",
                     "image/jpg" | "image/jpeg" | "" => "jpg",
@@ -536,12 +532,16 @@ impl OpenCodePlanner {
                     }
                 };
                 let data = decode_frame_base64(&frame.data_base64)?;
-                let path = std::env::temp_dir().join(format!(
-                    "pilot-vision-{}-{}.{}",
-                    std::process::id(),
-                    number,
-                    ext
-                ));
+                // Crops share the monitor number with the full frame, so give
+                // them their own temp filename (never overwrite the full frame).
+                let file_name =
+                    vision_temp_filename(std::process::id(), frame, index, ext);
+                let number = if frame.monitor == 0 {
+                    file_number as u32
+                } else {
+                    frame.monitor
+                };
+                let path = std::env::temp_dir().join(file_name);
                 std::fs::write(&path, &data).map_err(|error| {
                     PlannerError::new(
                         "vision_file",
@@ -553,10 +553,15 @@ impl OpenCodePlanner {
                 })?;
                 let uri = file_uri(&path);
                 temp_files.0.push(path);
+                let name = if frame.crop.is_some() {
+                    format!("vyrez-{file_number}.{ext}")
+                } else {
+                    format!("monitor-{number}.{ext}")
+                };
                 files.push(json!({
                     "uri": uri,
                     "source": { "type": "uri", "uri": uri },
-                    "name": format!("monitor-{number}.{ext}"),
+                    "name": name,
                 }));
             }
 
@@ -1074,6 +1079,24 @@ fn sse_stream(response: reqwest::Response) -> PlanStream {
     }))
 }
 
+/// Temp-file base name for one vision frame. Full frames keep the historical
+/// `pilot-vision-<pid>-<monitor>.<ext>` name; inspected crops (which share the
+/// monitor number with their full frame) get a unique `-crop-<n>` suffix so
+/// they never overwrite the full frame's temp file.
+fn vision_temp_filename(pid: u32, frame: &FrameImage, index: usize, ext: &str) -> String {
+    let file_number = index + 1;
+    let number = if frame.monitor == 0 {
+        file_number as u32
+    } else {
+        frame.monitor
+    };
+    if frame.crop.is_some() {
+        format!("pilot-vision-{pid}-{number}-crop-{file_number}.{ext}")
+    } else {
+        format!("pilot-vision-{pid}-{number}.{ext}")
+    }
+}
+
 fn chat_request_body(model: &str, prompt: &str, frames: &[FrameImage]) -> Value {
     let user_content = if frames.is_empty() {
         json!(prompt)
@@ -1394,6 +1417,38 @@ mod tests {
             app_notes: Vec::new(),
             user_followups: Vec::new(),
         }
+    }
+
+    #[test]
+    fn vision_temp_file_names_keep_full_frame_and_crop_distinct() {
+        let full = FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 1920,
+            height: 1080,
+            mime: "image/jpeg".into(),
+            data_base64: "AAAA".into(),
+            crop: None,
+        };
+        let crop = FrameImage {
+            monitor: 1,
+            monitors: 2,
+            width: 1035,
+            height: 180,
+            mime: "image/jpeg".into(),
+            data_base64: "BBBB".into(),
+            crop: Some(pilot_protocol::FrameCrop {
+                x: 380,
+                y: 860,
+                width: 345,
+                height: 60,
+            }),
+        };
+        let full_name = vision_temp_filename(42, &full, 0, "jpg");
+        let crop_name = vision_temp_filename(42, &crop, 1, "jpg");
+        assert_eq!(full_name, "pilot-vision-42-1.jpg");
+        assert_eq!(crop_name, "pilot-vision-42-1-crop-2.jpg");
+        assert_ne!(full_name, crop_name);
     }
 
     #[test]
@@ -2137,6 +2192,7 @@ mod tests {
             height: 16,
             mime: "image/jpeg".into(),
             data_base64: encoded,
+            crop: None,
         }];
 
         let items = collect_plan(planner.plan_turn(
@@ -2253,6 +2309,7 @@ mod tests {
             height: 48,
             mime: "image/jpeg".into(),
             data_base64: "QUJD".into(),
+            crop: None,
         }];
         let items = collect_plan(planner.plan_turn(
             plan_request("co vidíš?"),
@@ -2306,6 +2363,7 @@ mod tests {
             height: 48,
             mime: "image/jpeg".into(),
             data_base64: "QUJD".into(),
+            crop: None,
         }];
         let items = collect_plan(planner.plan_turn(
             plan_request("co vidíš?"),
@@ -2333,6 +2391,7 @@ mod tests {
             height: 48,
             mime: "image/jpeg".into(),
             data_base64: "QUJD".into(),
+            crop: None,
         }
     }
 

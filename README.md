@@ -6,7 +6,7 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.9** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.10** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
@@ -24,6 +24,7 @@ Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like
 - **Installer + signed updates** — GitHub Release installer (`Pilot-Setup-<version>.exe`) with an **Ed25519-signed update manifest** (`Pilot-Update.json` + `.sig`, public key compiled into the updater); one-click update check and silent install from Settings or `pilot update`. (The exe itself is not Authenticode-signed yet.)
 - **Consent before the first frame** — a first-run onboarding screen explains what leaves the computer and blocks screen capture, voice and tasks until you agree (or choose *Keep paused*). No telemetry.
 - **Persistent session + multi-turn** — the tray app keeps one brain session across utterances (conversation history, task list, per-app notes, autonomy), and a task can take up to 8 observe → replan turns with fresh screenshots/elements and command results. Pilot performs obvious substeps itself and stores unfinished work in the task list so it can resume once missing information arrives.
+- **Vision hygiene** — Pilot's own overlays (listening pill, CHIP, confirm bar, control frame) are excluded from its screen captures, so they never hide the app content it is reading. `inspect X Y W H` attaches an enlarged crop of the region as an extra frame, and a model reply containing only invalid/prose lines is returned to the planner for correction instead of silently ending the task.
 - **Debug & Logs** — optional per-task tracing in **Settings → Debug & Logs**: transcript, planner prompt and raw output, commands and results, UI element snapshots, logs and captured screenshots with timing. Add a note about what went wrong, copy the annotated Markdown report and open the trace folder to attach screenshots to a bug report. Off by default; traces may contain sensitive screen/text content.
 
 ## Install
@@ -33,7 +34,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.9.exe
+dist\Pilot-Setup-0.2.10.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.

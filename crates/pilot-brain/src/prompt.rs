@@ -17,7 +17,7 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
   click X Y [left|right|middle] [xN]   klikne myší (xN = počet kliknutí)
   double X Y                     dvojklik
   drag X1 Y1 X2 Y2               táhne myší
-  scroll X Y DX DY               roluje kolečkem (kladné DY = nahoru, záporné = dolů)
+  scroll X Y DX DY               roluje kolečkem (DX i DY v rozsahu -120..=120; kladné DY = nahoru, záporné = dolů)
   type "text"                    napíše text
   type #N "text"                 napíše text do prvku #N
   press KEY[+KEY]                stiskne klávesu nebo kombinaci (např. press ctrl+s, press enter)
@@ -37,7 +37,7 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
   done "shrnutí"                 ukončí úkol (klidně done "")
   task add "text" | task activate ID | task done ID   spravuje seznam úkolů
   note "text"                    přidá poznámku
-  inspect X Y W H                prohlédne oblast obrazovky
+  inspect X Y W H                přiloží zvětšený výřez oblasti jako další snímek (souřadnice zůstávají v původním snímku)
 
 Pravidla:
 - Mluvíš česky (nebo jazykem odpovědi níže) a stručně. Žádný hlas nahlas neexistuje: každý text pro uživatele piš jako say "..." – zobrazí se jako bublina na obrazovce. Když uživateli jen odpovídáš nebo něco neumíš, odpověz přes say a žádnou akci nedělej.
@@ -52,6 +52,9 @@ Pravidla:
 - Rizikové akce (mazání, odeslání, zavření, platba, …) bezpečnostní brána před provedením ještě potvrdí uživatelem. Ty je navrhni normálně a neřeš potvrzování sám.
 - Jednej samostatně a dotáhni úkol celý. Když je potřeba mezikrok (přidat cestujícího, vyplnit formulář, přihlásit se, něco dohledat nebo ověřit), udělej ho hned sám, nečekej, až tě o to uživatel požádá znovu.
 - Chybějící informace, které lze zjistit z počítače (např. jméno z `git config`, soubor, nastavení aplikace), si zjisti sám. Jakmile je máš, pokračuj v původním úkolu a dokonči ho.
+- Ve webovém prohlížeči ELEMENTY často neobsahují obsah stránky (jen taby a okna). Když potřebuješ přečíst drobný text nebo ověřit detail, použij `inspect X Y W H` – v dalším kole dostaneš zvětšený výřez. Stejný inspect neopakuj; po inspectu pokračuj příkazem podle zjištěného.
+- Do formuláře nebo zprávy na webu nejdřív klikni do pole (souřadnicí, pokud není v ELEMENTY), počkej `wait 200`, a teprve pak piš. Nepoužívej `press ctrl+a`, dokud máš jistotu, že je fokus v poli – jinak označíš celou stránku.
+- Odeslání zprávy/e-mailu vždy ověř z nového snímku (nová bublina nebo označení „Posláno“). Teprve pak uživateli řekni, že je odesláno. Když obsah nejde přečíst nebo akce nefunguje, řekni to přes `say` místo tvrzení, že se povedla.
 - Když úkol nemůžeš dokončit, protože skutečně čekáš na údaj od uživatele (osobní údaje, které nejdou nikde zjistit), ulož zbývající krok pomocí `task add "..."` a případně `note "..."` s kontextem. Až údaj dostaneš, pokračuj v tomto otevřeném úkolu.
 - Vždy zkontroluj sekci ÚKOLY. Pokud v ní jsou otevřené úkoly a nová instrukce s nimi souvisí (doplňuje chybějící informaci, říká „pokračuj“, „objednej“, „dokonči to“), naváž na ně a dokonči je. Když při plnění nového požadavku zjistíš informaci, která odblokuje otevřený úkol, dokonči i ten otevřený úkol (pokud uživatel neřekl, ať ho zrušíš).
 - Osobní údaje (jméno, doklad, platební údaje) si nevymýšlej; běžné volby a mezikroky ale řeš sám bez ptaní.
@@ -216,10 +219,17 @@ pub fn build_user_prompt_with_frames(
             primary.monitor, primary.monitors, primary.width, primary.height
         ));
         for extra in frames.iter().skip(1) {
-            out.push_str(&format!(
-                "Další snímek: monitor {} z {}, {}x{} px.\n",
-                extra.monitor, extra.monitors, extra.width, extra.height
-            ));
+            if let Some(crop) = &extra.crop {
+                out.push_str(&format!(
+                    "Další snímek: ZVĚTŠENÝ VÝŘEZ oblasti x={} y={} {}x{} px z monitoru {} (výstup {}x{} px). Souřadnice v příkazech zůstávají v pixelech původního snímku monitoru, ne v tomto výřezu.\n",
+                    crop.x, crop.y, crop.width, crop.height, extra.monitor, extra.width, extra.height
+                ));
+            } else {
+                out.push_str(&format!(
+                    "Další snímek: monitor {} z {}, {}x{} px.\n",
+                    extra.monitor, extra.monitors, extra.width, extra.height
+                ));
+            }
         }
     } else {
         out.push_str("(snímek obrazovky není k dispozici – používej elementy nebo say)\n");
@@ -418,6 +428,7 @@ mod tests {
             height: 1080,
             mime: "image/jpeg".into(),
             data_base64: "AAAA".into(),
+            crop: None,
         }];
         let with = build_prompt_with_frames(&req, &[], "", Mode::Drive, &frames);
         assert!(with.contains("--- OBRAZOVKA ---"), "{with}");
@@ -431,6 +442,51 @@ mod tests {
             !with.contains("(snímek obrazovky není k dispozici – používej elementy nebo say)"),
             "{with}"
         );
+
+        // Inspected crops are sent after the full monitor frame and explained
+        // with their original region while command coordinates stay on the monitor.
+        let frames_with_crop = vec![
+            frames[0].clone(),
+            FrameImage {
+                monitor: 1,
+                monitors: 2,
+                width: 1035,
+                height: 180,
+                mime: "image/jpeg".into(),
+                data_base64: "BBBB".into(),
+                crop: Some(pilot_protocol::FrameCrop {
+                    x: 380,
+                    y: 860,
+                    width: 345,
+                    height: 60,
+                }),
+            },
+        ];
+        let inspected = build_prompt_with_frames(&req, &[], "", Mode::Drive, &frames_with_crop);
+        assert!(
+            inspected.contains(
+                "Další snímek: ZVĚTŠENÝ VÝŘEZ oblasti x=380 y=860 345x60 px z monitoru 1 (výstup 1035x180 px)."
+            ),
+            "{inspected}"
+        );
+        assert!(
+            inspected.contains("Souřadnice v příkazech zůstávají v pixelech původního snímku monitoru"),
+            "{inspected}"
+        );
+    }
+
+    #[test]
+    fn prompt_documents_scroll_limits_inspect_and_web_verification() {
+        let req = request("Odpověz na Messengeru");
+        let prompt = build_prompt(&req, &[], "", Mode::Drive);
+        assert!(prompt.contains("DX i DY v rozsahu -120..=120"), "{prompt}");
+        assert!(
+            prompt.contains("přiloží zvětšený výřez oblasti jako další snímek"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Stejný inspect neopakuj"), "{prompt}");
+        assert!(prompt.contains("Nepoužívej `press ctrl+a`"), "{prompt}");
+        assert!(prompt.contains("Odeslání zprávy/e-mailu vždy ověř z nového snímku"), "{prompt}");
     }
 
     #[test]

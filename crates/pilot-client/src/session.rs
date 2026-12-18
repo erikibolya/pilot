@@ -5,7 +5,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use pilot_lines::parse_line;
 use pilot_protocol::{
-    BrainToClient, ClientToBrain, FrameImage, SessionCreate, TaskStatus, PROTOCOL_VERSION,
+    BrainToClient, ClientToBrain, FrameCrop, FrameImage, SessionCreate, TaskStatus,
+    PROTOCOL_VERSION,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -70,13 +71,20 @@ struct CapturedFrames {
     origin: Option<(i32, i32)>,
 }
 
+/// How long DWM gets to settle a window after `move_foreground_window_to_primary`
+/// before the first screenshot; 120 ms was too short and captured ghosted frames.
+const WINDOW_MOVE_SETTLE: Duration = Duration::from_millis(420);
+
 /// Optionally brings the foreground window to the primary monitor (in
-/// `MonitorMode::Primary`) and captures the target monitor.
+/// `MonitorMode::Primary`) and captures the target monitor. Any `inspect`
+/// regions from the command batch are cropped + enlarged from the same capture
+/// and appended as `crop` frames (full monitor frame stays first).
 fn capture_frames(
     cfg: &ClientConfig,
     presenter: &mut dyn Presenter,
     executor: &mut dyn Executor,
     label: &str,
+    inspect_regions: &[(i32, i32, i32, i32)],
 ) -> Option<CapturedFrames> {
     if let Some(frames) = cfg.test_frames.clone() {
         executor.set_capture_viewport(None);
@@ -103,10 +111,13 @@ fn capture_frames(
                 Ok(true) => {
                     presenter.trace(
                         "window_moved_to_primary",
-                        serde_json::json!({ "phase": label }),
+                        serde_json::json!({
+                            "phase": label,
+                            "settle_ms": WINDOW_MOVE_SETTLE.as_millis() as u64,
+                        }),
                     );
-                    // Let DWM finish relocating the window before grabbing it.
-                    std::thread::sleep(Duration::from_millis(120));
+                    // Let DWM finish relocating/maximizing the window before grabbing it.
+                    std::thread::sleep(WINDOW_MOVE_SETTLE);
                 }
                 Ok(false) => {}
                 Err(error) => presenter.trace(
@@ -121,11 +132,15 @@ fn capture_frames(
         }
     };
     let capture_result = match monitor {
-        Some(monitor) => pilot_capture::capture_monitor_jpeg(&monitor, 70),
-        None => pilot_capture::capture_primary_jpeg(70),
+        Some(monitor) => pilot_capture::capture_monitor_jpeg_with_inspections(
+            &monitor,
+            70,
+            inspect_regions,
+        ),
+        None => pilot_capture::capture_primary_jpeg_with_inspections(70, inspect_regions),
     };
     match capture_result {
-        Ok(capture) => {
+        Ok((capture, crops)) => {
             use base64::Engine as _;
             executor.set_capture_viewport(Some((capture.origin_x, capture.origin_y)));
             presenter.log(
@@ -161,18 +176,80 @@ fn capture_frames(
                     "monitor_mode": cfg.monitor_mode.as_str(),
                     "bytes": capture.jpeg.len(),
                     "saved_path": saved,
+                    "inspect_crops": crops.len(),
                 }),
             );
             let data_base64 = base64::engine::general_purpose::STANDARD.encode(&capture.jpeg);
-            Some(CapturedFrames {
-                frames: vec![FrameImage {
-                    monitor: capture.monitor,
-                    monitors: capture.monitors,
-                    width: capture.width,
-                    height: capture.height,
+            let mut frames = Vec::with_capacity(1 + crops.len());
+            frames.push(FrameImage {
+                monitor: capture.monitor,
+                monitors: capture.monitors,
+                width: capture.width,
+                height: capture.height,
+                mime: "image/jpeg".to_string(),
+                data_base64,
+                crop: None,
+            });
+            for (index, crop) in crops.into_iter().enumerate() {
+                let crop_label = format!("{label}-inspect-{}", index + 1);
+                let crop_saved = presenter.save_debug_screenshot(
+                    &crop_label,
+                    &crop.jpeg,
+                    crop.width,
+                    crop.height,
+                    crop.monitor,
+                );
+                presenter.log(
+                    "info",
+                    &format!(
+                        "Zvětšený výřez inspekce: x={} y={} {}x{} (zoom {}x -> {}x{})",
+                        crop.region_x,
+                        crop.region_y,
+                        crop.region_width,
+                        crop.region_height,
+                        crop.zoom,
+                        crop.width,
+                        crop.height
+                    ),
+                );
+                presenter.trace(
+                    "screenshot",
+                    serde_json::json!({
+                        "label": crop_label,
+                        "width": crop.width,
+                        "height": crop.height,
+                        "monitor": crop.monitor,
+                        "monitors": crop.monitors,
+                        "bytes": crop.jpeg.len(),
+                        "saved_path": crop_saved,
+                        "zoom": crop.zoom,
+                        "crop": {
+                            "x": crop.region_x,
+                            "y": crop.region_y,
+                            "width": crop.region_width,
+                            "height": crop.region_height,
+                        },
+                    }),
+                );
+                let data_base64 =
+                    base64::engine::general_purpose::STANDARD.encode(&crop.jpeg);
+                frames.push(FrameImage {
+                    monitor: crop.monitor,
+                    monitors: crop.monitors,
+                    width: crop.width,
+                    height: crop.height,
                     mime: "image/jpeg".to_string(),
                     data_base64,
-                }],
+                    crop: Some(FrameCrop {
+                        x: crop.region_x,
+                        y: crop.region_y,
+                        width: crop.region_width,
+                        height: crop.region_height,
+                    }),
+                });
+            }
+            Some(CapturedFrames {
+                frames,
                 origin: Some((capture.origin_x, capture.origin_y)),
             })
         }
@@ -524,7 +601,7 @@ impl ClientSession {
         executor.set_capture_viewport(None);
 
         // Optionally attach screenshot(s) for vision before the task.
-        if let Some(captured) = capture_frames(cfg, presenter, executor, "initial") {
+        if let Some(captured) = capture_frames(cfg, presenter, executor, "initial", &[]) {
             capture_origin = captured.origin;
             send_msg(
                 socket,
@@ -595,6 +672,7 @@ impl ClientSession {
                         }),
                     );
                     let mut needs_paint_settle = false;
+                    let mut inspect_regions: Vec<(i32, i32, i32, i32)> = Vec::new();
                     for line in commands {
                         let started = std::time::Instant::now();
                         let parsed = parse_line(&line.line);
@@ -607,6 +685,14 @@ impl ClientSession {
                         let mut acts_on_desktop = false;
                         let (ok, outcome) = match parsed {
                             Ok(command) => {
+                                if let pilot_lines::Command::Inspect { x, y, w, h } = &command {
+                                    let region = (*x, *y, *w, *h);
+                                    if inspect_regions.len() < pilot_capture::MAX_INSPECT_CROPS
+                                        && !inspect_regions.contains(&region)
+                                    {
+                                        inspect_regions.push(region);
+                                    }
+                                }
                                 acts_on_desktop = !matches!(
                                     &command,
                                     pilot_lines::Command::Wait { .. }
@@ -734,7 +820,7 @@ impl ClientSession {
                         .await?;
                         let phase = format!("after_commands_{command_batch_index}");
                         if let Some(captured) =
-                            capture_frames(cfg, presenter, executor, &phase)
+                            capture_frames(cfg, presenter, executor, &phase, &inspect_regions)
                         {
                             capture_origin = captured.origin;
                             send_msg(
@@ -1991,6 +2077,7 @@ mod tests {
             height: 32,
             mime: "image/jpeg".into(),
             data_base64: "AAAA".into(),
+            crop: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let mock = MockBrain::start(move |mut ws| async move {
@@ -2085,6 +2172,7 @@ mod tests {
             height: 32,
             mime: "image/jpeg".into(),
             data_base64: "AAAA".into(),
+            crop: None,
         };
         let expected = frame.clone();
 
@@ -2254,6 +2342,7 @@ mod tests {
             height: 32,
             mime: "image/jpeg".into(),
             data_base64: data.into(),
+            crop: None,
         }
     }
 

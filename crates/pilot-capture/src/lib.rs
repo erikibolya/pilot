@@ -188,6 +188,172 @@ pub fn capture_primary_jpeg(quality: u8) -> Result<ScreenCapture, CaptureError> 
     }
 }
 
+/// Maximum number of `inspect` crops attached to one fresh UI update.
+pub const MAX_INSPECT_CROPS: usize = 3;
+
+/// Largest output size for an enlarged `inspect` crop.
+const INSPECT_MAX_OUTPUT_WIDTH: u32 = 1400;
+const INSPECT_MAX_OUTPUT_HEIGHT: u32 = 1000;
+const INSPECT_MAX_ZOOM: u32 = 3;
+
+/// Enlarged crop of a captured monitor produced by the `inspect` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenCrop {
+    /// 1-based monitor index (same as the full frame).
+    pub monitor: u32,
+    /// Total number of monitors on the desktop.
+    pub monitors: u32,
+    /// Clamped region in original monitor pixels.
+    pub region_x: u32,
+    pub region_y: u32,
+    pub region_width: u32,
+    pub region_height: u32,
+    /// Output image dimensions (`region_* * zoom`).
+    pub width: u32,
+    pub height: u32,
+    pub zoom: u32,
+    /// JPEG bytes of the enlarged crop.
+    pub jpeg: Vec<u8>,
+}
+
+/// Cropped and enlarged RGB pixels (top-down, tightly packed RGB).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionRgb {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub zoom: u32,
+    pub rgb: Vec<u8>,
+}
+
+fn inspect_zoom(width: u32, height: u32) -> u32 {
+    let mut zoom = 1u32;
+    while zoom < INSPECT_MAX_ZOOM {
+        let next = zoom + 1;
+        let fits_width = width
+            .checked_mul(next)
+            .map(|value| value <= INSPECT_MAX_OUTPUT_WIDTH)
+            .unwrap_or(false);
+        let fits_height = height
+            .checked_mul(next)
+            .map(|value| value <= INSPECT_MAX_OUTPUT_HEIGHT)
+            .unwrap_or(false);
+        if fits_width && fits_height {
+            zoom = next;
+        } else {
+            break;
+        }
+    }
+    zoom
+}
+
+/// Crop a region out of a packed RGB monitor frame and enlarge it with
+/// nearest-neighbour scaling so small text becomes readable to vision models.
+/// Parts outside the frame are clamped; a region completely outside the frame
+/// is rejected.
+pub fn crop_upscale_rgb(
+    rgb: &[u8],
+    src_width: u32,
+    src_height: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<RegionRgb, CaptureError> {
+    if src_width == 0 || src_height == 0 {
+        return Err(CaptureError::InvalidSize(src_width, src_height));
+    }
+    if width <= 0 || height <= 0 {
+        return Err(CaptureError::InvalidSize(
+            width.max(0) as u32,
+            height.max(0) as u32,
+        ));
+    }
+    let expected = (src_width as usize)
+        .checked_mul(src_height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| CaptureError::InvalidData("příliš velký snímek".to_string()))?;
+    if rgb.len() != expected {
+        return Err(CaptureError::InvalidData(format!(
+            "čekáno {expected} bajtů RGB, přišlo {}",
+            rgb.len()
+        )));
+    }
+    let src_w = src_width as i64;
+    let src_h = src_height as i64;
+    let left = (x as i64).clamp(0, src_w);
+    let top = (y as i64).clamp(0, src_h);
+    let right = (x as i64 + width as i64).clamp(0, src_w);
+    let bottom = (y as i64 + height as i64).clamp(0, src_h);
+    if right <= left || bottom <= top {
+        return Err(CaptureError::InvalidData(format!(
+            "výřez {x},{y} {width}x{height} je mimo snímek {src_width}x{src_height}"
+        )));
+    }
+    let region_w = (right - left) as u32;
+    let region_h = (bottom - top) as u32;
+    let zoom = inspect_zoom(region_w, region_h);
+    let out_w = region_w
+        .checked_mul(zoom)
+        .ok_or_else(|| CaptureError::InvalidData("příliš velký výřez".to_string()))?;
+    let out_h = region_h
+        .checked_mul(zoom)
+        .ok_or_else(|| CaptureError::InvalidData("příliš velký výřez".to_string()))?;
+    let mut out = Vec::with_capacity(out_w as usize * out_h as usize * 3);
+    let src_stride = src_width as usize * 3;
+    for oy in 0..out_h {
+        let sy = top as u32 + oy / zoom;
+        for ox in 0..out_w {
+            let sx = left as u32 + ox / zoom;
+            let offset = sy as usize * src_stride + sx as usize * 3;
+            out.extend_from_slice(&rgb[offset..offset + 3]);
+        }
+    }
+    Ok(RegionRgb {
+        x: left as u32,
+        y: top as u32,
+        width: region_w,
+        height: region_h,
+        zoom,
+        rgb: out,
+    })
+}
+
+/// Capture one monitor and additionally produce enlarged crops for valid
+/// `inspect` regions. Invalid or duplicate regions are skipped silently.
+pub fn capture_monitor_jpeg_with_inspections(
+    monitor: &MonitorInfo,
+    quality: u8,
+    inspect_regions: &[(i32, i32, i32, i32)],
+) -> Result<(ScreenCapture, Vec<ScreenCrop>), CaptureError> {
+    #[cfg(windows)]
+    {
+        platform::capture_monitor_inspected(monitor, quality, inspect_regions)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor, quality, inspect_regions);
+        Err(CaptureError::Unsupported)
+    }
+}
+
+/// Primary-monitor variant of [`capture_monitor_jpeg_with_inspections`].
+pub fn capture_primary_jpeg_with_inspections(
+    quality: u8,
+    inspect_regions: &[(i32, i32, i32, i32)],
+) -> Result<(ScreenCapture, Vec<ScreenCrop>), CaptureError> {
+    #[cfg(windows)]
+    {
+        platform::capture_primary_inspected(quality, inspect_regions)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (quality, inspect_regions);
+        Err(CaptureError::Unsupported)
+    }
+}
+
 /// Convert tightly packed, top-down 32-bit BGRA pixels to packed RGB.
 pub fn bgra_to_rgb(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, CaptureError> {
     let pixels = (width as usize)
@@ -272,7 +438,10 @@ mod platform {
     /// `MONITORINFOF_PRIMARY` flag value from `MONITORINFO::dwFlags`.
     const MONITORINFOF_PRIMARY: u32 = 1;
 
-    use super::{bgra_to_rgb, encode_jpeg_rgb, CaptureError, MonitorInfo, ScreenCapture};
+    use super::{
+        bgra_to_rgb, crop_upscale_rgb, encode_jpeg_rgb, CaptureError, MonitorInfo, ScreenCapture,
+        ScreenCrop, MAX_INSPECT_CROPS,
+    };
 
     fn ensure_awareness() {
         static ONCE: Once = Once::new();
@@ -530,10 +699,9 @@ mod platform {
             .or_else(|| monitors.first().copied())
     }
 
-    pub(super) fn capture_monitor_jpeg(
+    fn capture_monitor_rgb(
         monitor: &MonitorInfo,
-        quality: u8,
-    ) -> Result<ScreenCapture, CaptureError> {
+    ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
         ensure_awareness();
         let width = monitor.width;
         let height = monitor.height;
@@ -545,7 +713,6 @@ mod platform {
         }
         let width_u32 = width as u32;
         let height_u32 = height as u32;
-        let monitors = list_monitors().len().max(1) as u32;
         // SAFETY: every GDI object below is wrapped in a guard that releases it
         // on all exit paths (including `?`). The bitmap is deselected before
         // GetDIBits, as required by its documentation.
@@ -624,32 +791,76 @@ mod platform {
             }
 
             let rgb = bgra_to_rgb(&pixels, width_u32, height_u32)?;
-            let jpeg = encode_jpeg_rgb(&rgb, width_u32, height_u32, quality)?;
+            Ok((width_u32, height_u32, rgb))
+        }
+    }
 
-            Ok(ScreenCapture {
+    pub(super) fn capture_monitor_inspected(
+        monitor: &MonitorInfo,
+        quality: u8,
+        inspect_regions: &[(i32, i32, i32, i32)],
+    ) -> Result<(ScreenCapture, Vec<ScreenCrop>), CaptureError> {
+        let (width, height, rgb) = capture_monitor_rgb(monitor)?;
+        let monitors = list_monitors().len().max(1) as u32;
+        let jpeg = encode_jpeg_rgb(&rgb, width, height, quality)?;
+        let mut crops = Vec::new();
+        let mut seen: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for &region in inspect_regions.iter().take(MAX_INSPECT_CROPS) {
+            if seen.contains(&region) {
+                continue;
+            }
+            seen.push(region);
+            let Ok(out) =
+                crop_upscale_rgb(&rgb, width, height, region.0, region.1, region.2, region.3)
+            else {
+                continue;
+            };
+            let out_w = out.width.saturating_mul(out.zoom);
+            let out_h = out.height.saturating_mul(out.zoom);
+            let crop_jpeg = encode_jpeg_rgb(&out.rgb, out_w, out_h, quality.max(80))?;
+            crops.push(ScreenCrop {
+                monitor: monitor.index,
+                monitors,
+                region_x: out.x,
+                region_y: out.y,
+                region_width: out.width,
+                region_height: out.height,
+                width: out_w,
+                height: out_h,
+                zoom: out.zoom,
+                jpeg: crop_jpeg,
+            });
+        }
+        Ok((
+            ScreenCapture {
                 monitor: monitor.index,
                 monitors,
                 origin_x: monitor.left,
                 origin_y: monitor.top,
                 is_primary: monitor.is_primary,
-                width: width_u32,
-                height: height_u32,
+                width,
+                height,
                 jpeg,
-            })
-        }
+            },
+            crops,
+        ))
     }
 
-    pub(super) fn capture_primary_jpeg(quality: u8) -> Result<ScreenCapture, CaptureError> {
-        if let Some(monitor) = primary_monitor_info() {
-            return capture_monitor_jpeg(&monitor, quality);
-        }
+    pub(super) fn capture_monitor_jpeg(
+        monitor: &MonitorInfo,
+        quality: u8,
+    ) -> Result<ScreenCapture, CaptureError> {
+        capture_monitor_inspected(monitor, quality, &[]).map(|(capture, _)| capture)
+    }
+
+    fn fallback_primary_monitor() -> MonitorInfo {
         // SAFETY: GetSystemMetrics only reads system parameters.
         let (width, height) = unsafe {
             let width = GetSystemMetrics(SM_CXSCREEN);
             let height = GetSystemMetrics(SM_CYSCREEN);
             (width, height)
         };
-        let fallback = MonitorInfo {
+        MonitorInfo {
             index: 1,
             left: 0,
             top: 0,
@@ -660,8 +871,19 @@ mod platform {
             work_width: width.max(1),
             work_height: height.max(1),
             is_primary: true,
-        };
-        capture_monitor_jpeg(&fallback, quality)
+        }
+    }
+
+    pub(super) fn capture_primary_inspected(
+        quality: u8,
+        inspect_regions: &[(i32, i32, i32, i32)],
+    ) -> Result<(ScreenCapture, Vec<ScreenCrop>), CaptureError> {
+        let monitor = primary_monitor_info().unwrap_or_else(fallback_primary_monitor);
+        capture_monitor_inspected(&monitor, quality, inspect_regions)
+    }
+
+    pub(super) fn capture_primary_jpeg(quality: u8) -> Result<ScreenCapture, CaptureError> {
+        capture_primary_inspected(quality, &[]).map(|(capture, _)| capture)
     }
 
     pub(super) fn move_foreground_window_to_primary() -> Result<bool, String> {
@@ -790,6 +1012,60 @@ mod tests {
     }
 
     #[test]
+    fn crop_upscale_rgb_zooms_small_regions_and_maps_pixels() {
+        // 4x4 source: each pixel encodes (x, y) in red/green, blue constant.
+        let mut rgb = Vec::new();
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgb.extend_from_slice(&[x, y, 99]);
+            }
+        }
+        let region = crop_upscale_rgb(&rgb, 4, 4, 1, 1, 2, 2).unwrap();
+        assert_eq!((region.x, region.y, region.width, region.height), (1, 1, 2, 2));
+        assert_eq!(region.zoom, 3, "small crop is enlarged up to 3x");
+        assert_eq!((region.rgb.len()), 6 * 6 * 3);
+        // Top-left output pixel maps to source (1,1); 3x3 block maps to same source pixel.
+        assert_eq!(&region.rgb[0..3], &[1, 1, 99]);
+        let bottom_right = (5 * 6 + 5) * 3;
+        assert_eq!(&region.rgb[bottom_right..bottom_right + 3], &[2, 2, 99]);
+        let block = (2 * 6 + 2) * 3;
+        assert_eq!(&region.rgb[block..block + 3], &[1, 1, 99]);
+    }
+
+    #[test]
+    fn crop_upscale_rgb_clamps_edges_and_rejects_outside_regions() {
+        let rgb = vec![7u8; 4 * 4 * 3];
+        // Negative origin + overhanging size clamps to (0,0)-(2,2).
+        let clamped = crop_upscale_rgb(&rgb, 4, 4, -1, -1, 3, 3).unwrap();
+        assert_eq!((clamped.x, clamped.y, clamped.width, clamped.height), (0, 0, 2, 2));
+        // Large regions are not enlarged beyond the output cap.
+        let big = vec![7u8; 1600 * 1200 * 3];
+        let large = crop_upscale_rgb(&big, 1600, 1200, 0, 0, 1500, 1000).unwrap();
+        assert_eq!(large.width, 1500);
+        assert_eq!(large.height, 1000);
+        assert_eq!(large.zoom, 1);
+        // Completely outside the frame.
+        let error = crop_upscale_rgb(&rgb, 4, 4, 10, 10, 5, 5).unwrap_err();
+        assert!(matches!(error, CaptureError::InvalidData(_)), "{error}");
+        // Non-positive dimensions.
+        let error = crop_upscale_rgb(&rgb, 4, 4, 0, 0, 0, 3).unwrap_err();
+        assert!(matches!(error, CaptureError::InvalidSize(0, 3)), "{error}");
+        // Wrong source buffer size.
+        let error = crop_upscale_rgb(&[0; 3], 4, 4, 0, 0, 2, 2).unwrap_err();
+        assert!(matches!(error, CaptureError::InvalidData(_)), "{error}");
+    }
+
+    #[test]
+    fn crop_upscale_rgb_respects_output_caps() {
+        let rgb = vec![1u8; 500 * 400 * 3];
+        let region = crop_upscale_rgb(&rgb, 500, 400, 0, 0, 500, 400).unwrap();
+        assert_eq!(region.zoom, 2, "2x fits 1400x1000, 3x would be 1500x1200");
+        assert_eq!((region.width * region.zoom, region.height * region.zoom), (1000, 800));
+        let strip = crop_upscale_rgb(&[2u8; 950 * 80 * 3], 950, 80, 0, 0, 950, 80).unwrap();
+        assert_eq!(strip.zoom, 1, "wide strip would exceed max width when zoomed");
+    }
+
+    #[test]
     fn capture_available_matches_platform() {
         assert_eq!(capture_available(), cfg!(windows));
         #[cfg(not(windows))]
@@ -819,6 +1095,39 @@ mod tests {
         assert_eq!(left.right(), 0);
         assert_eq!(left.bottom(), 1080);
         assert_eq!(left.rect(), (-1920, 0, 1920, 1080));
+    }
+
+    /// Manual live check (needs an interactive desktop):
+    /// `cargo test -p pilot-capture -- --ignored capture_inspected_region_live`.
+    #[test]
+    #[ignore]
+    fn capture_inspected_region_live() {
+        if !capture_available() {
+            return;
+        }
+        let monitors = list_monitors();
+        assert!(!monitors.is_empty(), "no monitors enumerated");
+        let monitor = monitors[0];
+        let regions = [
+            (100, 100, 345, 60),
+            (100, 100, 345, 60),     // duplicate skipped
+            (99999, 99999, 10, 10),  // outside frame skipped
+        ];
+        let (capture, crops) =
+            capture_monitor_jpeg_with_inspections(&monitor, 70, &regions).unwrap();
+        assert_eq!(capture.monitor, 1);
+        assert!(capture.jpeg.len() > 1000);
+        assert_eq!(crops.len(), 1, "one valid unique crop expected");
+        let crop = &crops[0];
+        assert_eq!(crop.monitor, 1);
+        assert_eq!((crop.region_x, crop.region_y), (100, 100));
+        assert_eq!((crop.region_width, crop.region_height), (345, 60));
+        assert_eq!(crop.width, 345 * crop.zoom);
+        assert_eq!(crop.height, 60 * crop.zoom);
+        assert!(crop.zoom >= 1 && crop.zoom <= 3);
+        assert!(crop.jpeg.len() > 500);
+        assert_eq!(&crop.jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&crop.jpeg[crop.jpeg.len() - 2..], &[0xFF, 0xD9]);
     }
 
     /// Manual live check (needs an interactive desktop):

@@ -219,6 +219,20 @@ impl ElementInfo {
     }
 }
 
+/// Original monitor region (in monitor pixels) shown enlarged in a frame
+/// produced by `inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameCrop {
+    /// Left edge of the inspected region in the monitor frame.
+    pub x: u32,
+    /// Top edge of the inspected region in the monitor frame.
+    pub y: u32,
+    /// Region width in original monitor pixels.
+    pub width: u32,
+    /// Region height in original monitor pixels.
+    pub height: u32,
+}
+
 /// One screenshot attached to a task (vision input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameImage {
@@ -226,14 +240,19 @@ pub struct FrameImage {
     pub monitor: u32,
     /// Total number of monitors on the client.
     pub monitors: u32,
-    /// Image width in pixels (the coordinates used in commands).
+    /// Image width in pixels (the coordinates used in commands). For an
+    /// inspected crop this is the enlarged output width, not the monitor width.
     pub width: u32,
-    /// Image height in pixels.
+    /// Image height in pixels (enlarged output height for an inspected crop).
     pub height: u32,
     /// Image MIME type, e.g. `image/jpeg`.
     pub mime: String,
     /// Base64-encoded image bytes (standard alphabet, padded).
     pub data_base64: String,
+    /// Present when this frame is an enlarged `inspect` crop. The full monitor
+    /// frame stays first in the list; command coordinates always refer to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<FrameCrop>,
 }
 
 /// One user-written note attached to an application (per-app memory).
@@ -554,6 +573,7 @@ mod tests {
             height: 1080,
             mime: "image/jpeg".into(),
             data_base64: "AAAA".into(),
+            crop: None,
         };
         let msg = ClientToBrain::Frames {
             session: "s1".into(),
@@ -568,6 +588,10 @@ mod tests {
         assert_eq!(json["frames"][0]["height"], 1080);
         assert_eq!(json["frames"][0]["mime"], "image/jpeg");
         assert_eq!(json["frames"][0]["data_base64"], "AAAA");
+        assert!(
+            json["frames"][0].get("crop").is_none(),
+            "plain frames omit crop: {json}"
+        );
 
         let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
         match parsed {
@@ -575,6 +599,57 @@ mod tests {
                 assert_eq!(session, "s1");
                 assert_eq!(frames, vec![frame]);
             }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crop_frames_round_trip_and_legacy_frames_default_to_none() {
+        let frame = FrameImage {
+            monitor: 1,
+            monitors: 3,
+            width: 1035,
+            height: 180,
+            mime: "image/jpeg".into(),
+            data_base64: "BBBB".into(),
+            crop: Some(FrameCrop {
+                x: 380,
+                y: 860,
+                width: 345,
+                height: 60,
+            }),
+        };
+        let msg = ClientToBrain::Frames {
+            session: "s1".into(),
+            frames: vec![frame.clone()],
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["frames"][0]["crop"]["x"], 380);
+        assert_eq!(json["frames"][0]["crop"]["y"], 860);
+        assert_eq!(json["frames"][0]["crop"]["width"], 345);
+        assert_eq!(json["frames"][0]["crop"]["height"], 60);
+        let parsed: ClientToBrain = serde_json::from_value(json).unwrap();
+        match parsed {
+            ClientToBrain::Frames { frames, .. } => assert_eq!(frames, vec![frame]),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Older clients don't send `crop`; it must default to None.
+        let legacy = serde_json::json!({
+            "type": "frames",
+            "session": "s1",
+            "frames": [{
+                "monitor": 1,
+                "monitors": 1,
+                "width": 1920,
+                "height": 1080,
+                "mime": "image/jpeg",
+                "data_base64": "AAAA"
+            }]
+        });
+        let parsed: ClientToBrain = serde_json::from_value(legacy).unwrap();
+        match parsed {
+            ClientToBrain::Frames { frames, .. } => assert_eq!(frames[0].crop, None),
             other => panic!("unexpected: {other:?}"),
         }
     }

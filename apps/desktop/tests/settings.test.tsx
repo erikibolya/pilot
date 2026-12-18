@@ -46,10 +46,28 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.4").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.5").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
+  });
+
+  it("switches the multi-monitor mode and persists it", async () => {
+    const saveSpy = vi.spyOn(backend, "saveConfig");
+    await renderApp();
+    navigate("General");
+
+    expect(screen.getByText("Monitor & multi-monitor")).toBeInTheDocument();
+    expect(screen.getByText(/contains the active application/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Always primary monitor" }));
+    expect(screen.getByText(/moves the foreground window there before acting/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.general.monitor_mode).toBe("primary");
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Follow active window" }));
+    await waitFor(() => {
+      expect(lastSaved(saveSpy)?.general.monitor_mode).toBe("active");
+    });
   });
 
   it("switches language immediately and persists it via save_config", async () => {

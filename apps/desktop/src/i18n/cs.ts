@@ -138,6 +138,14 @@ export const cs: Dictionary = {
       enHint: "Rozhraní v angličtině",
       csHint: "Rozhraní v češtině",
     },
+    monitor: {
+      title: "Monitor a více monitorů",
+      description: "Kam se Pilot dívá a kliká, když je připojeno více monitorů.",
+      active: "Podle aktivního okna",
+      primary: "Vždy primární monitor",
+      activeHint: "Pilot snímá a ovládá monitor, na kterém je aktivní aplikace. Funguje na kterémkoli monitoru bez přesouvání oken.",
+      primaryHint: "Pilot vždy pracuje na primárním monitoru a před akcí na něj přesune okno aktivní aplikace — aplikace otevřené na jiném monitoru se vrátí zpět.",
+    },
     startup: {
       title: "Spouštění a chování",
       description: "Jak se Pilot spouští a co udělá po zavření tohoto okna.",

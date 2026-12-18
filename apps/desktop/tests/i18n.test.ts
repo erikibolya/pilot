@@ -58,6 +58,7 @@ describe("config defaults and normalisation", () => {
     expect(config.general.language).toBe("en");
     expect(config.general.onboarding_completed).toBe(false);
     expect(config.general.consent_given).toBe(false);
+    expect(config.general.monitor_mode).toBe("active");
     expect(config.voice.engine).toBe("local-gpu");
     expect(config.brain.provider).toBe("auto");
     expect(config.autonomy.level).toBe(2);

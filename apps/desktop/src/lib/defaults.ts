@@ -5,6 +5,7 @@ import {
   LANGUAGES,
   LOCAL_DEVICES,
   LOCAL_MODELS,
+  MONITOR_MODES,
   STT_ENGINES,
   THEMES,
   type AccentName,
@@ -16,6 +17,7 @@ import {
   type ControlFrameStyle,
   type LocalDevice,
   type LocalModel,
+  type MonitorMode,
   type OverlayElementStyle,
   type OverlayLayoutConfig,
   type PilotConfig,
@@ -65,6 +67,7 @@ export function createDefaultConfig(): PilotConfig {
       check_updates_on_start: true,
       onboarding_completed: false,
       consent_given: false,
+      monitor_mode: "active",
     },
     voice: {
       engine: "local-gpu",
@@ -247,6 +250,11 @@ export function normalizeConfig(raw: unknown): PilotConfig {
         defaults.general.onboarding_completed,
       ),
       consent_given: bool(general.consent_given, defaults.general.consent_given),
+      monitor_mode: oneOf<MonitorMode>(
+        general.monitor_mode,
+        MONITOR_MODES,
+        defaults.general.monitor_mode,
+      ),
     },
     voice: {
       engine: oneOf<SttEngineKind>(voice.engine, STT_ENGINES, defaults.voice.engine),

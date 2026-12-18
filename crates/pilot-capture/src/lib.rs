@@ -1,17 +1,62 @@
-//! Pilot screen capture: primary monitor → JPEG for vision planning.
+//! Pilot screen capture: one monitor at a time → JPEG for vision planning.
 //!
 //! On Windows this uses GDI (`GetDC(NULL)` + `BitBlt` + `GetDIBits`) to grab
-//! the primary monitor at native pixel resolution and encodes it as JPEG.
-//! Other platforms compile the pure helpers but [`capture_primary_jpeg`]
-//! returns [`CaptureError::Unsupported`] and [`capture_available`] is `false`.
+//! the selected monitor at native pixel resolution and encodes it as JPEG.
+//! Monitor helpers allow the client to follow the monitor that owns the
+//! foreground window (or stay on the primary monitor and move opened windows
+//! there). Other platforms compile the pure helpers but capture returns
+//! [`CaptureError::Unsupported`] and [`capture_available`] is `false`.
+
+/// One physical/virtual monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// 1-based monitor index; the primary monitor is always index 1.
+    pub index: u32,
+    /// Full monitor bounds in virtual-screen pixels.
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Work area (excluding the taskbar) in virtual-screen pixels.
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_width: i32,
+    pub work_height: i32,
+    /// True for the Windows primary monitor.
+    pub is_primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn right(&self) -> i32 {
+        self.left.saturating_add(self.width)
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.top.saturating_add(self.height)
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right() && y >= self.top && y < self.bottom()
+    }
+
+    /// `(left, top, width, height)` in virtual-screen pixels.
+    pub fn rect(&self) -> (i32, i32, i32, i32) {
+        (self.left, self.top, self.width, self.height)
+    }
+}
 
 /// One captured screen frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenCapture {
-    /// 1-based monitor index (this crate captures the primary monitor = 1).
+    /// 1-based monitor index (primary = 1).
     pub monitor: u32,
     /// Total number of monitors attached to the desktop.
     pub monitors: u32,
+    /// Virtual-screen origin of the captured monitor (top-left pixel).
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// True when the captured monitor is the primary monitor.
+    pub is_primary: bool,
     /// Width of the captured image in pixels.
     pub width: u32,
     /// Height of the captured image in pixels.
@@ -40,11 +85,97 @@ pub fn capture_available() -> bool {
     cfg!(windows)
 }
 
-/// Capture the primary monitor at native pixel resolution as a JPEG.
+/// All monitors ordered with the primary monitor first (index 1), then by
+/// position left-to-right/top-to-bottom. Empty on non-Windows platforms.
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        platform::list_monitors()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// The primary monitor when known.
+pub fn primary_monitor() -> Option<MonitorInfo> {
+    list_monitors().into_iter().find(|monitor| monitor.is_primary)
+}
+
+/// Monitor that contains the cursor (nearest/primary fallback).
+pub fn cursor_monitor() -> Option<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        platform::cursor_monitor()
+    }
+    #[cfg(not(windows))]
+    {
+        primary_monitor()
+    }
+}
+
+/// Monitor that owns the foreground window (falls back to the cursor monitor,
+/// then the primary monitor).
+pub fn foreground_monitor() -> Option<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        platform::foreground_monitor()
+    }
+    #[cfg(not(windows))]
+    {
+        cursor_monitor()
+    }
+}
+
+/// Native OS handle of the current foreground window (0 when none).
+pub fn foreground_window_handle() -> isize {
+    #[cfg(windows)]
+    {
+        platform::foreground_window_handle()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Moves the foreground window to the primary monitor when it currently sits
+/// on another monitor (Pilot's own windows are left alone). Returns `Ok(true)`
+/// when a move happened and `Ok(false)` when it was already on the primary
+/// monitor, belonged to Pilot, or no foreground window existed.
+pub fn move_foreground_window_to_primary() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        platform::move_foreground_window_to_primary()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Capture one monitor at native pixel resolution as a JPEG.
 ///
 /// `quality` is the JPEG quality (1–100, clamped); 70 is a good balance for
 /// vision models. On non-Windows platforms this returns
 /// [`CaptureError::Unsupported`].
+pub fn capture_monitor_jpeg(
+    monitor: &MonitorInfo,
+    quality: u8,
+) -> Result<ScreenCapture, CaptureError> {
+    #[cfg(windows)]
+    {
+        platform::capture_monitor_jpeg(monitor, quality)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor, quality);
+        Err(CaptureError::Unsupported)
+    }
+}
+
+/// Capture the primary monitor at native pixel resolution as a JPEG.
 pub fn capture_primary_jpeg(quality: u8) -> Result<ScreenCapture, CaptureError> {
     #[cfg(windows)]
     {
@@ -119,17 +250,41 @@ pub fn encode_jpeg_rgb(
 mod platform {
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::sync::Once;
 
+    use windows_sys::Win32::Foundation::{GetLastError, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors,
+        GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+        MONITORINFO, SRCCOPY,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CMONITORS, SM_CXSCREEN, SM_CYSCREEN,
+        GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsZoomed, SetProcessDPIAware, SetWindowPos, ShowWindow,
+        SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
     };
 
-    use super::{bgra_to_rgb, encode_jpeg_rgb, CaptureError, ScreenCapture};
+    /// `MONITORINFOF_PRIMARY` flag value from `MONITORINFO::dwFlags`.
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    use super::{bgra_to_rgb, encode_jpeg_rgb, CaptureError, MonitorInfo, ScreenCapture};
+
+    fn ensure_awareness() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: only affects process-wide DPI awareness; failure is harmless.
+            unsafe {
+                if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+                    SetProcessDPIAware();
+                }
+            }
+        });
+    }
 
     struct ScreenDc(HDC);
 
@@ -184,14 +339,204 @@ mod platform {
         CaptureError::Windows(format!("{context}: {error}"))
     }
 
-    pub(super) fn capture_primary_jpeg(quality: u8) -> Result<ScreenCapture, CaptureError> {
-        // SAFETY: GetSystemMetrics only reads system parameters.
-        let (width, height, monitors) = unsafe {
-            let width = GetSystemMetrics(SM_CXSCREEN);
-            let height = GetSystemMetrics(SM_CYSCREEN);
-            let monitors = GetSystemMetrics(SM_CMONITORS).max(1) as u32;
-            (width, height, monitors)
+    unsafe extern "system" fn enum_monitor_proc(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: isize,
+    ) -> i32 {
+        // SAFETY: `data` points to the Vec<HMONITOR> owned by list_monitors below.
+        let monitors = &mut *(data as *mut Vec<HMONITOR>);
+        monitors.push(monitor);
+        1
+    }
+
+    pub(super) fn list_monitors() -> Vec<MonitorInfo> {
+        ensure_awareness();
+        let mut handles: Vec<HMONITOR> = Vec::new();
+        // SAFETY: the callback only pushes into the live `handles` vector.
+        let enumerated = unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(enum_monitor_proc),
+                (&mut handles as *mut Vec<HMONITOR>) as isize,
+            )
         };
+        if enumerated == 0 {
+            return Vec::new();
+        }
+        let mut monitors: Vec<MonitorInfo> = Vec::new();
+        for handle in handles {
+            // SAFETY: `handle` came from EnumDisplayMonitors and MONITORINFO is initialised.
+            unsafe {
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(handle, &mut info) == 0 {
+                    continue;
+                }
+                let rc = info.rcMonitor;
+                let work = info.rcWork;
+                if rc.right <= rc.left || rc.bottom <= rc.top {
+                    continue;
+                }
+                monitors.push(MonitorInfo {
+                    index: 0,
+                    left: rc.left,
+                    top: rc.top,
+                    width: rc.right - rc.left,
+                    height: rc.bottom - rc.top,
+                    work_left: work.left,
+                    work_top: work.top,
+                    work_width: (work.right - work.left).max(1),
+                    work_height: (work.bottom - work.top).max(1),
+                    is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                });
+            }
+        }
+        // Primary first, then stable by position (left-to-right, top-to-bottom).
+        monitors.sort_by_key(|monitor| (!monitor.is_primary, monitor.left, monitor.top));
+        for (index, monitor) in monitors.iter_mut().enumerate() {
+            monitor.index = index as u32 + 1;
+        }
+        monitors
+    }
+
+    fn rect_intersection_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+        // Rectangles are (left, top, right, bottom).
+        let w = (a.2.min(b.2) - a.0.max(b.0)).max(0) as i64;
+        let h = (a.3.min(b.3) - a.1.max(b.1)).max(0) as i64;
+        w * h
+    }
+
+    fn monitor_for_rect(
+        monitors: &[MonitorInfo],
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    ) -> Option<MonitorInfo> {
+        if monitors.is_empty() {
+            return None;
+        }
+        let rect = (left, top, right, bottom);
+        let mut best = monitors[0];
+        let mut best_area: i64 = -1;
+        for monitor in monitors {
+            let area = rect_intersection_area(
+                rect,
+                (monitor.left, monitor.top, monitor.right(), monitor.bottom()),
+            );
+            if area > best_area {
+                best_area = area;
+                best = *monitor;
+            }
+        }
+        if best_area > 0 {
+            return Some(best);
+        }
+        let cx = left + (right - left) / 2;
+        let cy = top + (bottom - top) / 2;
+        let mut nearest = monitors[0];
+        let mut best_dist = i64::MAX;
+        for monitor in monitors {
+            let nx = cx.clamp(monitor.left, monitor.right() - 1);
+            let ny = cy.clamp(monitor.top, monitor.bottom() - 1);
+            let dx = (cx - nx) as i64;
+            let dy = (cy - ny) as i64;
+            let dist = dx * dx + dy * dy;
+            if dist < best_dist {
+                best_dist = dist;
+                nearest = *monitor;
+            }
+        }
+        Some(nearest)
+    }
+
+    fn monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> Option<MonitorInfo> {
+        monitors
+            .iter()
+            .find(|monitor| monitor.contains(x, y))
+            .copied()
+            .or_else(|| monitor_for_rect(monitors, x, y, x + 1, y + 1))
+    }
+
+    fn primary_monitor_info() -> Option<MonitorInfo> {
+        let monitors = list_monitors();
+        monitors
+            .iter()
+            .find(|monitor| monitor.is_primary)
+            .copied()
+            .or_else(|| monitors.first().copied())
+    }
+
+    pub(super) fn cursor_monitor() -> Option<MonitorInfo> {
+        ensure_awareness();
+        let monitors = list_monitors();
+        // SAFETY: GetCursorPos only fills a live POINT.
+        let mut point = POINT::default();
+        let ok = unsafe { GetCursorPos(&mut point) };
+        if ok != 0 {
+            if let Some(monitor) = monitor_for_point(&monitors, point.x, point.y) {
+                return Some(monitor);
+            }
+        }
+        monitors
+            .iter()
+            .find(|monitor| monitor.is_primary)
+            .copied()
+            .or_else(|| monitors.first().copied())
+    }
+
+    pub(super) fn foreground_window_handle() -> isize {
+        // SAFETY: GetForegroundWindow has no preconditions.
+        unsafe { GetForegroundWindow() as isize }
+    }
+
+    pub(super) fn foreground_monitor() -> Option<MonitorInfo> {
+        ensure_awareness();
+        let monitors = list_monitors();
+        // SAFETY: GetForegroundWindow/GetWindowRect only read window state.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if !hwnd.is_null() {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect) != 0
+                    && rect.right > rect.left
+                    && rect.bottom > rect.top
+                {
+                    if let Some(monitor) =
+                        monitor_for_rect(&monitors, rect.left, rect.top, rect.right, rect.bottom)
+                    {
+                        return Some(monitor);
+                    }
+                }
+            }
+        }
+        // Fallback: cursor monitor, then primary.
+        let mut point = POINT::default();
+        // SAFETY: GetCursorPos only fills a live POINT.
+        if unsafe { GetCursorPos(&mut point) } != 0 {
+            if let Some(monitor) = monitor_for_point(&monitors, point.x, point.y) {
+                return Some(monitor);
+            }
+        }
+        monitors
+            .iter()
+            .find(|monitor| monitor.is_primary)
+            .copied()
+            .or_else(|| monitors.first().copied())
+    }
+
+    pub(super) fn capture_monitor_jpeg(
+        monitor: &MonitorInfo,
+        quality: u8,
+    ) -> Result<ScreenCapture, CaptureError> {
+        ensure_awareness();
+        let width = monitor.width;
+        let height = monitor.height;
         if width <= 0 || height <= 0 {
             return Err(CaptureError::InvalidSize(
                 width.max(0) as u32,
@@ -200,7 +545,7 @@ mod platform {
         }
         let width_u32 = width as u32;
         let height_u32 = height as u32;
-
+        let monitors = list_monitors().len().max(1) as u32;
         // SAFETY: every GDI object below is wrapped in a guard that releases it
         // on all exit paths (including `?`). The bitmap is deselected before
         // GetDIBits, as required by its documentation.
@@ -239,8 +584,8 @@ mod platform {
                 width,
                 height,
                 screen_dc.0,
-                0,
-                0,
+                monitor.left,
+                monitor.top,
                 SRCCOPY | CAPTUREBLT,
             );
             if copied == 0 {
@@ -282,12 +627,108 @@ mod platform {
             let jpeg = encode_jpeg_rgb(&rgb, width_u32, height_u32, quality)?;
 
             Ok(ScreenCapture {
-                monitor: 1,
+                monitor: monitor.index,
                 monitors,
+                origin_x: monitor.left,
+                origin_y: monitor.top,
+                is_primary: monitor.is_primary,
                 width: width_u32,
                 height: height_u32,
                 jpeg,
             })
+        }
+    }
+
+    pub(super) fn capture_primary_jpeg(quality: u8) -> Result<ScreenCapture, CaptureError> {
+        if let Some(monitor) = primary_monitor_info() {
+            return capture_monitor_jpeg(&monitor, quality);
+        }
+        // SAFETY: GetSystemMetrics only reads system parameters.
+        let (width, height) = unsafe {
+            let width = GetSystemMetrics(SM_CXSCREEN);
+            let height = GetSystemMetrics(SM_CYSCREEN);
+            (width, height)
+        };
+        let fallback = MonitorInfo {
+            index: 1,
+            left: 0,
+            top: 0,
+            width,
+            height,
+            work_left: 0,
+            work_top: 0,
+            work_width: width.max(1),
+            work_height: height.max(1),
+            is_primary: true,
+        };
+        capture_monitor_jpeg(&fallback, quality)
+    }
+
+    pub(super) fn move_foreground_window_to_primary() -> Result<bool, String> {
+        ensure_awareness();
+        let monitors = list_monitors();
+        let Some(primary) = monitors.iter().find(|monitor| monitor.is_primary).copied() else {
+            return Ok(false);
+        };
+        // SAFETY: all handles/rects are live locals; Win32 calls are checked.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return Ok(false);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == GetCurrentProcessId() {
+                // Never move Pilot's own Settings window.
+                return Ok(false);
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) == 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
+                return Ok(false);
+            }
+            let Some(current) =
+                monitor_for_rect(&monitors, rect.left, rect.top, rect.right, rect.bottom)
+            else {
+                return Ok(false);
+            };
+            if current.index == primary.index {
+                return Ok(false);
+            }
+
+            let was_zoomed = IsZoomed(hwnd) != 0;
+            if IsIconic(hwnd) != 0 || was_zoomed {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            if was_zoomed {
+                // Re-read the restored size so maximizing keeps a sane window size on the primary.
+                let _ = GetWindowRect(hwnd, &mut rect);
+            }
+            let width = (rect.right - rect.left).clamp(320, primary.work_width.max(320));
+            let height = (rect.bottom - rect.top).clamp(240, primary.work_height.max(240));
+            let x = primary.work_left + (primary.work_width - width) / 2;
+            let y = primary.work_top + (primary.work_height - height) / 2;
+            let moved = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if moved == 0 {
+                let code = GetLastError();
+                return Err(format!(
+                    "okno se nepodařilo přesunout na primární monitor (chyba Win32 {code})"
+                ));
+            }
+            if was_zoomed {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            Ok(true)
         }
     }
 }
@@ -358,6 +799,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn monitor_info_contains_and_rect_handle_negative_origins() {
+        let left = MonitorInfo {
+            index: 2,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            work_left: -1920,
+            work_top: 0,
+            work_width: 1920,
+            work_height: 1032,
+            is_primary: false,
+        };
+        assert!(left.contains(-1920, 0));
+        assert!(left.contains(-1, 1079));
+        assert!(!left.contains(0, 0));
+        assert_eq!(left.right(), 0);
+        assert_eq!(left.bottom(), 1080);
+        assert_eq!(left.rect(), (-1920, 0, 1920, 1080));
+    }
+
     /// Manual live check (needs an interactive desktop):
     /// `cargo test -p pilot-capture -- --ignored capture_primary_monitor_live`.
     #[test]
@@ -366,9 +829,16 @@ mod tests {
         if !capture_available() {
             return;
         }
+        let monitors = list_monitors();
+        assert!(!monitors.is_empty(), "no monitors enumerated");
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].index, 1);
+        assert!(monitors.iter().all(|m| m.width > 0 && m.height > 0));
         let capture = capture_primary_jpeg(70).expect("capture primary monitor");
         assert_eq!(capture.monitor, 1);
         assert!(capture.monitors >= 1);
+        assert!(capture.is_primary);
+        assert_eq!((capture.origin_x, capture.origin_y), (0, 0));
         assert!(capture.width > 0 && capture.height > 0);
         assert!(
             capture.jpeg.len() > 1000,
@@ -377,5 +847,17 @@ mod tests {
         );
         assert_eq!(&capture.jpeg[..2], &[0xFF, 0xD8]);
         assert_eq!(&capture.jpeg[capture.jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+        // Capture every monitor (including negative-origin side monitors).
+        for monitor in &monitors {
+            let c = capture_monitor_jpeg(monitor, 60)
+                .unwrap_or_else(|error| panic!("capture monitor {} failed: {error}", monitor.index));
+            assert_eq!(c.monitor, monitor.index);
+            assert_eq!(c.origin_x, monitor.left);
+            assert_eq!(c.origin_y, monitor.top);
+            assert_eq!(c.width as i32, monitor.width);
+            assert_eq!(c.height as i32, monitor.height);
+            assert!(c.jpeg.len() > 1000);
+        }
     }
 }

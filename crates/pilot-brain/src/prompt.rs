@@ -44,7 +44,8 @@ Pravidla:
 - Každý plán končí řádkem done "..." (shrnutí výsledku, může být i prázdné). Po done už nic nepis.
 - Maximálně ~8 řádků. Méně a jistě je lepší než hodně naslepo.
 - Používej POUZE čísla prvků z aktuálního seznamu ELEMENTY (#N [role] název). Nikdy si nevymýšlej prvek, který v seznamu není. Když cílový prvek v seznamu není, řekni to přes say a žádnou akci nedělej.
-- Souřadnice používej jen tehdy, když prvek není v seznamu ELEMENTY (např. plátno, hra, obrázek) nebo když je potřeba kliknout mimo prvky.
+- Souřadnice používej jen tehdy, když prvek není v seznamu ELEMENTY (např. plátno, hra, obrázek) nebo když je potřeba kliknout mimo prvky. Souřadnice jsou vždy relativní k přiloženému snímku obrazovky.
+- Po otevření aplikace nebo webové stránky (`open`) může chvíli trvat, než se načte. Použij `wait` a v dalším kole ověř nový snímek, než napíšeš `done`. Nikdy netvrď, že se akce povedla, pokud to nevyplývá z výsledků příkazů nebo nového snímku.
 - Do polí s heslem nezasahuj.
 - Řetězce dávej do uvozovek; uvozovku uvnitř escapuj jako \" a nepoužívej skutečné nové řádky.
 - Rizikové akce (mazání, odeslání, zavření, platba, …) bezpečnostní brána před provedením ještě potvrdí uživatelem. Ty je navrhni normálně a neřeš potvrzování sám.
@@ -196,7 +197,7 @@ pub fn build_user_prompt_with_frames(
     out.push_str("\n--- OBRAZOVKA ---\n");
     if let Some(primary) = frames.first() {
         out.push_str(&format!(
-            "Snímek obrazovky je přiložen: monitor {} z {}, {}x{} px. Souřadnice kliknutí jsou v pixelech tohoto snímku (hlavní monitor).\n",
+            "Snímek obrazovky je přiložen: monitor {} z {}, {}x{} px. Souřadnice kliknutí jsou v pixelech tohoto snímku (aktuálně zachycený monitor).\n",
             primary.monitor, primary.monitors, primary.width, primary.height
         ));
         for extra in frames.iter().skip(1) {
@@ -392,7 +393,7 @@ mod tests {
         assert!(with.contains("--- OBRAZOVKA ---"), "{with}");
         assert!(
             with.contains(
-                "Snímek obrazovky je přiložen: monitor 1 z 2, 1920x1080 px. Souřadnice kliknutí jsou v pixelech tohoto snímku (hlavní monitor)."
+                "Snímek obrazovky je přiložen: monitor 1 z 2, 1920x1080 px. Souřadnice kliknutí jsou v pixelech tohoto snímku (aktuálně zachycený monitor)."
             ),
             "{with}"
         );

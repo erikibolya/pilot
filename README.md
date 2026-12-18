@@ -6,7 +6,7 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.4** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.5** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
@@ -14,7 +14,7 @@ Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like
 - **Modern Settings window** (Tauri v2 + React 19 + Tailwind CSS 4) — dark/light themes, accent colors, English and Czech, auto-save, inline help and diagnostics. Same desktop stack as [Atrium](https://github.com/erikibolya/atrium).
 - **Hands-free voice** — the microphone is always ready; speak, pause briefly, and Pilot transcribes, understands and acts. Push-to-talk toggle is available in Settings.
 - **Fast streaming speech-to-text** — persistent local faster-whisper worker on GPU (CUDA) or CPU with live partial transcripts; cloud HTTP (Groq/OpenAI-compatible), Deepgram streaming, hybrid (local partials + cloud final) and a native ONNX slot. Choose the engine in **Settings → Voice** — the **Test speech recognition** button there records one utterance straight into the selected engine, shows live partials plus the final transcript with recording and finalize latency, and never sends anything to the brain or performs actions.
-- **Vision** — a screenshot of the primary monitor is attached to the task automatically (OpenCode vision sessions or OpenAI-compatible `image_url`). Toggle in **Settings → Brain & Integrations**.
+- **Vision + multi-monitor** — one screenshot of the active monitor is attached to the task automatically (OpenCode vision sessions or OpenAI-compatible `image_url`), and click coordinates are translated from that monitor to the virtual desktop. **Settings → General → Monitor & multi-monitor** chooses *Follow active window* (default: capture/control whichever monitor owns the foreground window) or *Always primary monitor* (bring the foreground window / newly opened apps to the primary monitor before acting). Vision toggle stays in **Settings → Brain & Integrations**.
 - **Overlays** — animated listening pill + live caption, redesigned glass CHIP for answers, colored control-frame glow around all monitors while Pilot is acting, and a clickable confirmation card with `Ctrl+Alt+Enter` / `Ctrl+Alt+Esc` (timeout = deny). Every overlay is configurable in **Settings → Appearance → Configure overlays on screen**: the real CHIP, listening pill, confirmation card and control frame appear on the desktop so you can drag them with the mouse (across monitors) and fine-tune position, size, opacity, colour and frame thickness; defaults keep the CHIP above the listening pill so they never overlap.
 - **Autonomy 0–4** — from *Prepare only* (nothing executes, everything is just proposed) through *Confirm everything* and *Cautious* (default) to *Independent* and *Full autonomy* (opt-in). Password-field typing and payments are separate opt-in switches; Pilot never reads or sends your passwords to any model.
 - **Any brain** — OpenCode locally (`opencode:deepseek/deepseek-flash`), OpenAI-compatible endpoints with SSE streaming (OpenRouter, DeepSeek, OpenAI, Ollama, LM Studio, vLLM), or the offline `fake:demo`.
@@ -32,7 +32,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.4.exe
+dist\Pilot-Setup-0.2.5.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.
@@ -164,7 +164,7 @@ CI: [`.github/workflows/rust.yml`](.github/workflows/rust.yml) runs workspace te
 
 ## Known limitations / roadmap
 
-- Vision captures only the primary monitor (no private-window crop, no password-field blackout or change-gated continuous frames yet).
+- Vision captures one monitor per turn (the active window's monitor or the primary one; no stitched all-monitor image, private-window crop, password-field blackout or change-gated continuous frames yet).
 - `native-onnx` STT engine is an interface slot (not yet implemented); local streaming uses the persistent Python faster-whisper worker from the repo `.venv` (Python + model are not bundled in the installer yet).
 - Cloud engines (Deepgram/Groq/OpenAI-compatible) are implemented and mock-tested; live cloud verification needs your own API key, and the installer itself is not Authenticode-signed.
 - UI Automation reads only the foreground window; `--private-app` binding and mouse-move takeover are not implemented yet.

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pilot_brain::{start_brain, BrainConfig, BrainHandle};
-use pilot_client::{ClientConfig, ClientSession, Confirmer, Presenter, TaskOutcome};
+use pilot_client::{ClientConfig, ClientSession, Confirmer, MonitorMode, Presenter, TaskOutcome};
 use pilot_mcp::HttpMcpConfig;
 use pilot_protocol::{
     AppNoteEntry, AutonomySettings, Mode, Platform, RiskLevel, SpeechKind, TaskStatus,
@@ -1996,6 +1996,15 @@ async fn voice_loop(app: AppHandle) {
             .collect();
         client_cfg.active_app = pilot_windows::foreground_app_name();
         client_cfg.capture_screens = config.brain.vision;
+        client_cfg.monitor_mode = if config
+            .general
+            .monitor_mode
+            .eq_ignore_ascii_case("primary")
+        {
+            MonitorMode::Primary
+        } else {
+            MonitorMode::Active
+        };
         client_cfg.run_timeout = Duration::from_secs(120);
 
         let trace = TraceGuard::start(
@@ -2011,6 +2020,7 @@ async fn voice_loop(app: AppHandle) {
                 "active_app": &client_cfg.active_app,
                 "app_notes": &client_cfg.app_notes,
                 "vision": client_cfg.capture_screens,
+                "monitor_mode": client_cfg.monitor_mode.as_str(),
                 "stt_engine": engine_ref.describe(),
                 "debug": {
                     "enabled": config.debug.enabled,

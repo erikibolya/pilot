@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use crate::{ClientConfig, ClientError, Confirmer, Executor, Presenter, TaskOutcome};
+use crate::{ClientConfig, ClientError, Confirmer, Executor, MonitorMode, Presenter, TaskOutcome};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -63,15 +63,22 @@ async fn recv_msg(
     }
 }
 
-/// Capture frames according to the client config: test frames win so tests
-/// never touch the real desktop, otherwise `capture_screens` takes a fresh
-/// screenshot. Returns `None` when vision is off or capture failed.
+struct CapturedFrames {
+    frames: Vec<FrameImage>,
+    /// Virtual-screen origin `(left, top)` of the captured monitor.
+    origin: Option<(i32, i32)>,
+}
+
+/// Optionally brings the foreground window to the primary monitor (in
+/// `MonitorMode::Primary`) and captures the target monitor.
 fn capture_frames(
     cfg: &ClientConfig,
     presenter: &mut dyn Presenter,
+    executor: &mut dyn Executor,
     label: &str,
-) -> Option<Vec<FrameImage>> {
+) -> Option<CapturedFrames> {
     if let Some(frames) = cfg.test_frames.clone() {
+        executor.set_capture_viewport(None);
         presenter.trace(
             "screenshot",
             serde_json::json!({
@@ -81,17 +88,56 @@ fn capture_frames(
                 "height": frames.first().map(|f| f.height),
             }),
         );
-        return Some(frames);
+        return Some(CapturedFrames {
+            frames,
+            origin: None,
+        });
     }
     if !cfg.capture_screens {
         return None;
     }
-    match pilot_capture::capture_primary_jpeg(70) {
+    let monitor = match cfg.monitor_mode {
+        MonitorMode::Primary => {
+            match pilot_capture::move_foreground_window_to_primary() {
+                Ok(true) => {
+                    presenter.trace(
+                        "window_moved_to_primary",
+                        serde_json::json!({ "phase": label }),
+                    );
+                    // Let DWM finish relocating the window before grabbing it.
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Ok(false) => {}
+                Err(error) => presenter.trace(
+                    "window_move_error",
+                    serde_json::json!({ "phase": label, "error": error }),
+                ),
+            }
+            pilot_capture::primary_monitor()
+        }
+        MonitorMode::Active => {
+            pilot_capture::foreground_monitor().or_else(pilot_capture::cursor_monitor)
+        }
+    };
+    let capture_result = match monitor {
+        Some(monitor) => pilot_capture::capture_monitor_jpeg(&monitor, 70),
+        None => pilot_capture::capture_primary_jpeg(70),
+    };
+    match capture_result {
         Ok(capture) => {
             use base64::Engine as _;
+            executor.set_capture_viewport(Some((capture.origin_x, capture.origin_y)));
             presenter.log(
                 "info",
-                &format!("Snímek obrazovky: {}x{}", capture.width, capture.height),
+                &format!(
+                    "Snímek obrazovky: monitor {} ({}, origin {},{}), {}x{}",
+                    capture.monitor,
+                    if capture.is_primary { "primární" } else { "vedlejší" },
+                    capture.origin_x,
+                    capture.origin_y,
+                    capture.width,
+                    capture.height
+                ),
             );
             let saved = presenter.save_debug_screenshot(
                 label,
@@ -108,19 +154,26 @@ fn capture_frames(
                     "height": capture.height,
                     "monitor": capture.monitor,
                     "monitors": capture.monitors,
+                    "is_primary": capture.is_primary,
+                    "origin_x": capture.origin_x,
+                    "origin_y": capture.origin_y,
+                    "monitor_mode": cfg.monitor_mode.as_str(),
                     "bytes": capture.jpeg.len(),
                     "saved_path": saved,
                 }),
             );
             let data_base64 = base64::engine::general_purpose::STANDARD.encode(&capture.jpeg);
-            Some(vec![FrameImage {
-                monitor: capture.monitor,
-                monitors: capture.monitors,
-                width: capture.width,
-                height: capture.height,
-                mime: "image/jpeg".to_string(),
-                data_base64,
-            }])
+            Some(CapturedFrames {
+                frames: vec![FrameImage {
+                    monitor: capture.monitor,
+                    monitors: capture.monitors,
+                    width: capture.width,
+                    height: capture.height,
+                    mime: "image/jpeg".to_string(),
+                    data_base64,
+                }],
+                origin: Some((capture.origin_x, capture.origin_y)),
+            })
         }
         Err(error) => {
             presenter.log(
@@ -163,14 +216,33 @@ fn trace_elements(presenter: &mut dyn Presenter, phase: &str, elements: &[pilot_
     );
 }
 
+/// Element rectangles come from UI Automation in absolute virtual-screen
+/// coordinates; convert them to the captured monitor's coordinate space so the
+/// safety gate judges raw screenshot clicks correctly on any monitor.
+fn shift_elements_to_viewport(
+    elements: &mut [pilot_protocol::ElementInfo],
+    origin: Option<(i32, i32)>,
+) {
+    if let Some((ox, oy)) = origin {
+        for element in elements {
+            if let Some(rect) = element.rect.as_mut() {
+                rect.x -= ox;
+                rect.y -= oy;
+            }
+        }
+    }
+}
+
 async fn send_elements(
     socket: &mut Socket,
     session: &str,
     executor: &mut dyn Executor,
     presenter: &mut dyn Presenter,
     phase: &str,
+    origin: Option<(i32, i32)>,
 ) -> Result<(), ClientError> {
-    let elements = executor.snapshot_elements();
+    let mut elements = executor.snapshot_elements();
+    shift_elements_to_viewport(&mut elements, origin);
     let secure_focus = executor.secure_focus();
     trace_elements(presenter, phase, &elements, secure_focus);
     send_msg(
@@ -304,6 +376,7 @@ impl ClientSession {
         let session = self.session.clone();
         let socket = &mut self.socket;
         let mut command_batch_index: u32 = 0;
+        let mut capture_origin: Option<(i32, i32)> = None;
 
         presenter.trace(
             "user_text",
@@ -316,17 +389,22 @@ impl ClientSession {
                 "app_notes": cfg.app_notes,
                 "autonomy": cfg.autonomy,
                 "vision": cfg.capture_screens,
+                "monitor_mode": cfg.monitor_mode.as_str(),
                 "run_timeout_ms": cfg.run_timeout.as_millis() as u64,
             }),
         );
 
+        // Reset any previous task's coordinate viewport before the first capture.
+        executor.set_capture_viewport(None);
+
         // Optionally attach screenshot(s) for vision before the task.
-        if let Some(frames) = capture_frames(cfg, presenter, "initial") {
+        if let Some(captured) = capture_frames(cfg, presenter, executor, "initial") {
+            capture_origin = captured.origin;
             send_msg(
                 socket,
                 &ClientToBrain::Frames {
                     session: session.clone(),
-                    frames,
+                    frames: captured.frames,
                 },
             )
             .await?;
@@ -334,7 +412,7 @@ impl ClientSession {
 
         // Always send the (possibly empty) element table and secure-focus flag,
         // then the user text.
-        send_elements(socket, &session, executor, presenter, "initial").await?;
+        send_elements(socket, &session, executor, presenter, "initial", capture_origin).await?;
         send_msg(
             socket,
             &ClientToBrain::UserText {
@@ -404,7 +482,14 @@ impl ClientSession {
                     );
                     for line in commands {
                         let started = std::time::Instant::now();
-                        let (ok, outcome) = match parse_line(&line.line) {
+                        let parsed = parse_line(&line.line);
+                        let is_open = matches!(&parsed, Ok(pilot_lines::Command::Open { .. }));
+                        let before_hwnd = if is_open {
+                            pilot_capture::foreground_window_handle()
+                        } else {
+                            0
+                        };
+                        let (ok, outcome) = match parsed {
                             Ok(command) => match executor.execute(&command, &line.line) {
                                 Ok(outcome) => {
                                     presenter.log("info", &outcome);
@@ -422,6 +507,44 @@ impl ClientSession {
                                 (false, message)
                             }
                         };
+                        if is_open && ok {
+                            // Give the launched app/browser time to create and focus its
+                            // window before deciding which monitor to capture and (in
+                            // Primary mode) moving it to the primary monitor.
+                            let settle_started = std::time::Instant::now();
+                            let current = loop {
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                let handle = pilot_capture::foreground_window_handle();
+                                if (handle != 0 && handle != before_hwnd)
+                                    || settle_started.elapsed() >= Duration::from_millis(650)
+                                {
+                                    break handle;
+                                }
+                            };
+                            let mut moved_to_primary = false;
+                            let mut move_error: Option<String> = None;
+                            if cfg.monitor_mode == MonitorMode::Primary {
+                                match pilot_capture::move_foreground_window_to_primary() {
+                                    Ok(moved) => moved_to_primary = moved,
+                                    Err(error) => move_error = Some(error),
+                                }
+                            }
+                            // Small head start for the page/window to paint before the
+                            // fresh screenshot is captured for the next planner turn.
+                            tokio::time::sleep(Duration::from_millis(550)).await;
+                            presenter.trace(
+                                "window_settle",
+                                serde_json::json!({
+                                    "cmd_id": line.id,
+                                    "before_hwnd": before_hwnd,
+                                    "foreground_hwnd": current,
+                                    "waited_ms": settle_started.elapsed().as_millis() as u64,
+                                    "moved_to_primary": moved_to_primary,
+                                    "move_error": move_error,
+                                    "monitor_mode": cfg.monitor_mode.as_str(),
+                                }),
+                            );
+                        }
                         presenter.trace(
                             "command_result",
                             serde_json::json!({
@@ -450,17 +573,28 @@ impl ClientSession {
                     // vision/frames are enabled: frames first, then elements.
                     if had_commands && (cfg.capture_screens || cfg.test_frames.is_some()) {
                         let phase = format!("after_commands_{command_batch_index}");
-                        if let Some(frames) = capture_frames(cfg, presenter, &phase) {
+                        if let Some(captured) =
+                            capture_frames(cfg, presenter, executor, &phase)
+                        {
+                            capture_origin = captured.origin;
                             send_msg(
                                 socket,
                                 &ClientToBrain::Frames {
                                     session: session.clone(),
-                                    frames,
+                                    frames: captured.frames,
                                 },
                             )
                             .await?;
                         }
-                        send_elements(socket, &session, executor, presenter, &phase).await?;
+                        send_elements(
+                            socket,
+                            &session,
+                            executor,
+                            presenter,
+                            &phase,
+                            capture_origin,
+                        )
+                        .await?;
                         presenter.trace(
                             "fresh_ui_sent",
                             serde_json::json!({"batch": command_batch_index, "phase": phase}),
@@ -942,6 +1076,44 @@ mod tests {
         );
 
         mock.finish().await;
+    }
+
+    #[test]
+    fn element_rects_shift_into_secondary_monitor_coordinates() {
+        use pilot_protocol::ElementRect;
+        let mut elements = vec![
+            ElementInfo {
+                index: 1,
+                name: "Napsat".into(),
+                role: "tlačítko".into(),
+                is_password: false,
+                rect: Some(ElementRect::new(-1900, 100, 80, 30)),
+            },
+            ElementInfo {
+                index: 2,
+                name: "Bez rectu".into(),
+                role: "text".into(),
+                is_password: false,
+                rect: None,
+            },
+        ];
+        shift_elements_to_viewport(&mut elements, Some((-1920, 0)));
+        assert_eq!(
+            elements[0].rect,
+            Some(ElementRect::new(20, 100, 80, 30))
+        );
+        assert_eq!(elements[1].rect, None);
+        // Primary monitor origin (0,0) / None leaves coordinates untouched.
+        shift_elements_to_viewport(&mut elements, Some((0, 0)));
+        assert_eq!(
+            elements[0].rect,
+            Some(ElementRect::new(20, 100, 80, 30))
+        );
+        shift_elements_to_viewport(&mut elements, None);
+        assert_eq!(
+            elements[0].rect,
+            Some(ElementRect::new(20, 100, 80, 30))
+        );
     }
 
     #[tokio::test]

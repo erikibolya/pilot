@@ -67,6 +67,9 @@ pub struct WindowsExecutor {
     ink: Option<InkOverlay>,
     /// Keys and mouse buttons still held through `hold` left by the plan.
     held: HeldState,
+    /// Virtual-screen origin `(left, top)` of the monitor whose screenshot the
+    /// planner is currently looking at; raw coordinate commands are relative to it.
+    capture_origin: (i32, i32),
 }
 
 /// Which element action `execute_element` should run.
@@ -97,6 +100,7 @@ impl WindowsExecutor {
             snapshot: ElementSnapshot::default(),
             ink: None,
             held: HeldState::default(),
+            capture_origin: (0, 0),
         })
     }
 
@@ -116,11 +120,12 @@ impl WindowsExecutor {
     /// targets against the stored snapshot. `Clear` (and non-ink commands)
     /// yield `None`; errors carry clear Czech messages.
     fn ink_item_for(&self, command: &Command) -> Result<Option<InkItem>, String> {
+        let (ox, oy) = self.capture_origin;
         let item = match command {
             Command::Point { target, label } => match target {
                 PointTarget::Coords { x, y } => Some(InkItem::Point {
-                    x: *x,
-                    y: *y,
+                    x: *x + ox,
+                    y: *y + oy,
                     label: label.clone(),
                 }),
                 PointTarget::Element(index) => {
@@ -144,18 +149,18 @@ impl WindowsExecutor {
                 }
             },
             Command::Circle { x, y, r } => Some(InkItem::Circle {
-                x: *x,
-                y: *y,
+                x: *x + ox,
+                y: *y + oy,
                 r: r.abs().max(1),
             }),
             Command::Arrow { x1, y1, x2, y2 } => Some(InkItem::Arrow {
-                x1: *x1,
-                y1: *y1,
-                x2: *x2,
-                y2: *y2,
+                x1: *x1 + ox,
+                y1: *y1 + oy,
+                x2: *x2 + ox,
+                y2: *y2 + oy,
             }),
             Command::Highlight { x, y, w, h } => Some(InkItem::Highlight {
-                rect: InkRect::new(*x, *y, *w, *h),
+                rect: InkRect::new(*x + ox, *y + oy, *w, *h),
             }),
             Command::Clear => None,
             _ => return Ok(None),
@@ -323,6 +328,10 @@ impl Executor for WindowsExecutor {
     fn secure_focus(&mut self) -> bool {
         uia::is_secure_focus()
     }
+
+    fn set_capture_viewport(&mut self, origin: Option<(i32, i32)>) {
+        self.capture_origin = origin.unwrap_or((0, 0));
+    }
 }
 
 /// Control / meta commands: no desktop input, only `wait` sleeps briefly.
@@ -362,17 +371,20 @@ impl WindowsExecutor {
     /// Execute an acting command for real (`Drive` mode only). Held keys and
     /// mouse buttons are remembered so `release_all` / `Drop` can clean up.
     fn execute_acting(&mut self, command: &Command, raw_line: &str) -> Result<String, String> {
+        let (ox, oy) = self.capture_origin;
         match command {
-            Command::Move { x, y } => move_cursor(*x, *y)?,
+            Command::Move { x, y } => move_cursor(x + ox, y + oy)?,
             Command::Click {
                 x,
                 y,
                 button,
                 count,
-            } => click_at(*x, *y, *button, *count)?,
-            Command::DoubleClick { x, y } => click_at(*x, *y, Button::Left, 2)?,
-            Command::Drag { x1, y1, x2, y2 } => drag(*x1, *y1, *x2, *y2)?,
-            Command::Scroll { x, y, dx, dy } => scroll(*x, *y, *dx, *dy)?,
+            } => click_at(x + ox, y + oy, *button, *count)?,
+            Command::DoubleClick { x, y } => click_at(x + ox, y + oy, Button::Left, 2)?,
+            Command::Drag { x1, y1, x2, y2 } => {
+                drag(x1 + ox, y1 + oy, x2 + ox, y2 + oy)?
+            }
+            Command::Scroll { x, y, dx, dy } => scroll(x + ox, y + oy, *dx, *dy)?,
             Command::Type { text, target } => {
                 // Targeted typing is routed through `execute_element` (UIA).
                 if target.is_some() {

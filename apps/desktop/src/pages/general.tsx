@@ -1,9 +1,14 @@
-import { Languages, Power } from "lucide-react";
+import { Languages, Monitor, Power } from "lucide-react";
 import { useI18n } from "../i18n";
-import { LANGUAGES, type AppLanguage, type PilotConfig } from "../lib/types";
+import {
+  LANGUAGES,
+  type AppLanguage,
+  type MonitorMode,
+  type PilotConfig,
+} from "../lib/types";
 import { cn } from "../lib/cn";
 import { UpdatesCard } from "../components/updates-card";
-import { SelectedMark, SettingsCard, ToggleRow } from "../components/ui";
+import { Segmented, SelectedMark, SettingsCard, ToggleRow } from "../components/ui";
 
 export interface PageProps {
   config: PilotConfig;
@@ -78,6 +83,31 @@ export function GeneralPage({
             );
           })}
         </div>
+      </SettingsCard>
+
+      <SettingsCard
+        icon={Monitor}
+        title={t("general.monitor.title")}
+        description={t("general.monitor.description")}
+      >
+        <Segmented<MonitorMode>
+          ariaLabel={t("general.monitor.title")}
+          value={config.general.monitor_mode}
+          onChange={(value) =>
+            update((draft) => {
+              draft.general.monitor_mode = value;
+            })
+          }
+          options={[
+            { value: "active", label: t("general.monitor.active") },
+            { value: "primary", label: t("general.monitor.primary") },
+          ]}
+        />
+        <p className="mt-3 max-w-[62ch] text-[13px] leading-relaxed text-muted">
+          {config.general.monitor_mode === "primary"
+            ? t("general.monitor.primaryHint")
+            : t("general.monitor.activeHint")}
+        </p>
       </SettingsCard>
 
       <SettingsCard

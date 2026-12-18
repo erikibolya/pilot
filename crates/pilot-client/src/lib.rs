@@ -16,6 +16,25 @@ use pilot_protocol::{
 
 pub const CLIENT_NAME: &str = concat!("pilot/", env!("CARGO_PKG_VERSION"));
 
+/// Which monitor Pilot captures and controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorMode {
+    /// Follow the monitor that owns the foreground window (fallback: cursor/primary).
+    #[default]
+    Active,
+    /// Always use the primary monitor; move the foreground window there before acting.
+    Primary,
+}
+
+impl MonitorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MonitorMode::Active => "active",
+            MonitorMode::Primary => "primary",
+        }
+    }
+}
+
 /// Configuration of one client session.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -35,10 +54,13 @@ pub struct ClientConfig {
     pub active_app: Option<String>,
     /// How long one task may take before the client gives up.
     pub run_timeout: Duration,
-    /// Capture the primary screen and send it to the brain before the task.
+    /// Capture the active monitor and send it to the brain before the task.
     /// Defaults to `false` so tests do not touch the real desktop; the CLI
     /// enables it for real (non-fake) runs unless `--no-vision` is passed.
     pub capture_screens: bool,
+    /// Multi-monitor target: follow the foreground window's monitor or stay on
+    /// the primary monitor and bring opened windows there.
+    pub monitor_mode: MonitorMode,
     /// Pre-built frames for tests; when `Some`, these are sent instead of
     /// calling the real screen capture (even if `capture_screens` is false).
     pub test_frames: Option<Vec<FrameImage>>,
@@ -58,6 +80,7 @@ impl ClientConfig {
             active_app: None,
             run_timeout: Duration::from_secs(120),
             capture_screens: false,
+            monitor_mode: MonitorMode::Active,
             test_frames: None,
         }
     }
@@ -106,6 +129,11 @@ pub trait Executor: Send {
     }
     /// Let go of anything the executor still holds (keys, mouse buttons).
     fn release_all(&mut self) {}
+
+    /// Screen origin `(left, top)` of the currently captured monitor; raw
+    /// coordinate commands from the plan are relative to that monitor.
+    /// `None` resets the viewport to the primary monitor origin `(0, 0)`.
+    fn set_capture_viewport(&mut self, _origin: Option<(i32, i32)>) {}
 }
 
 /// Receives text for the chip, logs and state changes. No audio output.

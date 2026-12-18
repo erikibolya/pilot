@@ -42,7 +42,9 @@ const MAX_PLANNER_TURNS: usize = 4;
 /// How long one planner turn waits for all dispatched command results.
 const COMMAND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for fresh frames/elements after the last command result.
-const FRESH_UI_WAIT: Duration = Duration::from_millis(400);
+/// The client captures a screenshot and walks UI Automation (up to ~1.65 s)
+/// before sending fresh elements, so 400 ms was too short on busy windows.
+const FRESH_UI_WAIT: Duration = Duration::from_millis(2500);
 /// Summary sent when the planner uses all turns without finishing.
 const TURN_LIMIT_SUMMARY: &str = "Limit kroků vyčerpán";
 

@@ -5,12 +5,15 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.4";
+export const APP_VERSION = "0.2.5";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
 export const LANGUAGES = ["en", "cs"] as const;
 export type AppLanguage = (typeof LANGUAGES)[number];
+
+export const MONITOR_MODES = ["active", "primary"] as const;
+export type MonitorMode = (typeof MONITOR_MODES)[number];
 
 export const STT_ENGINES = [
   "local-gpu",
@@ -59,6 +62,7 @@ export interface GeneralConfig {
   check_updates_on_start: boolean;
   onboarding_completed: boolean;
   consent_given: boolean;
+  monitor_mode: MonitorMode;
 }
 
 export interface VoiceConfig {

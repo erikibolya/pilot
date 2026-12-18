@@ -139,6 +139,14 @@ export const en = {
       enHint: "Interface in English",
       csHint: "Interface in Czech",
     },
+    monitor: {
+      title: "Monitor & multi-monitor",
+      description: "Where Pilot looks and clicks when more than one monitor is connected.",
+      active: "Follow active window",
+      primary: "Always primary monitor",
+      activeHint: "Pilot captures and controls the monitor that contains the active application. Works on any monitor without moving windows.",
+      primaryHint: "Pilot always works on the primary monitor and moves the foreground window there before acting — apps opened on another monitor are brought back.",
+    },
     startup: {
       title: "Startup & behaviour",
       description: "How Pilot starts and behaves when you close this window.",

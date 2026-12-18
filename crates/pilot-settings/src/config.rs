@@ -84,6 +84,10 @@ pub struct GeneralConfig {
     pub onboarding_completed: bool,
     /// Explicitly consented to data handling; default `false`.
     pub consent_given: bool,
+    /// Multi-monitor target: `"active"` follows the foreground window's monitor,
+    /// `"primary"` always uses the primary monitor and moves opened/foreground
+    /// windows there before acting; default `"active"`.
+    pub monitor_mode: String,
 }
 
 impl Default for GeneralConfig {
@@ -95,6 +99,7 @@ impl Default for GeneralConfig {
             check_updates_on_start: true,
             onboarding_completed: false,
             consent_given: false,
+            monitor_mode: "active".into(),
         }
     }
 }
@@ -540,6 +545,8 @@ impl PilotConfig {
 
         // General
         self.general.language = normalize_language(&self.general.language, "en");
+        self.general.monitor_mode =
+            normalize_choice(&self.general.monitor_mode, &["active", "primary"], "active");
 
         // Voice
         let voice = &mut self.voice;
@@ -777,6 +784,7 @@ mod tests {
                 check_updates_on_start: false,
                 onboarding_completed: true,
                 consent_given: true,
+                monitor_mode: "primary".into(),
             },
             voice: VoiceConfig {
                 engine: SttEngineKind::CloudHttp,
@@ -876,6 +884,7 @@ mod tests {
         assert!(cfg.general.check_updates_on_start);
         assert!(!cfg.general.onboarding_completed);
         assert!(!cfg.general.consent_given);
+        assert_eq!(cfg.general.monitor_mode, "active");
 
         assert_eq!(cfg.voice.engine, SttEngineKind::LocalGpu);
         assert_eq!(cfg.voice.language, "cs");

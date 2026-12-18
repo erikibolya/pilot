@@ -1162,6 +1162,20 @@ mod tests {
             assert_ne!(key(5).dwFlags & KEYEVENTF_KEYUP, 0);
         }
 
+        // A lone modifier (press win) is a plain key tap: down + up, extended.
+        let tap = keys::parse_key_combo("win").unwrap();
+        let inputs = combo_inputs(&tap);
+        assert_eq!(inputs.len(), 2);
+        // SAFETY: reading the active union field of inputs we just created as
+        // keyboard events is valid.
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_LWIN);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
+            assert_ne!(inputs[0].Anonymous.ki.dwFlags & KEYEVENTF_EXTENDEDKEY, 0);
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_LWIN);
+            assert_ne!(inputs[1].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
+        }
+
         // Unicode typing sends each UTF-16 code unit as UNICODE down/up.
         let inputs = text_inputs("ě\nA");
         // ě -> 2 events, \n -> 2 (VK_RETURN), A -> 2.

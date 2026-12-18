@@ -59,8 +59,9 @@ pub fn looks_complex(
         "refaktor", "analyz", "porovn", "vysvětl", "vysvetl", "shrň", "shrn",
         "přelož", "preloz", "naplán", "naplan", "automatiz", "stáhni", "stahni",
         "nainstaluj", "nakonfigur", "přesuň", "presun", "zkopír", "zkopir",
-        "přejmen", "prejmen", "několik", "nekolik", "všechny", "vsechny",
-        "všechno", "vsechno", "nejdřív", "nejdriv", "nejprve", "potom",
+        "přejmen", "prejmen", "zkontrol", "skontrol", "ověř", "zkontroluj",
+        "několik", "nekolik", "všechny", "vsechny", "všechno", "vsechno",
+        "nejdřív", "nejdriv", "nejprve", "potom",
         // English fallbacks
         "book ", "order ", "buy ", "purchase", "send ", "write ", "create ",
         "compare", "research", "summar", "analy", "explain", "translate",
@@ -132,6 +133,7 @@ mod tests {
             "Přelož tento text do angličtiny",
             "Nejdřív otevři prohlížeč a pak vyhledej recept",
             "Stáhni a nainstaluj novou verzi",
+            "Skontroluj Atrium, jestli tam nejsou nějaké nové úkoly",
         ] {
             assert!(looks_complex(text, false, &[]), "{text:?} should be complex");
         }

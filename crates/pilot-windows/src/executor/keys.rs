@@ -176,14 +176,19 @@ pub fn parse_key_combo(combo: &str) -> Result<KeyCombo, String> {
     let Some((last, prefix)) = tokens.split_last() else {
         return Err("prázdná kombinace kláves".to_string());
     };
-    if parse_modifier(last).is_some() {
-        return if prefix.is_empty() {
-            Err(format!(
-                "{last:?} je jen modifikátor; kombinace musí končit klávesou (např. ctrl+t)"
-            ))
-        } else {
-            Err(format!("v kombinaci {combo:?} chybí koncová klávesa"))
-        };
+    if let Some(modifier) = parse_modifier(last) {
+        if prefix.is_empty() {
+            // A lone modifier is a tap of that key, e.g. `press win` opens the
+            // Windows Start menu (important for the Start-search workflow).
+            return Ok(KeyCombo {
+                modifiers: Vec::new(),
+                key: KeySpec {
+                    vk: modifier.vk(),
+                    extended: modifier.extended(),
+                },
+            });
+        }
+        return Err(format!("v kombinaci {combo:?} chybí koncová klávesa"));
     }
 
     let mut modifiers: Vec<Modifier> = Vec::new();
@@ -313,6 +318,16 @@ mod tests {
         assert!(combo.modifiers[0].extended());
         assert_eq!(combo.modifiers[0].vk(), VK_LWIN);
 
+        // A lone modifier taps that key (e.g. `press win` opens Start).
+        let win = parse_key_combo("win").unwrap();
+        assert!(win.modifiers.is_empty());
+        assert_eq!(win.key.vk, VK_LWIN);
+        assert!(win.key.extended);
+        let ctrl_tap = parse_key_combo("ctrl").unwrap();
+        assert!(ctrl_tap.modifiers.is_empty());
+        assert_eq!(ctrl_tap.key.vk, VK_LCONTROL);
+        assert!(!ctrl_tap.key.extended);
+
         let combo = parse_key_combo("super+meta+shift+space").unwrap();
         assert_eq!(combo.modifiers, vec![Modifier::Win, Modifier::Shift]);
         assert_eq!(combo.key.vk, VK_SPACE);
@@ -365,8 +380,6 @@ mod tests {
         assert!(err.contains("neznámý modifikátor"), "{err}");
         let err = parse_key_combo("ctrl+shift").unwrap_err();
         assert!(err.contains("chybí koncová klávesa"), "{err}");
-        let err = parse_key_combo("ctrl").unwrap_err();
-        assert!(err.contains("jen modifikátor"), "{err}");
         let err = parse_key_combo("č").unwrap_err();
         assert!(err.contains("neznámá klávesa"), "{err}");
         let err = parse_single_key("banana").unwrap_err();

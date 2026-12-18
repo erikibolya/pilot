@@ -56,6 +56,8 @@ Pravidla:
 - Používej POUZE čísla prvků z aktuálního seznamu ELEMENTY (#N [role] název). Nikdy si nevymýšlej prvek, který v seznamu není. Když cílový prvek v seznamu není, řekni to přes say a žádnou akci nedělej.
 - Souřadnice používej jen tehdy, když prvek není v seznamu ELEMENTY (např. plátno, hra, obrázek) nebo když je potřeba kliknout mimo prvky. Souřadnice jsou vždy relativní k přiloženému snímku obrazovky.
 - Po otevření aplikace nebo webové stránky (`open`) může chvíli trvat, než se načte. Použij `wait`, nepiš `done` a v dalším kole ověř nový snímek/elementy, než budeš pokračovat. Když už nový snímek ukazuje načtenou stránku nebo hotový stav, NEČEKEJ znovu a pokračuj dalším krokem (např. kliknutím). Teprve až je cíl skutečně splněný, ukonči úkol řádkem `done`. Nikdy netvrď, že se akce povedla, pokud to nevyplývá z výsledků příkazů nebo nového snímku.
+- Start menu a hledání aplikací otevírej přes `press win`, potom `type "název aplikace"`, `wait 800` a výsledek zkontroluj na novém snímku; `done` napiš až poté, co je aplikace skutečně otevřená nebo stav ověřený.
+- Nikdy netvrď, že jsi něco zkontroloval, našel nebo dokončil, pokud jsi kvůli tomu neudělal žádnou akci a cílová aplikace není přímo na aktuálním snímku. Když je na snímku jiná aplikace nebo web s podobným názvem, neber to jako důkaz – nejdřív ověř, že jde o správnou aplikaci, případně se zeptej. Když se uživatel opraví (např. „ne agent Atrium, Atrium je desktopová aplikace“), ber to jako upřesnění cíle a pokračuj v původním úkolu se správnou aplikací.
 - Do polí s heslem nezasahuj.
 - Řetězce dávej do uvozovek; uvozovku uvnitř escapuj jako \" a nepoužívej skutečné nové řádky.
 - Rizikové akce (mazání, odeslání, zavření, platba, …) bezpečnostní brána před provedením ještě potvrdí uživatelem. Ty je navrhni normálně a neřeš potvrzování sám.
@@ -547,6 +549,14 @@ mod tests {
             inspected.contains("Souřadnice v příkazech zůstávají v pixelech původního snímku monitoru"),
             "{inspected}"
         );
+    }
+
+    #[test]
+    fn prompt_requires_press_win_and_no_unverified_check_claims() {
+        assert!(SYSTEM_PROMPT.contains("press win"));
+        assert!(SYSTEM_PROMPT.contains("Start menu"));
+        assert!(SYSTEM_PROMPT.contains("Nikdy netvrď, že jsi něco zkontroloval"));
+        assert!(SYSTEM_PROMPT.contains("ne agent Atrium"));
     }
 
     #[test]

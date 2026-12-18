@@ -57,7 +57,27 @@ pub fn start(app: AppHandle) {
                     return;
                 }
             };
-            runtime.block_on(voice_loop(app));
+            // A panic inside one task must never silently kill the whole voice
+            // runtime (tray would stay alive with no microphone/overlay). Log
+            // it to the audit log and restart the loop after a short backoff.
+            loop {
+                let loop_app = app.clone();
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.block_on(voice_loop(loop_app));
+                }));
+                match run {
+                    Ok(()) => break,
+                    Err(_) => {
+                        state::append_audit(
+                            "[panic] voice runtime crashed; restarting in 2 s",
+                        );
+                        eprintln!(
+                            "[pilot-desktop] voice runtime panicked; restarting in 2 s"
+                        );
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
         });
     if let Err(error) = spawned {
         eprintln!("[pilot-desktop] voice runtime thread failed: {error}");

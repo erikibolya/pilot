@@ -451,23 +451,32 @@ pub fn audit_log_path() -> std::path::PathBuf {
 }
 
 /// Redacts the text of `type "..."` commands so the audit log never stores
-/// dictated secrets or private messages.
+/// dictated secrets or private messages. Builds the result from slices of the
+/// original string so replacements that shrink the text never invalidate the
+/// scan position (an earlier in-place `replace_range` could panic on entries
+/// ending right after the closing quote, e.g. `type "Velim"`).
 fn redact_audit_entry(entry: &str) -> String {
-    let mut out = entry.to_string();
-    let mut search = 0usize;
-    while let Some(relative) = out[search..].find("type ") {
-        let after = search + relative + 5;
-        let Some(quote_rel) = out[after..].find('"') else {
+    let mut out = String::with_capacity(entry.len());
+    let mut rest = entry;
+    while let Some(pos) = rest.find("type ") {
+        out.push_str(&rest[..pos + 5]);
+        rest = &rest[pos + 5..];
+        let Some(open_rel) = rest.find('"') else {
+            out.push_str(rest);
+            rest = "";
             break;
         };
-        let quote = after + quote_rel;
-        let Some(end_rel) = out[quote + 1..].find('"') else {
+        out.push_str(&rest[..=open_rel]);
+        let after_open = &rest[open_rel + 1..];
+        let Some(close_rel) = after_open.find('"') else {
+            out.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = quote + 1 + end_rel;
-        out.replace_range(quote + 1..end, "***");
-        search = end + 1;
+        out.push_str("***\"");
+        rest = &after_open[close_rel + 1..];
     }
+    out.push_str(rest);
     const MAX_ENTRY_CHARS: usize = 400;
     let mut cleaned: String = out
         .chars()
@@ -667,6 +676,41 @@ mod tests {
         let idle_again = state.stop_stt_test();
         assert!(!idle_again.active);
         assert!(!state.stt_test_stop_requested());
+    }
+
+    #[test]
+    fn audit_redaction_handles_type_commands_without_panicking() {
+        // Regression: `type "Velim"` at the end of the entry used to panic
+        // because the in-place replacement shrank the string and the scan
+        // index moved past the new length, killing the voice runtime thread.
+        assert_eq!(
+            redact_audit_entry("[info] [drive] type \"Velim\""),
+            "[info] [drive] type \"***\""
+        );
+        assert_eq!(
+            redact_audit_entry("type \"tajne\" a type \"dalsi\" konec"),
+            "type \"***\" a type \"***\" konec"
+        );
+        assert_eq!(
+            redact_audit_entry("[error] type \"heslo\": selhalo"),
+            "[error] type \"***\": selhalo"
+        );
+        // Unicode and unclosed / quote-less inputs stay safe.
+        assert_eq!(
+            redact_audit_entry("type \"příliš žluťoučký kůň\" hotovo"),
+            "type \"***\" hotovo"
+        );
+        assert_eq!(
+            redact_audit_entry("type \"neuzavrene"),
+            "type \"neuzavrene"
+        );
+        assert_eq!(redact_audit_entry("type bez uvodzovek"), "type bez uvodzovek");
+        // Long entries are still truncated with an ellipsis.
+        let long = format!("type \"{}\" {}", "a".repeat(500), "k".repeat(500));
+        let redacted = redact_audit_entry(&long);
+        assert!(redacted.ends_with('…'));
+        assert!(redacted.chars().count() <= 401);
+        assert!(!redacted.contains(&"a".repeat(10)));
     }
 
     #[test]

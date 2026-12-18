@@ -3,10 +3,11 @@
 //! A dedicated UI thread owns one hidden, top-most, non-activating layered
 //! popup (`WS_POPUP` + `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
 //! WS_EX_NOACTIVATE`, deliberately *without* `WS_EX_TRANSPARENT`). The pill
-//! stays click-through everywhere except its round control buttons: Mute,
-//! Pause/Play and Stop in the listening and paused modes, and Mute alone (in
-//! the pill's right control slot) while Pilot is working (Transcribing,
-//! Thinking, Acting). `WM_NCHITTEST` returns `HTCLIENT` only when the cursor
+//! stays click-through everywhere except its enabled round control buttons.
+//! All states show the three slots (Mute, Pause/Play, Stop): idle listening
+//! enables Mute + Stop, working states (Transcribing/Thinking/Acting) enable
+//! Mute + Pause (Stop waits until paused), and paused enables all three.
+//! Disabled slots are dimmed and click-through. `WM_NCHITTEST` returns `HTCLIENT` only when the cursor
 //! is over a visible button and `HTTRANSPARENT` everywhere else, and
 //! `WM_MOUSEACTIVATE -> MA_NOACTIVATE` keeps focus on the user's application.
 //! Every animation frame is rasterised
@@ -665,15 +666,11 @@ impl ListeningUi {
     }
 
     fn ensure_masks(&mut self) {
-        // The listening/paused modes reserve the right side of the pill for
-        // three round buttons (Mute, Pause/Play, Stop), and the working modes
-        // for two (Mute, Stop), plus the waveform/dots between the text and
-        // the leftmost button. Keep the title/subtitle clear of the controls.
-        let (logical_max, right_reserved) = if self.mode.has_controls() {
-            (170, 136)
-        } else {
-            (200, 136)
-        };
+        // Every mode reserves the right side of the pill for three round
+        // button slots (Mute, Pause/Play, Stop; disabled ones are dimmed), plus
+        // the waveform/dots between the text and the leftmost button.
+        let logical_max = if self.mode.has_controls() { 170 } else { 190 };
+        let right_reserved = 136;
         let available = (self.layout.pill_width
             - scale_px(100, self.scale)
             - scale_px(right_reserved, self.scale))
@@ -713,12 +710,6 @@ impl ListeningUi {
         self.title = None;
         self.subtitle = None;
         self.mode_at = Instant::now();
-        if mode == ListeningMode::Paused {
-            // The paused state is compact: no partial transcript caption.
-            self.partial.clear();
-            self.caption = None;
-            self.caption_dirty = false;
-        }
         self.hover = None;
         self.tracking_leave = false;
         if self.pressed.take().is_some() {
@@ -745,20 +736,8 @@ impl ListeningUi {
     }
 
     fn set_partial_now(&mut self, text: &str) {
-        if self.mode == ListeningMode::Paused {
-            // The partial caption stays cleared and hidden while paused.
-            let had_caption = self.caption.is_some() || !self.partial.is_empty();
-            self.partial.clear();
-            self.caption = None;
-            self.caption_dirty = false;
-            if self.visible && had_caption {
-                // SAFETY: `self.hwnd` is owned by the current (UI) thread.
-                unsafe {
-                    self.render_frame();
-                }
-            }
-            return;
-        }
+        // The caption bubble is also used in the paused state to show which
+        // last task is paused and will resume with Play.
         self.partial = truncate_partial(text);
         self.caption_dirty = true;
         if self.visible {
@@ -1094,9 +1073,11 @@ impl ListeningUi {
             );
         }
 
-        // Round ghost control buttons on the right of the pill.
+        // Round ghost control buttons on the right of the pill (disabled slots
+        // are dimmed and click-through).
         for (control, rect) in controls {
-            let hovered = self.hover == Some(control);
+            let enabled = self.mode.control_enabled(control);
+            let hovered = enabled && self.hover == Some(control);
             let pressed = hovered && self.pressed == Some(control);
             draw_control_button(
                 canvas,
@@ -1107,6 +1088,7 @@ impl ListeningUi {
                 hovered,
                 pressed,
                 self.muted,
+                enabled,
             );
         }
 
@@ -1536,6 +1518,7 @@ fn draw_control_button(
     hovered: bool,
     pressed: bool,
     muted: bool,
+    enabled: bool,
 ) {
     let left = rect.left as f32;
     let top = rect.top as f32;
@@ -1544,9 +1527,11 @@ fn draw_control_button(
     let cx = (left + right) * 0.5;
     let cy = (top + bottom) * 0.5;
     let radius = (right - left) * 0.5;
-    let stop_danger = control == ListeningControl::Stop && (hovered || pressed);
-    let mute_active = control == ListeningControl::Mute && muted;
-    let (fill_color, fill_alpha, ring_color, ring_alpha) = if stop_danger {
+    let stop_danger = enabled && control == ListeningControl::Stop && (hovered || pressed);
+    let mute_active = enabled && control == ListeningControl::Mute && muted;
+    let (fill_color, fill_alpha, ring_color, ring_alpha) = if !enabled {
+        ([255, 255, 255], 0.025, [255, 255, 255], 0.05)
+    } else if stop_danger {
         (
             [255, 86, 64],
             if pressed { 0.26 } else { 0.18 },
@@ -1579,8 +1564,16 @@ fn draw_control_button(
         ring_alpha,
     );
 
-    let icon_alpha = if hovered || pressed { 1.0 } else { 0.92 };
-    let icon_color = if mute_active {
+    let icon_alpha = if !enabled {
+        0.26
+    } else if hovered || pressed {
+        1.0
+    } else {
+        0.92
+    };
+    let icon_color = if !enabled {
+        [190, 196, 212]
+    } else if mute_active {
         mix(
             LISTENING_ACCENT_AMBER,
             [255, 255, 255],

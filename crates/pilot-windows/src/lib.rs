@@ -40,6 +40,7 @@ mod overlay;
 #[cfg(windows)]
 mod render;
 mod stop;
+mod task_panel;
 
 pub use chip::{show_chip_blocking, Chip, ChipPosition};
 pub use confirm::{ConfirmBar, ConfirmDecision};
@@ -54,6 +55,7 @@ pub use overlay::{
     OverlayDragSender, OverlayStyle, OverlayTarget,
 };
 pub use stop::StopWatcher;
+pub use task_panel::TaskPanel;
 
 /// True on a real Windows build.
 pub fn windows_available() -> bool {
@@ -73,6 +75,7 @@ const _: fn() = || {
     assert_send_sync::<ListeningOverlay>();
     assert_send_sync::<ControlFrame>();
     assert_send_sync::<ConfirmBar>();
+    assert_send_sync::<TaskPanel>();
     assert_send_sync::<ChipPosition>();
 };
 

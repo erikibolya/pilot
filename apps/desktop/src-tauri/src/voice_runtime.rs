@@ -29,7 +29,7 @@ use pilot_windows::{
     default_chip_style, default_confirm_style, default_listening_style, Chip, ConfirmBar,
     ConfirmDecision, ControlFrame, ControlFrameState, ControlFrameStyle, ListeningAction,
     ListeningOverlay, OverlayDrag, OverlayDragSender, OverlayStyle, OverlayTarget, StopWatcher,
-    WindowsExecutor,
+    TaskPanel, WindowsExecutor,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -545,6 +545,71 @@ impl Confirmer for GuiConfirmer {
 enum TaskFinished {
     Outcome(Result<TaskOutcome, pilot_client::ClientError>),
     Stopped,
+    Paused,
+}
+
+#[derive(Clone, Debug)]
+struct PausedWork {
+    /// Text shown in the paused task bubble (the last task being worked on).
+    label: String,
+    /// Prompt sent when the user presses Play to resume.
+    resume_text: String,
+}
+
+fn resume_prompt(label: &str) -> String {
+    format!(
+        "Pokračuj v přerušeném úkolu. Původní zadání: {label}\nNejdřív zkontroluj aktuální stav obrazovky a pak dokonči zbývající kroky."
+    )
+}
+
+/// Shows the paused pill (Play + Stop, Pause disabled in plain listening) and,
+/// when a task was paused, the paused-task panel (bottom-right, same card style
+/// as Allow/Deny) naming the last task. With `work == None` the pause only
+/// stops listening (Play just resumes listening) and the task panel is hidden.
+fn show_paused_overlay(
+    app: &AppHandle,
+    listening_overlay: &Option<ListeningOverlay>,
+    task_panel: &Option<TaskPanel>,
+    work: Option<&PausedWork>,
+) {
+    match work {
+        Some(work) => {
+            if let Some(panel) = task_panel {
+                panel.show(&work.label);
+            }
+        }
+        None => {
+            if let Some(panel) = task_panel {
+                panel.hide();
+            }
+        }
+    }
+    if let Some(overlay) = listening_overlay {
+        overlay.set_muted(app.state::<AppState>().is_muted());
+        overlay.show_paused();
+        match work {
+            Some(work) if task_panel.is_none() => {
+                // Fallback label when the separate panel window is unavailable.
+                overlay.set_partial(&format!("Last task: {}", work.label));
+            }
+            _ => overlay.set_partial(""),
+        }
+    }
+    let snapshot = {
+        let state = app.state::<AppState>();
+        match work {
+            Some(work) => state.set_detail(format!("Paused — last task: {}", work.label)),
+            None => state.set_detail("Paused — listening is off"),
+        }
+    };
+    state::emit_status(app, &snapshot);
+}
+
+/// Hides the paused-task panel (if present) when leaving the paused state.
+fn hide_task_panel(task_panel: &Option<TaskPanel>) {
+    if let Some(panel) = task_panel {
+        panel.hide();
+    }
 }
 
 struct McpRuntime {
@@ -1611,8 +1676,7 @@ async fn run_scheduled_automation(
     chip: &Option<Arc<Chip>>,
     stop_watcher: &Option<StopWatcher>,
     automation: &pilot_brain::automations::Automation,
-    restore_paused: bool,
-) {
+) -> AutomationRunOutcome {
     let active_mode = if config.autonomy.level == 0 {
         Mode::DryRun
     } else {
@@ -1646,13 +1710,9 @@ async fn run_scheduled_automation(
             trace.finish("error", &format!("Executor error: {error}"));
             record_automation_result(app, automation.id, "failed", &format!("Executor error: {error}"));
             if let Some(overlay) = listening_overlay {
-                if restore_paused {
-                    overlay.show_paused();
-                } else {
-                    overlay.hide();
-                }
+                overlay.hide();
             }
-            return;
+            return AutomationRunOutcome::Finished;
         }
     };
     let mut presenter = RuntimePresenter {
@@ -1674,14 +1734,10 @@ async fn run_scheduled_automation(
                 presenter.speech(&format!("Error: {error}"), SpeechKind::Info);
                 record_automation_result(app, automation.id, "failed", &message);
                 if let Some(overlay) = listening_overlay {
-                    if restore_paused {
-                        overlay.show_paused();
-                    } else {
-                        overlay.hide();
-                    }
+                    overlay.hide();
                 }
                 drop(presenter);
-                return;
+                return AutomationRunOutcome::Finished;
             }
         }
     }
@@ -1709,8 +1765,10 @@ async fn run_scheduled_automation(
 
     enum AutoFinished {
         Stopped,
+        Paused,
         Outcome(Result<TaskOutcome, pilot_client::ClientError>),
     }
+    let started_listening = app.state::<AppState>().is_listening();
     let finished = if let Some(session) = client_session.as_mut() {
         let mut task = Box::pin(session.run_text_with_followups(
             &automation.instruction,
@@ -1727,6 +1785,7 @@ async fn run_scheduled_automation(
                     let mut stop_now = stop_watcher
                         .as_ref()
                         .is_some_and(|watcher| watcher.stop_requested());
+                    let mut pause_now = false;
                     {
                         let state = app.state::<AppState>();
                         if state.is_exiting()
@@ -1734,13 +1793,18 @@ async fn run_scheduled_automation(
                             || state.overlay_editor_active()
                         {
                             stop_now = true;
+                        } else if started_listening && !state.is_listening() {
+                            // Paused from the tray while the automation ran.
+                            pause_now = true;
                         }
                     }
                     if let Some(receiver) = overlay_actions.as_mut() {
                         while let Ok(action) = receiver.try_recv() {
                             match action {
-                                ListeningAction::Stop | ListeningAction::TogglePause => {
-                                    stop_now = true;
+                                // Stop is disabled while working; ignore it.
+                                ListeningAction::Stop => {}
+                                ListeningAction::TogglePause => {
+                                    pause_now = true;
                                 }
                                 ListeningAction::ToggleMute => {
                                     let muted = app.state::<AppState>().toggle_muted();
@@ -1753,6 +1817,9 @@ async fn run_scheduled_automation(
                     }
                     if stop_now {
                         break AutoFinished::Stopped;
+                    }
+                    if pause_now {
+                        break AutoFinished::Paused;
                     }
                 }
             }
@@ -1771,6 +1838,24 @@ async fn run_scheduled_automation(
             executor.release_all();
             presenter.speech("Stopped", SpeechKind::Info);
             ("cancelled".to_string(), format!("Automatizace #{} zastavena.", automation.id))
+        }
+        AutoFinished::Paused => {
+            trace.finish("paused", "Paused");
+            *client_session = None;
+            if let Some(bar) = confirm_bar {
+                bar.cancel();
+            }
+            executor.release_all();
+            if let Some(frame) = control_frame {
+                frame.hide();
+            }
+            let summary = format!("Automatizace #{} pozastavena.", automation.id);
+            record_automation_result(app, automation.id, "paused", &summary);
+            drop(presenter);
+            return AutomationRunOutcome::Paused(PausedWork {
+                label: format!("Automatizace #{}: {}", automation.id, automation.instruction),
+                resume_text: resume_prompt(&automation.instruction),
+            });
         }
         AutoFinished::Outcome(Ok(outcome)) => {
             let status_label = format!("{:?}", outcome.status).to_lowercase();
@@ -1802,14 +1887,16 @@ async fn run_scheduled_automation(
         bar.cancel();
     }
     if let Some(overlay) = listening_overlay {
-        if restore_paused {
-            overlay.show_paused();
-        } else {
-            overlay.hide();
-        }
+        overlay.hide();
     }
     record_automation_result(app, automation.id, &status, &summary);
     drop(presenter);
+    AutomationRunOutcome::Finished
+}
+
+enum AutomationRunOutcome {
+    Finished,
+    Paused(PausedWork),
 }
 
 fn record_automation_result(app: &AppHandle, id: u32, status: &str, summary: &str) {
@@ -1831,10 +1918,17 @@ fn record_automation_result(app: &AppHandle, id: u32, status: &str, summary: &st
 async fn voice_loop(app: AppHandle) {
     pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
+    let task_panel = TaskPanel::spawn().ok();
     let mut overlay_actions = listening_overlay
         .as_ref()
         .and_then(|overlay| overlay.take_action_receiver());
     let mut paused_overlay = false;
+    let mut paused_work: Option<PausedWork> = None;
+    let mut pending_resume: Option<PausedWork> = None;
+    // Set by the paused overlay's Stop: the voice runtime stays completely off
+    // (listening, overlay and scheduled automations) until restarted from the
+    // tray ("Resume Listening").
+    let mut stopped = false;
     let control_frame = ControlFrame::spawn().ok().map(Arc::new);
     let confirm_bar = ConfirmBar::spawn().ok().map(Arc::new);
     let chip = Chip::spawn().ok().map(Arc::new);
@@ -1882,6 +1976,17 @@ async fn voice_loop(app: AppHandle) {
             let state = app.state::<AppState>();
             state.is_listening() && !state.is_exiting()
         };
+        if active {
+            // Restarted from the tray or resumed from the paused overlay:
+            // clear any stale stopped/paused-listening state. `pending_resume`
+            // (a paused task replayed with Play) is deliberately preserved.
+            stopped = false;
+            if paused_overlay {
+                paused_overlay = false;
+                paused_work = None;
+                hide_task_panel(&task_panel);
+            }
+        }
 
         // Overlay appearance settings (applied whenever appearance changes).
         if last_overlay_appearance.as_ref() != Some(&config.appearance) {
@@ -1915,6 +2020,8 @@ async fn voice_loop(app: AppHandle) {
                 while receiver.try_recv().is_ok() {}
             }
             paused_overlay = false;
+            paused_work = None;
+            hide_task_panel(&task_panel);
             if let Some(overlay) = &listening_overlay {
                 overlay.hide();
             }
@@ -2012,15 +2119,19 @@ async fn voice_loop(app: AppHandle) {
             ensure_mcp_runtime(&app, &config, &brain_handle.url(), &mut mcp_runtime);
 
             // --- Scheduled / recurring automations ----------------------------
-            if Instant::now() >= next_automation_check {
+            // Stop switches Pilot fully off, so due automations wait until the
+            // user restarts it from the tray.
+            if !stopped && Instant::now() >= next_automation_check {
                 next_automation_check = Instant::now() + Duration::from_secs(1);
                 let path = pilot_brain::automations::default_automations_path();
                 let now = pilot_brain::automations::now_epoch();
                 if let Some(automation) =
                     pilot_brain::automations::next_due_automation(&path, now)
                 {
-                    let restore_paused = paused_overlay && !active;
-                    run_scheduled_automation(
+                    // Keep the paused-task card out of the way while the
+                    // automation uses the confirmation bar / listening pill.
+                    hide_task_panel(&task_panel);
+                    let outcome = run_scheduled_automation(
                         &app,
                         &config,
                         brain_handle,
@@ -2032,9 +2143,25 @@ async fn voice_loop(app: AppHandle) {
                         &chip,
                         &stop_watcher,
                         &automation,
-                        restore_paused,
                     )
                     .await;
+                    match outcome {
+                        AutomationRunOutcome::Paused(work) => {
+                            set_listening_external(&app, false);
+                            paused_overlay = true;
+                            paused_work = Some(work.clone());
+                            show_paused_overlay(&app, &listening_overlay, &task_panel, Some(&work));
+                        }
+                        AutomationRunOutcome::Finished => {
+                            // An automation may have run while the user had a
+                            // task (or plain listening) paused; restore that
+                            // paused overlay when it finishes.
+                            if paused_overlay && !app.state::<AppState>().is_listening() {
+                                let work = paused_work.clone();
+                                show_paused_overlay(&app, &listening_overlay, &task_panel, work.as_ref());
+                            }
+                        }
+                    }
                     next_automation_check = Instant::now();
                     continue 'outer;
                 }
@@ -2066,6 +2193,7 @@ async fn voice_loop(app: AppHandle) {
             if let Some(handle) = &chip {
                 handle.hide();
             }
+            hide_task_panel(&task_panel);
             run_overlay_editor(
                 &app,
                 &config,
@@ -2078,9 +2206,8 @@ async fn voice_loop(app: AppHandle) {
             )
             .await;
             if paused_overlay {
-                if let Some(overlay) = &listening_overlay {
-                    overlay.show_paused();
-                }
+                let work = paused_work.clone();
+                show_paused_overlay(&app, &listening_overlay, &task_panel, work.as_ref());
             }
             last_overlay_appearance = None;
             continue 'outer;
@@ -2088,34 +2215,66 @@ async fn voice_loop(app: AppHandle) {
 
         if !active && !test_requested {
             // Controls on the paused overlay stay alive even when we are not
-            // listening: play resumes, stop dismisses the paused pill.
+            // listening: Play resumes the paused task (or listening when there
+            // is none), Stop turns Pilot fully off until restarted from the
+            // tray, Mute keeps toggling the microphone.
+            let mut resume_work: Option<PausedWork> = None;
             if let Some(receiver) = overlay_actions.as_mut() {
                 while let Ok(action) = receiver.try_recv() {
                     match action {
-                        ListeningAction::TogglePause => {
-                            set_listening_external(&app, true);
-                            paused_overlay = false;
-                            if let Some(overlay) = &listening_overlay {
-                                overlay.hide();
+                        ListeningAction::TogglePause if !stopped => {
+                            if let Some(work) = paused_work.take() {
+                                resume_work = Some(work);
+                            } else {
+                                set_listening_external(&app, true);
+                                paused_overlay = false;
+                                hide_task_panel(&task_panel);
+                                if let Some(overlay) = &listening_overlay {
+                                    overlay.hide();
+                                }
                             }
                         }
-                        ListeningAction::Stop => {
+                        ListeningAction::Stop if !stopped => {
+                            stopped = true;
                             paused_overlay = false;
+                            paused_work = None;
+                            pending_resume = None;
+                            hide_task_panel(&task_panel);
+                            set_listening_external(&app, false);
                             if let Some(overlay) = &listening_overlay {
                                 overlay.hide();
                             }
+                            if let Some(frame) = &control_frame {
+                                frame.hide();
+                            }
+                            if let Some(bar) = &confirm_bar {
+                                bar.cancel();
+                            }
+                            let snapshot = {
+                                let state = app.state::<AppState>();
+                                state.set_detail("Stopped — start Pilot again from the tray")
+                            };
+                            state::emit_status(&app, &snapshot);
                         }
                         ListeningAction::ToggleMute => {
                             let muted = app.state::<AppState>().toggle_muted();
                             if let Some(overlay) = &listening_overlay {
                                 overlay.set_muted(muted);
-                                if muted {
-                                    overlay.set_partial("");
-                                }
                             }
                         }
+                        _ => {}
                     }
                 }
+            }
+            if let Some(work) = resume_work {
+                set_listening_external(&app, true);
+                paused_overlay = false;
+                pending_resume = Some(work);
+                hide_task_panel(&task_panel);
+                if let Some(overlay) = &listening_overlay {
+                    overlay.hide();
+                }
+                continue 'outer;
             }
             if !paused_overlay {
                 if let Some(overlay) = &listening_overlay {
@@ -2212,15 +2371,32 @@ async fn voice_loop(app: AppHandle) {
             if let Some(frame) = &control_frame {
                 frame.hide();
             }
+            hide_task_panel(&task_panel);
             run_stt_test(&app, &config, engine_ref, active).await;
             if paused_overlay {
-                if let Some(overlay) = &listening_overlay {
-                    overlay.show_paused();
-                }
+                let work = paused_work.clone();
+                show_paused_overlay(&app, &listening_overlay, &task_panel, work.as_ref());
             }
             continue 'outer;
         }
 
+        // --- Resume the task paused from the overlay (Play) -------------------
+        let resumed = pending_resume.take().map(|work| {
+            transition(&app, STATUS_THINKING, format!("TY: {}", work.label));
+            if config.appearance.listening_animation {
+                if let Some(overlay) = &listening_overlay {
+                    overlay.set_partial("");
+                    overlay.show_thinking();
+                }
+            }
+            (work.resume_text, work.label)
+        });
+
+        let mut resumed_label: Option<String> = None;
+        let text = if let Some((resume_text, label)) = resumed {
+            resumed_label = Some(label);
+            resume_text
+        } else {
         // --- Muted: keep the overlay (mic button) visible but do not capture --
         if app.state::<AppState>().is_muted() {
             paused_overlay = false;
@@ -2268,20 +2444,34 @@ async fn voice_loop(app: AppHandle) {
                                     }
                                 }
                             }
-                            ListeningAction::TogglePause => {
+                            ListeningAction::Stop => {
+                                // In idle/listening the Stop slot behaves like
+                                // pause: stop listening and show Play (a second
+                                // Stop from the paused overlay turns Pilot off).
                                 set_listening_external(&app, false);
-                                if let Some(overlay) = &listening_overlay {
-                                    overlay.show_paused();
-                                }
+                                show_paused_overlay(&app, &listening_overlay, &task_panel, None);
                                 paused_overlay = true;
                                 pause_here = true;
                             }
-                            ListeningAction::Stop => {}
+                            _ => {}
                         }
                     }
                 }
                 if pause_here || !app.state::<AppState>().is_muted() {
                     break;
+                }
+            }
+            if !paused_overlay {
+                let state = app.state::<AppState>();
+                if !state.is_listening()
+                    && !state.is_exiting()
+                    && !state.stt_test_requested()
+                    && !state.overlay_editor_active()
+                    && state.generation() == generation
+                {
+                    // Paused from the tray while muted.
+                    show_paused_overlay(&app, &listening_overlay, &task_panel, None);
+                    paused_overlay = true;
                 }
             }
             continue 'outer;
@@ -2411,6 +2601,7 @@ async fn voice_loop(app: AppHandle) {
                     }
                 }
             }
+            let mut pause_requested = false;
             {
                 let state = app.state::<AppState>();
                 if state.is_exiting() {
@@ -2427,11 +2618,11 @@ async fn voice_loop(app: AppHandle) {
                         manual_stop = true;
                     }
                 }
-                if !state.is_listening()
-                    || state.stt_test_requested()
-                    || state.overlay_editor_active()
-                {
+                if state.stt_test_requested() || state.overlay_editor_active() {
                     manual_stop = true;
+                } else if !state.is_listening() {
+                    // Paused from the tray while listening.
+                    pause_requested = true;
                 }
             }
             if let Some((_, receiver)) = ptt.as_mut() {
@@ -2444,17 +2635,16 @@ async fn voice_loop(app: AppHandle) {
             if let Some(receiver) = overlay_actions.as_mut() {
                 while let Ok(action) = receiver.try_recv() {
                     match action {
-                        ListeningAction::TogglePause => {
+                        // Pause is disabled while idle/listening.
+                        ListeningAction::TogglePause => {}
+                        ListeningAction::Stop => {
+                            // In idle/listening the Stop slot acts like pause:
+                            // stop listening and show Play + Stop (a second
+                            // Stop turns Pilot fully off).
                             set_listening_external(&app, false);
-                            if let Some(overlay) = &listening_overlay {
-                                overlay.show_paused();
-                            }
+                            show_paused_overlay(&app, &listening_overlay, &task_panel, None);
                             paused_overlay = true;
                             paused_via_overlay = true;
-                            manual_stop = true;
-                        }
-                        ListeningAction::Stop => {
-                            // Cancel this utterance and keep listening.
                             manual_stop = true;
                         }
                         ListeningAction::ToggleMute => {
@@ -2472,6 +2662,13 @@ async fn voice_loop(app: AppHandle) {
                         }
                     }
                 }
+            }
+            if pause_requested && !paused_via_overlay && !manual_stop {
+                set_listening_external(&app, false);
+                show_paused_overlay(&app, &listening_overlay, &task_panel, None);
+                paused_overlay = true;
+                paused_via_overlay = true;
+                manual_stop = true;
             }
             if manual_stop {
                 break;
@@ -2621,6 +2818,7 @@ async fn voice_loop(app: AppHandle) {
         };
         let mut transcribe_future = Box::pin(transcribe_future);
         let mut stop_transcribe = false;
+        let mut pause_transcribe = false;
         let mut result: Option<Result<String, String>> = None;
         loop {
             tokio::select! {
@@ -2629,6 +2827,17 @@ async fn voice_loop(app: AppHandle) {
                     break;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    {
+                        let state = app.state::<AppState>();
+                        if state.is_exiting()
+                            || state.stt_test_requested()
+                            || state.overlay_editor_active()
+                        {
+                            stop_transcribe = true;
+                        } else if !state.is_listening() {
+                            pause_transcribe = true;
+                        }
+                    }
                     if let Some(receiver) = overlay_actions.as_mut() {
                         while let Ok(action) = receiver.try_recv() {
                             match action {
@@ -2645,14 +2854,15 @@ async fn voice_loop(app: AppHandle) {
                                         serde_json::json!({ "muted": muted, "phase": "transcribing" }),
                                     );
                                 }
-                                ListeningAction::Stop => {
-                                    stop_transcribe = true;
+                                // Stop is disabled while working.
+                                ListeningAction::Stop => {}
+                                ListeningAction::TogglePause => {
+                                    pause_transcribe = true;
                                 }
-                                ListeningAction::TogglePause => {}
                             }
                         }
                     }
-                    if stop_transcribe {
+                    if stop_transcribe || pause_transcribe {
                         break;
                     }
                 }
@@ -2669,6 +2879,17 @@ async fn voice_loop(app: AppHandle) {
                     overlay.show_listening();
                 }
             }
+            continue 'outer;
+        }
+        if pause_transcribe {
+            app.state::<AppState>().tracer().event(
+                "task_pause",
+                serde_json::json!({ "phase": "transcribing" }),
+            );
+            set_listening_external(&app, false);
+            paused_overlay = true;
+            paused_work = None;
+            show_paused_overlay(&app, &listening_overlay, &task_panel, None);
             continue 'outer;
         }
         let text = match result.unwrap_or_else(|| Err("stopped".to_string())) {
@@ -2688,27 +2909,32 @@ async fn voice_loop(app: AppHandle) {
                 continue 'outer;
             }
         };
-        if text.is_empty() {
-            set_listening_detail(&app, "No speech recognized");
-            continue 'outer;
-        }
-        let _ = app.emit(
-            state::EVENT_TRANSCRIPT,
-            serde_json::json!({ "text": text, "final": true }),
-        );
-        {
-            let state = app.state::<AppState>();
-            let _ = state.set_transcript(&text);
-        }
-        transition(&app, STATUS_THINKING, format!("TY: {text}"));
-        if config.appearance.listening_animation {
-            if let Some(overlay) = &listening_overlay {
-                // Do not leave the recognized instruction caption above the
-                // pill while the task runs; follow-ups will show their own text.
-                overlay.set_partial("");
-                overlay.show_thinking();
+        text
+        };
+        if resumed_label.is_none() {
+            if text.is_empty() {
+                set_listening_detail(&app, "No speech recognized");
+                continue 'outer;
+            }
+            let _ = app.emit(
+                state::EVENT_TRANSCRIPT,
+                serde_json::json!({ "text": text, "final": true }),
+            );
+            {
+                let state = app.state::<AppState>();
+                let _ = state.set_transcript(&text);
+            }
+            transition(&app, STATUS_THINKING, format!("TY: {text}"));
+            if config.appearance.listening_animation {
+                if let Some(overlay) = &listening_overlay {
+                    // Do not leave the recognized instruction caption above the
+                    // pill while the task runs; follow-ups will show their own text.
+                    overlay.set_partial("");
+                    overlay.show_thinking();
+                }
             }
         }
+        let task_label = resumed_label.unwrap_or_else(|| text.clone());
 
         // --- Run the task ------------------------------------------------------
         let Some(brain_handle) = brain.as_ref() else {
@@ -2888,22 +3114,26 @@ async fn voice_loop(app: AppHandle) {
                         let mut stop_now = stop_watcher
                             .as_ref()
                             .is_some_and(|watcher| watcher.stop_requested());
+                        let mut pause_now = false;
                         {
                             let state = app.state::<AppState>();
-                            if !state.is_listening()
+                            if state.is_exiting()
                                 || state.stt_test_requested()
                                 || state.overlay_editor_active()
                             {
                                 stop_now = true;
+                            } else if !state.is_listening() {
+                                // Paused from the tray while the task ran.
+                                pause_now = true;
                             }
                         }
                         if let Some(receiver) = overlay_actions.as_mut() {
                             while let Ok(action) = receiver.try_recv() {
                                 match action {
-                                    ListeningAction::Stop => stop_now = true,
+                                    // Stop is disabled while working (pause first).
+                                    ListeningAction::Stop => {}
                                     ListeningAction::TogglePause => {
-                                        set_listening_external(&app, false);
-                                        stop_now = true;
+                                        pause_now = true;
                                     }
                                     ListeningAction::ToggleMute => {
                                         let muted = app.state::<AppState>().toggle_muted();
@@ -2926,6 +3156,9 @@ async fn voice_loop(app: AppHandle) {
                         if stop_now {
                             break TaskFinished::Stopped;
                         }
+                        if pause_now {
+                            break TaskFinished::Paused;
+                        }
                     }
                 }
             }
@@ -2945,6 +3178,30 @@ async fn voice_loop(app: AppHandle) {
                 }
                 executor.release_all();
                 presenter.speech("Stopped", SpeechKind::Info);
+            }
+            TaskFinished::Paused => {
+                trace.finish("paused", "Paused");
+                // Drop the session so the brain cancels the unfinished task on
+                // disconnect; Play resumes from scratch with a continuation
+                // prompt that first inspects the current screen state.
+                client_session = None;
+                if let Some(bar) = &confirm_bar {
+                    bar.cancel();
+                }
+                executor.release_all();
+                if let Some(frame) = &control_frame {
+                    frame.hide();
+                }
+                set_listening_external(&app, false);
+                let work = PausedWork {
+                    label: task_label.clone(),
+                    resume_text: resume_prompt(&task_label),
+                };
+                paused_overlay = true;
+                paused_work = Some(work.clone());
+                show_paused_overlay(&app, &listening_overlay, &task_panel, Some(&work));
+                drop(presenter);
+                continue 'outer;
             }
             TaskFinished::Outcome(Ok(outcome)) => {
                 let status_label = format!("{:?}", outcome.status).to_lowercase();
@@ -2988,6 +3245,14 @@ mod tests {
         assert_eq!(parse_hex_color("#fff"), None);
         assert_eq!(parse_hex_color("#gggggg"), None);
         assert_eq!(parse_hex_color("red"), None);
+    }
+
+    #[test]
+    fn resume_prompt_keeps_original_task_and_rechecks_screen() {
+        let prompt = resume_prompt("Objednej jízdenku do Brna");
+        assert!(prompt.contains("Objednej jízdenku do Brna"));
+        assert!(prompt.contains("zkontroluj aktuální stav obrazovky"));
+        assert!(prompt.contains("dokonči zbývající kroky"));
     }
 
     #[test]

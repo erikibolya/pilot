@@ -69,19 +69,14 @@ impl ListeningOverlay {
         self.show(ListeningState::Acting.into());
     }
 
-    /// Show the compact paused state; clears the partial caption.
+    /// Show the paused state (the caption bubble can show the paused task).
     pub fn show_paused(&self) {
         self.show(ListeningMode::Paused);
     }
 
     pub fn set_partial(&self, text: &str) {
         let mut state = self.lock_state();
-        if state.mode == ListeningMode::Paused {
-            // The partial caption stays cleared/hidden while paused.
-            state.partial.clear();
-        } else {
-            state.partial = truncate_partial(text);
-        }
+        state.partial = truncate_partial(text);
     }
 
     pub fn hide(&self) {
@@ -116,9 +111,6 @@ impl ListeningOverlay {
         let mut state = self.lock_state();
         state.visible = true;
         state.mode = mode;
-        if mode == ListeningMode::Paused {
-            state.partial.clear();
-        }
     }
 
     fn lock_state(&self) -> MutexGuard<'_, TestState> {
@@ -135,15 +127,15 @@ impl ListeningOverlay {
     }
 
     /// Test hook: simulate clicking `control`. Emits its action only while the
-    /// overlay is visible, editor drag mode is not active and the current mode
-    /// actually shows that control (Mute and Stop in every mode; TogglePause
-    /// only in Listening/Paused); returns whether the click was delivered.
+    /// overlay is visible, editor drag mode is not active and the control is
+    /// enabled for the current mode (disabled slots ignore clicks); returns
+    /// whether the click was delivered.
     pub(crate) fn click_control(&self, control: ListeningControl) -> bool {
         let state = self.lock_state();
         if !state.visible || state.editor.is_some() {
             return false;
         }
-        if matches!(control, ListeningControl::TogglePause) && !state.mode.has_controls() {
+        if !state.mode.control_enabled(control) {
             return false;
         }
         let _ = self.actions_tx.send(control.action());

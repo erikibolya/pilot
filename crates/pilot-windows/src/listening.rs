@@ -5,11 +5,12 @@
 //! visualizer (listening waveform orb + bars, transcribing shimmer, thinking
 //! spinner, acting pulse) and an optional live partial transcript in a caption
 //! bubble above the pill. The pill is click-through everywhere except on its
-//! round control buttons, so the user can mute the microphone, pause or stop
-//! without opening the app. The listening and paused states show three buttons
-//! (Mute, Pause/Play and Stop); the working states (Transcribing, Thinking,
-//! Acting) show Mute and Stop so a running task can always be interrupted
-//! from the overlay. On other
+//! round control buttons, so the user can mute the microphone, pause/resume
+//! work or stop Pilot without opening the app. Every state shows three fixed
+//! slots (Mute, Pause/Play, Stop), but per state some are disabled and
+//! click-through: while working Mute+Pause are active and Stop is disabled
+//! (pause first); while idle listening Mute+Stop are active and Pause is
+//! disabled; while paused Mute+Play+Stop are active. On other
 //! platforms it is a stub. In unit-test builds a test double backed by real
 //! `tokio::sync::mpsc` channels is selected so `cargo test` never creates
 //! desktop windows; the pure helpers below are always compiled and tested.
@@ -83,11 +84,12 @@ impl ListeningState {
 /// User action emitted by the controls inside the listening overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListeningAction {
-    /// Toggle the microphone mute state.
+    /// Toggle the microphone mute state (ignore voice).
     ToggleMute,
-    /// Pause listening, or resume when the overlay is in the paused state.
+    /// Pause running work, or Play to resume the paused task/listening.
     TogglePause,
-    /// Stop listening / cancel the current session.
+    /// Idle: pause listening (like Pause). Paused: turn Pilot fully off until
+    /// restarted from the tray. Disabled while Pilot is working.
     Stop,
 }
 
@@ -140,6 +142,35 @@ impl ListeningMode {
     /// shows at least the mute button (see [`listening_controls`]).
     pub fn has_controls(self) -> bool {
         matches!(self, ListeningMode::Listening | ListeningMode::Paused)
+    }
+
+    /// Pause/Play is meaningful while a task is running or paused; in plain
+    /// listening it is disabled (Mute + Stop are the active controls there).
+    pub fn pause_enabled(self) -> bool {
+        matches!(
+            self,
+            ListeningMode::Paused
+                | ListeningMode::Transcribing
+                | ListeningMode::Thinking
+                | ListeningMode::Acting
+        )
+    }
+
+    /// Stop (fully turn Pilot off until restarted from the tray) is enabled
+    /// while idle/listening and while paused; while working the user must pause
+    /// first, so Stop is disabled there.
+    pub fn stop_enabled(self) -> bool {
+        matches!(self, ListeningMode::Listening | ListeningMode::Paused)
+    }
+
+    /// Whether a control accepts mouse input in this mode. Disabled controls
+    /// are still rendered dimmed but stay click-through.
+    pub fn control_enabled(self, control: ListeningControl) -> bool {
+        match control {
+            ListeningControl::Mute => true,
+            ListeningControl::TogglePause => self.pause_enabled(),
+            ListeningControl::Stop => self.stop_enabled(),
+        }
     }
 }
 
@@ -336,9 +367,11 @@ impl ListeningRect {
 pub(crate) enum ListeningControl {
     /// Toggle the microphone mute state.
     Mute,
-    /// Pause while listening, play/resume while paused.
+    /// Pause running work while working, Play/resume while paused; disabled
+    /// while idle listening.
     TogglePause,
-    /// Stop listening / cancel the paused session.
+    /// Pause idle listening, or turn Pilot fully off while paused; disabled
+    /// while working (pause first).
     Stop,
 }
 
@@ -354,18 +387,18 @@ impl ListeningControl {
     }
 }
 
-/// Rectangles of the pill control buttons, relative to the overlay window,
-/// ordered left to right. The listening and paused modes show three buttons
-/// (`[Mute, TogglePause, Stop]`); the working modes (Transcribing, Thinking,
-/// Acting) show two (`[Mute, Stop]`) so a running task can be interrupted from
-/// the overlay. The buttons are round, 34 logical px in diameter, vertically
-/// centred inside the pill and anchored to its right edge.
+/// Rectangles of the three fixed pill control slots, relative to the overlay
+/// window, ordered left to right: `[Mute, TogglePause/Play, Stop]`. All three
+/// are always rendered (disabled ones dimmed), and only controls enabled for
+/// the current mode accept clicks. Buttons are round, 34 logical px in
+/// diameter, vertically centred inside the pill and anchored to its right edge.
 #[allow(dead_code)]
 pub(crate) fn listening_controls(
     layout: &ListeningLayout,
     scale: f32,
     mode: ListeningMode,
 ) -> Vec<(ListeningControl, ListeningRect)> {
+    let _ = mode;
     use crate::helpers::scale_px;
     let size = scale_px(LISTENING_BUTTON_SIZE, scale);
     let gap = scale_px(LISTENING_BUTTON_GAP, scale);
@@ -397,22 +430,16 @@ pub(crate) fn listening_controls(
         right: mute_right,
         bottom,
     };
-    if mode.has_controls() {
-        vec![
-            (ListeningControl::Mute, mute),
-            (ListeningControl::TogglePause, toggle),
-            (ListeningControl::Stop, stop),
-        ]
-    } else {
-        // Working modes: Mute sits in the middle slot and Stop stays in the
-        // right slot so the user can interrupt Transcribing/Thinking/Acting.
-        vec![(ListeningControl::Mute, toggle), (ListeningControl::Stop, stop)]
-    }
+    vec![
+        (ListeningControl::Mute, mute),
+        (ListeningControl::TogglePause, toggle),
+        (ListeningControl::Stop, stop),
+    ]
 }
 
-/// Hit-test a point in window-local pixels against the visible control
-/// buttons. Returns `None` outside the buttons and in the shadow/caption
-/// margins. Every mode exposes at least the mute button.
+/// Hit-test a point in window-local pixels against the enabled control
+/// buttons. Disabled buttons stay click-through (`None`), as do the pill body,
+/// caption area and glow margins.
 #[allow(dead_code)]
 pub(crate) fn hit_listening_control(
     layout: &ListeningLayout,
@@ -423,6 +450,7 @@ pub(crate) fn hit_listening_control(
 ) -> Option<ListeningControl> {
     listening_controls(layout, scale, mode)
         .into_iter()
+        .filter(|(control, _)| mode.control_enabled(*control))
         .find(|(_, rect)| rect.contains(x, y))
         .map(|(control, _)| control)
 }
@@ -792,7 +820,25 @@ mod tests {
                 "point {local:?} must be click-through"
             );
         }
-        // Every visible control button is interactive.
+        // Listening: Mute and Stop accept clicks; Pause is disabled/click-through.
+        let (mute_rect, toggle_rect, stop_rect) = (controls[0].1, controls[1].1, controls[2].1);
+        for (control, rect) in &controls {
+            let interactive = !listening_wants_click_through(
+                true,
+                false,
+                false,
+                screen(rect.left + rect.width() / 2, rect.top + rect.height() / 2),
+                &layout,
+                1.0,
+                mode,
+            );
+            assert_eq!(
+                interactive,
+                control != &ListeningControl::TogglePause,
+                "listening control {control:?}"
+            );
+        }
+        // Paused: all three controls are interactive (Stop and Play enabled).
         for (control, rect) in &controls {
             assert!(
                 !listening_wants_click_through(
@@ -802,44 +848,34 @@ mod tests {
                     screen(rect.left + rect.width() / 2, rect.top + rect.height() / 2),
                     &layout,
                     1.0,
-                    mode
+                    ListeningMode::Paused,
                 ),
-                "control {control:?} must accept clicks"
+                "paused control {control:?} must accept clicks"
             );
         }
-        // Working mode (Thinking) exposes Mute (middle slot) and Stop (right
-        // slot): both interactive, everything else click-through.
+        // Working (Thinking): Mute and Pause/Play-slot Pause are interactive;
+        // Stop is disabled/click-through until the task is paused first.
         let thinking = ListeningMode::Thinking;
         let thinking_controls = listening_controls(&layout, 1.0, thinking);
-        assert_eq!(thinking_controls.len(), 2);
-        let (mute_control, mute_rect) = thinking_controls[0];
-        let (stop_control, stop_rect) = thinking_controls[1];
-        assert_eq!(mute_control, ListeningControl::Mute);
-        assert_eq!(stop_control, ListeningControl::Stop);
-        let toggle = controls[1].1;
-        assert_eq!(mute_rect, toggle, "working Mute reuses the middle slot");
-        for rect in [mute_rect, stop_rect] {
-            assert!(!listening_wants_click_through(
+        assert_eq!(thinking_controls.len(), 3);
+        assert_eq!(thinking_controls, controls);
+        for (control, rect) in &thinking_controls {
+            let interactive = !listening_wants_click_through(
                 true,
                 false,
                 false,
                 screen(rect.left + 2, rect.top + 2),
                 &layout,
                 1.0,
-                thinking
-            ));
+                thinking,
+            );
+            assert_eq!(
+                interactive,
+                control != &ListeningControl::Stop,
+                "working control {control:?}"
+            );
         }
-        // The old left Mute slot is click-through in working modes.
-        let old_mute = controls[0].1;
-        assert!(listening_wants_click_through(
-            true,
-            false,
-            false,
-            screen(old_mute.left + 2, old_mute.top + 2),
-            &layout,
-            1.0,
-            thinking
-        ));
+        let _ = (mute_rect, toggle_rect, stop_rect);
         // Hidden overlay, editor mode and held button press keep/interrupt
         // click-through safely.
         assert!(listening_wants_click_through(false, false, false, screen(0, 0), &layout, 1.0, mode));
@@ -896,20 +932,21 @@ mod tests {
         assert_eq!(toggle.right + LISTENING_BUTTON_GAP, stop.left);
         assert_eq!(stop.right, pill_right - LISTENING_BUTTON_MARGIN);
 
-        // Hit-testing in the listening state: [mute][pause][stop].
+        // Hit-testing in the listening state: Mute + Stop enabled, Pause
+        // disabled (click-through).
         let mode = ListeningMode::Listening;
         for (rect, expected) in [
-            (mute, ListeningControl::Mute),
-            (toggle, ListeningControl::TogglePause),
-            (stop, ListeningControl::Stop),
+            (mute, Some(ListeningControl::Mute)),
+            (toggle, None),
+            (stop, Some(ListeningControl::Stop)),
         ] {
             assert_eq!(
                 hit_listening_control(&layout, 1.0, mode, rect.left, rect.top),
-                Some(expected)
+                expected
             );
             assert_eq!(
                 hit_listening_control(&layout, 1.0, mode, rect.right - 1, rect.bottom - 1),
-                Some(expected)
+                expected
             );
             // Rectangles are half-open: the right/bottom edges are outside.
             assert_eq!(
@@ -1008,46 +1045,33 @@ mod tests {
             None
         );
 
-        // Working modes expose Mute (middle slot) + Stop (right slot) so a
-        // running task can be interrupted from the overlay; Pause is hidden.
+        // Working modes render all three fixed slots but enable only Mute and
+        // Pause (Stop is disabled until the user pauses first).
         for working in [
             ListeningMode::Transcribing,
             ListeningMode::Thinking,
             ListeningMode::Acting,
         ] {
             let list = listening_controls(&layout, 1.0, working);
-            assert_eq!(list.len(), 2);
-            let (mute_control, mute_rect) = list[0];
-            let (stop_control, stop_rect) = list[1];
-            assert_eq!(mute_control, ListeningControl::Mute);
-            assert_eq!(stop_control, ListeningControl::Stop);
-            assert_eq!(mute_rect, toggle, "working Mute uses the middle slot");
-            assert_eq!(stop_rect, stop, "Stop stays in the right slot");
-            assert_eq!(stop_rect.right, pill_right - LISTENING_BUTTON_MARGIN);
+            assert_eq!(list, controls);
             for (control, rect) in &list {
                 let cx = rect.left + rect.width() / 2;
                 let cy = rect.top + rect.height() / 2;
+                let expected = match control {
+                    ListeningControl::Mute | ListeningControl::TogglePause => Some(*control),
+                    ListeningControl::Stop => None,
+                };
                 assert_eq!(
                     hit_listening_control(&layout, 1.0, working, cx, cy),
-                    Some(*control)
+                    expected,
+                    "working {control:?} centre"
                 );
                 assert_eq!(
                     hit_listening_control(&layout, 1.0, working, rect.left, rect.top),
-                    Some(*control)
+                    expected,
+                    "working {control:?} top-left"
                 );
             }
-            // The old free Mute slot on the left is not interactive, and the
-            // middle slot does not expose Pause while working.
-            let mcx = mute.left + mute.width() / 2;
-            let mcy = mute.top + mute.height() / 2;
-            assert_eq!(
-                hit_listening_control(&layout, 1.0, working, mcx, mcy),
-                None
-            );
-            assert_eq!(
-                hit_listening_control(&layout, 1.0, working, toggle.left + 2, toggle.top + 2),
-                Some(ListeningControl::Mute)
-            );
         }
 
         // At 150 % DPI the buttons scale with the layout and remain inside.
@@ -1079,20 +1103,22 @@ mod tests {
                 Some(expected)
             );
         }
-        // Working mode at 150 %: Mute (middle) and Stop (right) stay clickable.
+        // Working mode at 150 %: same three slots, Mute + Pause clickable,
+        // disabled Stop ignored.
         let scaled_working =
             listening_controls(&scaled_layout, 1.5, ListeningMode::Thinking);
-        assert_eq!(scaled_working.len(), 2);
-        assert_eq!(scaled_working[0].0, ListeningControl::Mute);
-        assert_eq!(scaled_working[0].1, scaled_toggle);
-        assert_eq!(scaled_working[1].0, ListeningControl::Stop);
-        assert_eq!(scaled_working[1].1, scaled_stop);
+        assert_eq!(scaled_working.len(), 3);
+        assert_eq!(scaled_working, scaled);
         for (control, rect) in &scaled_working {
             let wcx = rect.left + rect.width() / 2;
             let wcy = rect.top + rect.height() / 2;
+            let expected = match control {
+                ListeningControl::Stop => None,
+                _ => Some(*control),
+            };
             assert_eq!(
                 hit_listening_control(&scaled_layout, 1.5, ListeningMode::Acting, wcx, wcy),
-                Some(*control)
+                expected
             );
         }
 
@@ -1123,8 +1149,9 @@ mod tests {
         overlay.show_listening();
         assert!(overlay.click_control(ListeningControl::Mute));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
-        assert!(overlay.click_control(ListeningControl::TogglePause));
-        assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
+        // Pause is disabled while idle/listening.
+        assert!(!overlay.click_control(ListeningControl::TogglePause));
+        assert!(rx.try_recv().is_err());
         assert!(overlay.click_control(ListeningControl::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
 
@@ -1137,8 +1164,8 @@ mod tests {
         assert!(overlay.click_control(ListeningControl::Stop));
         assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
 
-        // Transcribing / thinking / acting expose Mute and Stop (interrupt the
-        // running task) but keep Pause hidden.
+        // Transcribing / thinking / acting enable Mute and Pause; Stop is
+        // disabled until the user pauses the running task first.
         for show in [
             ListeningOverlay::show_transcribing as fn(&ListeningOverlay),
             ListeningOverlay::show_thinking,
@@ -1147,9 +1174,9 @@ mod tests {
             show(&overlay);
             assert!(overlay.click_control(ListeningControl::Mute));
             assert_eq!(rx.try_recv().ok(), Some(ListeningAction::ToggleMute));
-            assert!(overlay.click_control(ListeningControl::Stop));
-            assert_eq!(rx.try_recv().ok(), Some(ListeningAction::Stop));
-            assert!(!overlay.click_control(ListeningControl::TogglePause));
+            assert!(overlay.click_control(ListeningControl::TogglePause));
+            assert_eq!(rx.try_recv().ok(), Some(ListeningAction::TogglePause));
+            assert!(!overlay.click_control(ListeningControl::Stop));
             assert!(rx.try_recv().is_err());
         }
 
@@ -1176,19 +1203,19 @@ mod tests {
         overlay.set_partial("  ahoj   svete ");
         assert_eq!(overlay.partial(), "ahoj svete");
 
-        // Paused clears/hides the partial caption and stays visible.
+        // Paused keeps the caption bubble and can show the last task label.
         overlay.show_paused();
         assert!(overlay.is_visible());
         assert_eq!(overlay.mode(), ListeningMode::Paused);
-        assert_eq!(overlay.partial(), "");
-        overlay.set_partial("stale partial while paused");
-        assert_eq!(overlay.partial(), "", "caption stays hidden while paused");
+        assert_eq!(overlay.partial(), "ahoj svete");
+        overlay.set_partial("Poslední úkol: objednej jízdenku");
+        assert_eq!(overlay.partial(), "Poslední úkol: objednej jízdenku");
 
-        // Resume: show_listening switches back; partial works again.
+        // Resume: show_listening switches back; partial updates normally.
         overlay.show_listening();
         assert!(overlay.is_visible());
         assert_eq!(overlay.mode(), ListeningMode::Listening);
-        assert_eq!(overlay.partial(), "");
+        assert_eq!(overlay.partial(), "Poslední úkol: objednej jízdenku");
         overlay.set_partial("novy text");
         assert_eq!(overlay.partial(), "novy text");
 

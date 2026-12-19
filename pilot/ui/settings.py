@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QLabel,
+    QLineEdit,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
@@ -50,6 +52,34 @@ ENGINES = [
     ("edge-tts — nejlepší kvalita, potřebuje internet", "edge"),
     ("Piper — lokální a rychlý, robotičtější", "piper"),
 ]
+
+# --- živý hovor: Gemini Live ---
+LIVE_MODELS = [
+    "gemini-4-live",
+    "gemini-2.5-flash-live",
+]
+
+LIVE_VOICES = [
+    ("Zephyr (žena)", "Zephyr"),
+    ("Puck (muž)", "Puck"),
+    ("Charon (muž)", "Charon"),
+    ("Kore (žena)", "Kore"),
+    ("Fenrir (muž)", "Fenrir"),
+    ("Leda (žena)", "Leda"),
+    ("Orus (muž)", "Orus"),
+    ("Aoede (žena)", "Aoede"),
+]
+
+LIVE_LANGUAGES = [
+    ("Čeština (cs-CZ)", "cs-CZ"),
+    ("English (en-US)", "en-US"),
+]
+
+LIVE_KEY_HINT = (
+    "Klíč se nikdy neukládá do config.json ani do logu. Buď nastav "
+    "proměnnou prostředí, nebo sem vlož cestu k souboru, ve kterém klíč "
+    "leží. Samotný klíč do žádného pole nepatří."
+)
 
 # Qt klávesa -> náš název
 SPECIALNI = {
@@ -211,6 +241,50 @@ class SettingsDialog(QDialog):
         self.note = note
         self._podle_enginu()
 
+        # --- živý hovor ------------------------------------------------
+        live_title = QLabel("Živý hovor (Gemini Live)")
+        live_title.setObjectName("SectionTitle")
+        layout.addWidget(live_title)
+
+        live_form = QFormLayout()
+        live_form.setSpacing(9)
+
+        self.live_model = QComboBox()
+        self.live_model.setEditable(True)
+        for model in LIVE_MODELS:
+            self.live_model.addItem(model)
+        self._select_text(self.live_model, cfg.live_model)
+        live_form.addRow("Model", self.live_model)
+
+        self.live_voice = QComboBox()
+        for label, value in LIVE_VOICES:
+            self.live_voice.addItem(label, value)
+        self._select(self.live_voice, cfg.live_voice)
+        live_form.addRow("Hlas", self.live_voice)
+
+        self.live_language = QComboBox()
+        for label, value in LIVE_LANGUAGES:
+            self.live_language.addItem(label, value)
+        self._select(self.live_language, cfg.live_language)
+        live_form.addRow("Jazyk", self.live_language)
+
+        self.live_key_env = QLineEdit(cfg.live_api_key_env)
+        self.live_key_env.setPlaceholderText("GEMINI_API_KEY")
+        live_form.addRow("Env proměnná", self.live_key_env)
+
+        self.live_key_file = QLineEdit(cfg.live_api_key_file)
+        self.live_key_file.setPlaceholderText(
+            r"např. C:\Users\erik\.config\gemini.key"
+        )
+        live_form.addRow("Soubor s klíčem", self.live_key_file)
+
+        layout.addLayout(live_form)
+
+        self.live_note = QLabel(LIVE_KEY_HINT)
+        self.live_note.setObjectName("Muted")
+        self.live_note.setWordWrap(True)
+        layout.addWidget(self.live_note)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
@@ -270,12 +344,58 @@ class SettingsDialog(QDialog):
         index = combo.findData(value)
         combo.setCurrentIndex(index if index >= 0 else 0)
 
+    @staticmethod
+    def _select_text(combo: QComboBox, value: str) -> None:
+        index = combo.findText(value)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        else:
+            combo.setEditText(value)
+
     def _save(self) -> None:
+        live_env = self.live_key_env.text().strip()
+        live_file = self.live_key_file.text().strip()
+
+        # Do config.json smí jen název proměnné nebo cesta. Kdyby člověk
+        # omylem vložil samotný klíč, neuložíme ho.
+        if _vypada_jako_klic(live_env) or _vypada_jako_klic(live_file):
+            QMessageBox.warning(
+                self,
+                "Klíč nepatří do nastavení",
+                "Vypadá to, že jsi vložil samotný Gemini klíč. "
+                "Do config.json se ukládá jen název proměnné prostředí "
+                "nebo cesta k souboru s klíčem. Samotný klíč nech v "
+                "proměnné GEMINI_API_KEY nebo v souboru mimo repo.",
+            )
+            return
+
         self.cfg.hotkey = self.hotkey.combo
         self.cfg.language = self.language.currentData()
         self.cfg.voice = self.voice.currentData()
         self.cfg.tts_engine = self.engine.currentData()
         self.cfg.model_id = self.model.currentData()
         self.cfg.whisper_model = self.whisper.currentData()
+
+        self.cfg.live_model = self.live_model.currentText().strip() or "gemini-4-live"
+        self.cfg.live_voice = self.live_voice.currentData() or "Zephyr"
+        self.cfg.live_language = self.live_language.currentData() or "cs-CZ"
+        self.cfg.live_api_key_env = live_env or "GEMINI_API_KEY"
+        self.cfg.live_api_key_file = live_file
+
         self.cfg.save()
         self.accept()
+
+
+def _vypada_jako_klic(text: str) -> bool:
+    """Rozpozná vložený Gemini klíč, aby se omylem neuložil do configu."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if text.startswith("AIza"):
+        return True
+    # klíč bývá dlouhý řetězec bez mezer, lomítek a teček
+    if len(text) >= 32 and " " not in text and not any(
+        znak in text for znak in ("/", "\\", ".", ":", "=")
+    ):
+        return True
+    return False

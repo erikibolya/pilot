@@ -56,6 +56,9 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\launch.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "bootstrap.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+; Přibalený Python a kola — bootstrap z nich instaluje offline.
+; Kola musí obsahovat google-genai i přenosové závislosti pro živý hovor;
+; tools\vendor_deps.ps1 to ověří ještě před sestavením.
 Source: "vendor\python\*"; DestDir: "{app}\python"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "vendor\wheels\*.whl"; DestDir: "{app}\wheels"; Flags: ignoreversion
 

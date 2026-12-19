@@ -11,6 +11,7 @@ nemá vidět celý interní průběh.
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Callable
@@ -81,8 +82,16 @@ class Worker:
         self._lock = threading.Lock()
         self._active: TaskHandle | None = None
         self._last: TaskHandle | None = None
+        self._threads_lock = threading.Lock()
+        self._threads: set[threading.Thread] = set()
 
     # ------------------------------------------------------------- API
+
+    @property
+    def active_threads(self) -> int:
+        """Kolik vláken workeru ještě běží (pro úklid a testy)."""
+        with self._threads_lock:
+            return len(self._threads)
 
     def start(
         self,
@@ -100,9 +109,15 @@ class Worker:
             self._active = task
             self._last = task
 
-        threading.Thread(
-            target=self._run, args=(task, on_done), daemon=True, name=f"worker-{task.id}"
-        ).start()
+        thread = threading.Thread(
+            target=self._run_thread,
+            args=(task, on_done),
+            daemon=True,
+            name=f"worker-{task.id}",
+        )
+        with self._threads_lock:
+            self._threads.add(thread)
+        thread.start()
         return task
 
     def status(self, task_id: str | None = None) -> dict:
@@ -131,6 +146,31 @@ class Worker:
         self._emit(task, "cancelled", "Ruším…")
         return True
 
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Zruší běžící úkol a počká, až jeho vlákno skončí.
+
+        Worker nemá žádný trvalý loop — vlákno vzniká pro jeden úkol. Po
+        ukončení živého hovoru ale nesmí zůstat viset, takže ho tady
+        zastavíme a připojíme se k němu. Když se akce zasekne v cizí
+        knihovně, vlákno je daemon a proces stejně nezdrží.
+        """
+        with self._lock:
+            task = self._active
+        if task is not None:
+            self.cancel(task.id)
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._threads_lock:
+                threads = [t for t in self._threads if t.is_alive()]
+            if not threads:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            for thread in threads:
+                thread.join(timeout=remaining)
+
     # ---------------------------------------------------------- vnitřek
 
     def _find(self, task_id: str) -> TaskHandle | None:
@@ -139,6 +179,16 @@ class Worker:
         if self._last is not None and self._last.id == task_id:
             return self._last
         return None
+
+    def _run_thread(
+        self, task: TaskHandle, on_done: Callable[[TaskHandle], None] | None
+    ) -> None:
+        """Obalí úkol tak, aby vlákno vždy zmizelo ze seznamu."""
+        try:
+            self._run(task, on_done)
+        finally:
+            with self._threads_lock:
+                self._threads.discard(threading.current_thread())
 
     def _run(self, task: TaskHandle, on_done: Callable[[TaskHandle], None] | None) -> None:
         brain = self.brain_factory()

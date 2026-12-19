@@ -1,42 +1,99 @@
-name: Vydání
+name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  installer:
+  release-windows:
+    name: Build Windows release and installer
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Node.js 24
+        uses: actions/setup-node@v4
         with:
-          python-version: "3.11"
+          node-version: "24"
 
-      - name: Závislosti pro ikonu
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install PySide6-Essentials pillow
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: Inno Setup
-        run: choco install innosetup --no-progress -y
-
-      - name: Sestavení instalátoru
-        run: powershell -ExecutionPolicy Bypass -File tools/build_installer.ps1 -Version ${{ github.ref_name }}
-
-      - name: Ověření, že instalátor existuje
+      - name: Install Inno Setup
         shell: pwsh
         run: |
-          $f = Get-ChildItem dist/voice-pilot-*-setup.exe
-          if (-not $f) { throw "instalátor se nevytvořil" }
-          "Velikost: {0:N1} MB" -f ($f.Length / 1MB)
+          choco install innosetup -y --no-progress
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after choco install" }
+          Write-Host "ISCC: $iscc"
 
-      - name: Vydání
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $m = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')
+            $v = $m.Groups[1].Value
+          }
+          Write-Host "Version: $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build release binary
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
+
+      - name: Generate icon if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path installer\pilot.ico)) {
+            python scripts/make_icon.py
+          }
+
+      - name: Build installer
+        shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PILOT_RELEASE_NOTES: ""
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version ${{ steps.version.outputs.version }}
+
+      - name: Sign update manifest
         shell: pwsh
-        run: gh release create ${{ github.ref_name }} dist/voice-pilot-*-setup.exe --generate-notes --title ${{ github.ref_name }}
+        env:
+          PILOT_UPDATE_SIGNING_KEY: ${{ secrets.PILOT_UPDATE_SIGNING_KEY }}
+        run: node scripts/sign-update-manifest.mjs
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          name: Pilot ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/Pilot-Setup-${{ steps.version.outputs.version }}.exe
+            dist/pilot.exe
+            dist/pilot-desktop.exe
+            dist/SHA256SUMS
+            dist/Pilot-Update.json
+            dist/Pilot-Update.json.sig

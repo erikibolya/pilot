@@ -1,0 +1,13 @@
+[package]
+name = "pilot-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Wire protocol between the Pilot brain and its clients (WebSocket, JSON)."
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

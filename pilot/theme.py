@@ -202,6 +202,84 @@ QPushButton#MicButton[state="speaking"] {{
     color: {c['accent']};
 }}
 
+/* ---------- živý hovor ---------- */
+QPushButton#LiveButton {{
+    border-radius: 14px;
+    padding: 6px 18px;
+    font-weight: 600;
+    background: transparent;
+    border: 1px solid {c['border']};
+    color: {c['text']};
+}}
+QPushButton#LiveButton:hover {{
+    border-color: {c['accent']};
+    color: {c['accent']};
+}}
+QPushButton#LiveButton[live="on"] {{
+    background: {c['danger']};
+    border-color: {c['danger']};
+    color: #ffffff;
+}}
+
+#LiveCard {{
+    background: {c['panel2']};
+    border: 1px solid {c['border']};
+    border-radius: {c['radius']};
+}}
+#LiveTitle {{
+    font-size: 13px;
+    font-weight: 600;
+}}
+#LiveStatus {{
+    color: {c['muted']};
+    font-size: 11px;
+    font-weight: 600;
+}}
+#LiveBadge {{
+    color: #ffffff;
+    background: {c['danger']};
+    border-radius: 9px;
+    padding: 3px 9px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .8px;
+}}
+#LiveCost {{
+    color: {c['warn']};
+    font-size: 11px;
+    font-weight: 600;
+    padding-right: 8px;
+}}
+#LiveHeard {{
+    color: {c['muted']};
+    font-size: 13px;
+    line-height: 1.4;
+}}
+#LiveAnswer {{
+    font-size: 14px;
+    line-height: 1.5;
+}}
+#WorkerStatus {{
+    color: {c['accent']};
+    font-size: 12px;
+    font-weight: 600;
+}}
+#LiveError {{
+    color: {c['danger']};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+#SectionTitle {{
+    color: {c['muted']};
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .4px;
+    padding-top: 8px;
+    border-top: 1px solid {c['border_soft']};
+}}
+
 /* ---------- texty ---------- */
 #StateLabel {{
     font-size: 15px;

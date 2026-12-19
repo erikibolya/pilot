@@ -55,7 +55,8 @@ class LivePilot:
         print(f"  {detail}")
 
         print("  mikrofon: výchozí zařízení Windows")
-        print("  sluchátka doporučena — jinak se model může slyšet z reproduktorů.\n")
+        mode = str(getattr(self.cfg, "live_echo_suppression", "auto") or "auto")
+        print(f"  ozvěna: {mode} (live_echo_suppression; sluchátka → off)\n")
 
         try:
             self.live.start()
@@ -100,6 +101,17 @@ class LivePilot:
             self._answer_started = False
         elif kind == "live_connected":
             self._p(f"  [live] připojeno: {payload.get('model')}")
+        elif kind == "live_echo":
+            self._p(f"  [live] echo gate: {payload.get('mode')}")
+        elif kind == "live_context_restored":
+            self._p(
+                f"  [live] kontext obnoven z lokálního přehledu "
+                f"({payload.get('turns')} kol)"
+            )
+        elif kind == "live_results_resent":
+            self._p(
+                f"  [live] doručeno {payload.get('count')} čekajících výsledků"
+            )
         elif kind == "live_state":
             state = payload.get("value")
             if state in ("connecting", "reconnecting", "error", "fatal"):

@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pilot-protocol",
+    "crates/pilot-lines",
+    "crates/pilot-gate",
+    "crates/pilot-core",
+    "crates/pilot-brain",
+    "crates/pilot-client",
+    "crates/pilot-windows",
+    "crates/pilot-capture",
+    "crates/pilot-mcp",
+    "crates/pilot-voice",
+    "crates/pilot-settings",
+    "crates/pilot-update",
+    "crates/pilot-app",
+    "crates/pilot-cli",
+]
+
+[workspace.package]
+version = "0.2.19"
+edition = "2021"
+license = "MIT"
+authors = ["Erik Ibolya"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = "0.101"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

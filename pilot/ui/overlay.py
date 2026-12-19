@@ -145,6 +145,121 @@ class DictationOverlay(QWidget):
         painter.end()
 
 
+class LiveIndicator(QWidget):
+    """Trvale viditelný štítek, dokud běží spojení s Gemini Live.
+
+    Není to jen dekorace: uživatel musí kdykoliv vidět, že mikrofon právě
+    posílá zvuk do Google. Štítek zmizí, jakmile se spojení přeruší nebo
+    hovor skončí.
+    """
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self.setFixedSize(292, 58)
+        self._pripojeno = False
+        self._cena = ""
+        self._tema = "dark"
+        self._faze = 0.0
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._tik)
+
+    def set_theme(self, theme: str) -> None:
+        self._tema = theme
+        self.update()
+
+    def set_connected(self, connected: bool) -> None:
+        """Zobrazí štítek jen po navázání spojení, ne už při kliknutí."""
+        connected = bool(connected)
+        if connected == self._pripojeno:
+            return
+        self._pripojeno = connected
+        if connected:
+            self._umisti()
+            self.show()
+            self.raise_()
+            self._timer.start()
+        else:
+            self._timer.stop()
+            self.hide()
+
+    def set_cost(self, text: str) -> None:
+        self._cena = (text or "").strip()
+        self.update()
+
+    def _umisti(self) -> None:
+        screen = (
+            QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        self.move(geo.right() - self.width() - 24, geo.top() + 24)
+
+    def _tik(self) -> None:
+        self._faze = (self._faze + 0.08) % (2 * math.pi)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self._pripojeno:
+            return
+        c = palette(self._tema)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        pozadi = QColor(c["panel2"])
+        pozadi.setAlpha(246)
+        painter.setBrush(pozadi)
+        painter.setPen(QPen(QColor(c["danger"]), 1))
+        painter.drawRoundedRect(
+            QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 14, 14
+        )
+
+        pulz = 0.65 + 0.35 * math.sin(self._faze)
+        stred = QPointF(20, 20)
+        halo = QColor(c["danger"])
+        halo.setAlphaF(0.18 + 0.25 * pulz)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(halo)
+        painter.drawEllipse(stred, 8 + 2 * pulz, 8 + 2 * pulz)
+        tecka = QColor(c["danger"])
+        tecka.setAlphaF(0.85 + 0.15 * pulz)
+        painter.setBrush(tecka)
+        painter.drawEllipse(stred, 4.2, 4.2)
+
+        font = QFont(c["font"], 9)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(c["text"]))
+        painter.drawText(
+            QRectF(36, 9, self.width() - 48, 18),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "LIVE · mikrofon → Google",
+        )
+
+        hint = QFont(c["font"], 8)
+        painter.setFont(hint)
+        painter.setPen(QColor(c["warn"] if self._cena else c["muted"]))
+        painter.drawText(
+            QRectF(36, 28, self.width() - 48, 16),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self._cena or "Ticho se neposílá",
+        )
+        painter.end()
+
+
 class ControlFrame(QWidget):
     """Rám kolem jedné obrazovky, který hlásí „ovládám počítač“."""
 
@@ -325,6 +440,7 @@ class Overlays:
 
     def __init__(self):
         self.diktovani = DictationOverlay()
+        self.zivy = LiveIndicator()
         self.ramy = [ControlFrame(s) for s in QGuiApplication.screens()]
         self._tema = "dark"
         self._zapnuto_v = 0.0
@@ -333,6 +449,7 @@ class Overlays:
     def set_theme(self, theme: str) -> None:
         self._tema = theme
         self.diktovani.set_theme(theme)
+        self.zivy.set_theme(theme)
         for ram in self.ramy:
             ram.set_theme(theme)
 
@@ -344,6 +461,12 @@ class Overlays:
 
     def level(self, hodnota: float) -> None:
         self.diktovani.push_level(hodnota)
+
+    def live_indicator(self, connected: bool) -> None:
+        self.zivy.set_connected(connected)
+
+    def live_cost(self, text: str) -> None:
+        self.zivy.set_cost(text)
 
     def show_control(self, aktivni: bool) -> None:
         if aktivni:

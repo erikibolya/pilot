@@ -151,9 +151,39 @@ Projde mikrofon → Whisper → UI Automation → model → reproduktory a vypí
 | Worker se zastaví po rozpočtu kroků | `test_worker_se_zastavi_po_rozpoctu_kroku` | `max_steps` |
 | Worker odmítne druhý úkol současně | `test_worker_odmitne_druhy_ukol_soucasne` | `busy` |
 | Status a zrušení úkolu | `test_worker_status_a_cancel` | `get_task_status` / `cancel_task` |
+| **Playback gating ztlumí mikrofon během přehrávání** | `test_echo_guard_behem_prehravani_ztlumi_mikrofon` | echo z reproduktorů |
+| Sluchátka v režimu `off` nechají barge-in | `test_echo_guard_off_nezastavi_barge_in` | regrese sluchátek |
+| `auto` pozná sluchátka podle zařízení | `test_echo_rezim_auto_pozna_sluchatka` | reproduktory vs. headset |
+| Gate jde vypnout v configu | `test_echo_rezim_jde_vypnout_v_configu` | `live_echo_suppression=off` |
+| Session použije gate i pro skutečný mikrofon | `test_prehravani_zavre_mikrofon_i_v_session` | mikrofonní callback |
+| Mikrofonní callback během přehrávání nepošle nic | `test_mic_callback_behem_prehravani_neposle_ticho` | soukromí i cena |
+| **Ticho se do Gemini neposílá, řeč má pre-roll** | `test_mic_gate_ticho_neposila_a_pred_rec_drzi_preroll` | lokální VAD |
+| **Po řeči jde omezený dozvuk pro serverový VAD** | `test_mic_gate_posle_omezeny_dozvuk_po_reci_a_pak_mlci` | regrese: jinak model neuzavře tah |
+| Dozvuk pokryje `silence_duration_ms` | `test_mic_gate_dozvuk_je_dost_dlouhy_pro_serverovy_vad` | 700 ms vs. 500 ms |
+| Dozvuk se obnoví další řečí | `test_mic_gate_dozvuk_se_obnovi_pri_dalsi_reci` | krátká pauza uprostřed věty |
+| Reset zahodí rozpracovaný dozvuk | `test_mic_gate_reset_zahodi_rozpracovany_dozvuk` | po přehrávání/odpojení |
+| VAD jde vypnout v configu | `test_mic_gate_jde_vypnout` | `live_mic_gate` |
+| **Nečinný mikrofon neposílá žádný chunk** | `test_session_behem_ticha_neposle_zadny_chunk` | skutečná cesta mikrofonu + dozvuk |
+| Odhad ceny z `usage_metadata` | `test_cost_meter_pocita_cenu_z_usage_metadata` | vstup i výstup |
+| Odhad po reconnectu neklesne | `test_cost_meter_po_reconnectu_neuskoci_zpet` | nová session |
+| Session pošle událost s cenou | `test_live_session_posle_cenu_z_usage_metadata` | `live_cost` |
+| Chyba klíče/sítě se pozná a hlásí česky | `test_classify_live_error_pozna_klic_a_sit` | `auth` / `network` |
+| Auth chyba při startu přepne na diktování | `test_start_s_neplatnym_klicem_prepne_na_diktovani` | fallback |
+| **Síťový výpadek přepne na diktování** | `test_network_fatal_prepne_na_diktovani` | fallback s hláškou |
+| Indikátor LIVE svítí jen při připojení | `test_okno_ukaze_live_indikator_jen_pri_pripojeni_a_cenu` | okno + cena |
+| Overlay indikátor zmizí po odpojení | `test_overlay_indikator_sviti_jen_pri_pripojeni` | trvalý štítek |
+| Kontext drží poslední kola | `test_conversation_memory_drzi_posledni_kola_a_umele_prehled` | `ConversationMemory` |
+| Dokončené kolo se uloží do kontextu | `test_turn_complete_ulozi_kolo_do_kontextu` | reconnect fallback |
+| Nová session bez handle dostane přehled | `test_nova_session_bez_handle_dostane_lokalni_kontext` | lokální kontext |
+| **`go_away` zachová handle a čekající výsledek** | `test_go_away_zachova_handle_a_cekajici_vysledek` | reconnect + pending FunctionResponse |
+| **Reconnect loop naváže handlem a doručí výsledek** | `test_reconnect_po_go_away_pouzije_handle_a_doruci_vysledek` | dvě připojení, mapování úkolů |
+| Souběžné doručení po reconnectu pošle výsledek jednou | `test_soubezne_doruceni_posle_vysledek_jen_jednou` | deduplikace pending |
+| Selhané doručení zůstane ve frontě | `test_selhany_send_zustane_ve_frone_a_posle_se_pozdeji` | retry při nové session |
+| **20+ minutový hovor udrží kontext** | `test_dvacetiminutovy_hovor_udrzi_kontext_i_po_go_away` | handle po 15. minutě |
+| **Preflight odmítne chybějící klíč** | `test_preflight_odmitne_chybejici_klic` | hláška, ne traceback |
+| Preflight přijme klíč a hlásí verzi `google-genai` | `test_preflight_prijme_klic_a_model` | `--live-check` |
 
-Skutečné připojení k Gemini, mikrofon, ozvěna a český hlas se ověřují
-ručně:
+Skutečné připojení k Gemini, mikrofon a český hlas se ověřují ručně:
 
 ```bash
 .venv\Scripts\python.exe run.py --live-check
@@ -164,7 +194,42 @@ ručně:
 
 - **Latence prvního zvuku.** Měří se poslechem a v logu; závisí na síti
   a na tom, jak rychle Google odpoví.
-- **Přerušení řeči (barge-in).** Ověřuje se ručně: nech model mluvit a
-  začni mluvit přes něj; playback se musí zastavit.
-- **Ozvěna z reproduktorů.** Bez AEC se ověřuje sluchátky.
+- **Barge-in na reproduktorech.** Echo gate mikrofon během přehrávání
+  záměrně zavírá; ověřuje se sluchátky s `live_echo_suppression: "off"`.
+- **Skutečná akustická ozvěna.** Gating je automaticky testovaný
+  s falešnými hodinami; reálné zpoždění reproduktorů se ladí poslechem
+  a `live_echo_guard_ms`.
+- **Skutečný 15minutový `go_away`.** Test simuluje zprávy; živé
+  připojení a přepnutí handle se ověřuje delším hovorem přes `run.py --live`.
+
+## Instalátor a čistý Windows
+
+Instalátor musí fungovat bez systémového Pythonu a bez internetu, a to
+včetně živého hovoru. Automatické testy hlídají zapojení souborů; skutečnou
+instalaci ověřuje release workflow a ruční seznam v [RELEASE.md](RELEASE.md).
+
+| Funkce | Test | Poznámka |
+|---|---|---|
+| `requirements.txt` obsahuje `google-genai` | `test_pozadavky_obsahuji_google_genai` | zdroj pravdy pro kola |
+| vendor skript stáhne i přenosové závislosti | `test_vendor_deps_kontroluje_google_genai` | `google_auth`, `websockets`, … |
+| instalátor přibaluje Python i kola | `test_instalator_pribaluje_python_a_kola` | `vendor\python`, `vendor\wheels` |
+| bootstrap instaluje jen z místních kol | `test_bootstrap_instaluje_jen_z_mistnich_kol` | `--no-index --find-links` |
+| bootstrap ověří import živého režimu | `test_bootstrap_overi_import_google_genai` | `import pilot.live` |
+| build instalátoru nepustí chybějící kolo | `test_build_installer_overi_google_genai` | jinak by vznikl rozbitý setup |
+| `launch.cmd` předává argumenty | `test_launch_predava_argumenty` | `launch.cmd --live-check` |
+| release workflow dělá čistou instalaci | `test_release_workflow_ma_cistou_instalaci` | bez systémového Pythonu |
+| release workflow pustí `--live-check` | `test_release_workflow_ma_live_smoke` | zástupný klíč, jen preflight |
+| dokumentace má kontrolní seznam | `test_release_checklist_obsahuje_live_smoke` | `docs/RELEASE.md` |
+
+### Ruční ověření instalace
+
+1. VM nebo sandbox bez Pythonu v `PATH`.
+2. Spusť `voice-pilot-<verze>-setup.exe`; `install.log` musí skončit
+   `Hotovo.` bez `CHYBA:`.
+3. `python\python.exe -c "import google.genai; import pilot.live"` — bez
+   `ImportError` a bez chybějící DLL.
+4. `run.py --live-check` s `GEMINI_API_KEY` vypíše model i verzi balíčku
+   a skončí 0. Bez klíče skončí 1 se srozumitelnou hláškou.
+5. `run.py --live` se připojí a mluví; Ctrl+C hovor ukončí.
+6. Klíč není v repu, v `install.log` ani v žádném commitnutém souboru.
 

@@ -32,12 +32,22 @@ try {
 
     # --- přibalený Python a kola ------------------------------------------
     Krok "Kontroluji přibalené závislosti"
-    if (-not (Test-Path "installer\vendor\python\python.exe")) {
+    $maPython = Test-Path "installer\vendor\python\python.exe"
+    $maGenai = Test-Path "installer\vendor\wheels\google_genai-*.whl"
+    if (-not $maPython -or -not $maGenai) {
+        if ($maPython -and -not $maGenai) {
+            Write-Host "   chybí kolo google-genai, stahuji balíčky znovu"
+        }
         & "$PSScriptRoot\vendor_deps.ps1"
         if ($LASTEXITCODE -ne 0) { throw "vendor_deps.ps1 selhal" }
     } else {
         Hotovo "Python i balíčky jsou připravené"
     }
+
+    if (-not (Test-Path "installer\vendor\wheels\google_genai-*.whl")) {
+        throw "v installer\vendor\wheels chybí google-genai; živý režim by v instalátoru nefungoval"
+    }
+    Hotovo "google-genai je mezi přibalenými koly"
 
     # --- ikona ------------------------------------------------------------
     Krok "Generuji ikonu"

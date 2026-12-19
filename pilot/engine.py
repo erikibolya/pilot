@@ -16,8 +16,16 @@ import sounddevice as sd
 from . import actions, eyes
 from .actions import Action
 from .brain import Brain
+from .live import (
+    LiveError,
+    LiveSession,
+    classify_live_error,
+    friendly_live_error,
+    preflight,
+)
 from .stt import Mic, Transcriber
 from .tts import Speaker
+from .worker import Worker
 
 IDLE = "idle"
 LISTENING = "listening"
@@ -37,9 +45,17 @@ class Engine:
       log      {text, kind}
     """
 
-    def __init__(self, cfg, on_event: Callable[[dict], None] | None = None):
+    def __init__(
+        self,
+        cfg,
+        on_event: Callable[[dict], None] | None = None,
+        live_factory: Callable | None = None,
+        worker_factory: Callable | None = None,
+    ):
         self.cfg = cfg
         self.on_event = on_event
+        self.live_factory = live_factory
+        self.worker_factory = worker_factory
 
         self.mic = Mic(cfg.sample_rate)
         self.transcriber = Transcriber(cfg)
@@ -53,8 +69,18 @@ class Engine:
         self.on_level = None
         self._prerusit_ukol = False
 
+        # Živý hovor. LiveSession vzniká až při zapnutí, Worker je jeden
+        # a přežívá jednotlivé úkoly.
+        self._live = None
+        self._live_fallback_lock = threading.Lock()
+        self._live_fallback_running = False
+
         # Kdo potvrzuje akce. Výchozí je "ne" — bez obsluhy se nic neprovede.
         self.confirmer: Callable[[str, bool], bool] = lambda popis, nebezpecna: False
+        # Volitelné: když se má zrušit čekající potvrzení (ConfirmBar).
+        self.cancel_confirmation: Callable[[], None] | None = None
+
+        self.worker = self._make_worker()
 
         # měření jednotlivých kroků pro diagnostiku
         self._cas_prepisu = 0.0
@@ -86,6 +112,254 @@ class Engine:
     def is_busy(self) -> bool:
         return self._busy
 
+    @property
+    def live_running(self) -> bool:
+        live = self._live
+        if live is None:
+            return False
+        try:
+            return bool(getattr(live, "running", False))
+        except Exception:
+            return False
+
+    # -------------------------------------------------- živý hovor
+
+    def _make_worker(self):
+        """Worker s potvrzením, které jde přes právě nastavený `confirmer`."""
+        if self.worker_factory is not None:
+            return self.worker_factory(
+                self.cfg, self._on_worker_event, self._confirm_worker
+            )
+        return Worker(
+            self.cfg,
+            on_event=self._on_worker_event,
+            confirmer=self._confirm_worker,
+        )
+
+    def _make_live(self):
+        if self.live_factory is not None:
+            return self.live_factory(self.cfg, self.worker, self._on_live_event)
+        return LiveSession(
+            self.cfg, delegate=self.worker, on_event=self._on_live_event
+        )
+
+    def start_live(self) -> bool:
+        """Zapne živý hovor. Bez klíče se vrátí k diktování."""
+        if self.live_running:
+            return True
+
+        # Diktování a živý hovor nesmí držet mikrofon současně.
+        if self._diktovani is not None:
+            self.stop_dictation()
+
+        ok, detail = preflight(self.cfg)
+        if not ok:
+            # Po pádu předchozího spojení tu mohl zůstat nedoběhnutý objekt.
+            stary = self._live
+            self._live = None
+            if stary is not None:
+                try:
+                    stary.stop()
+                except Exception:
+                    pass
+            self._emit({"type": "live", "on": False})
+            self._emit(
+                {"type": "live_error", "text": detail, "kind": "missing_key"}
+            )
+            self._log(detail, "error")
+            self._log("Přepínám na diktování — zmáčkni F9 a mluv.", "warn")
+            self.start_dictation()
+            return False
+
+        live = self._make_live()
+        self._live = live
+        self._emit({"type": "live", "on": True})
+        self._set_state(THINKING, "připojuji Gemini Live")
+        try:
+            live.start()
+        except Exception as exc:
+            self._live = None
+            try:
+                live.stop()
+            except Exception:
+                pass
+            kind = classify_live_error(exc)
+            if kind in ("auth", "network"):
+                zprava = friendly_live_error(exc, kind)
+            elif isinstance(exc, LiveError):
+                zprava = str(exc)
+            else:
+                zprava = friendly_live_error(exc, kind)
+            self._emit({"type": "live", "on": False})
+            self._emit(
+                {"type": "live_error", "text": zprava, "kind": kind or "other"}
+            )
+            self._log(zprava, "error")
+            self._log("Přepínám na diktování — zmáčkni F9 a mluv.", "warn")
+            self.start_dictation()
+            return False
+
+        self.speak_replies = True
+        self._log(f"Živý hovor zapnutý ({self.cfg.live_model}).")
+        return True
+
+    def stop_live(self) -> None:
+        """Ukončí hovor, zruší úkol a zavře zvuk i vlákna."""
+        live = self._live
+        self._live = None
+
+        if live is not None:
+            try:
+                live.stop()
+            except Exception as exc:
+                self._log(f"Živý hovor se neuklidil čistě: {exc}", "warn")
+
+        # Rozpracovaný úkol už nikdo nechce; potvrzení by jinak blokovalo
+        # jeho vlákno až do timeoutu.
+        try:
+            if self.cancel_confirmation is not None:
+                self.cancel_confirmation()
+        except Exception:
+            pass
+        try:
+            self.worker.shutdown()
+        except Exception:
+            pass
+
+        self._emit({"type": "control", "on": False})
+        self._emit({"type": "live", "on": False})
+        self._set_state(LISTENING if self._diktovani else IDLE)
+        self._log("Živý hovor ukončen.")
+
+    def toggle_live(self) -> None:
+        if self.live_running:
+            self.stop_live()
+        else:
+            self.start_live()
+
+    # -------------------------------------------------- události live
+
+    def _on_live_event(self, payload: dict) -> None:
+        """Překládá události Gemini Live do stavů a událostí okna."""
+        kind = payload.get("type")
+
+        if kind == "live_state":
+            value = str(payload.get("value") or "")
+            detail = str(payload.get("detail") or "")
+            preklad = {
+                "listening": LISTENING,
+                "speaking": SPEAKING,
+                "connecting": THINKING,
+                "reconnecting": THINKING,
+                "idle": IDLE,
+                "error": ERROR,
+                "fatal": ERROR,
+            }
+            stav = preklad.get(value)
+            if stav is not None:
+                self._set_state(stav, detail)
+            if value in ("error", "fatal") and detail:
+                self._log(f"Gemini Live: {detail}", "error")
+            self._emit(payload)
+            if value == "fatal":
+                self._schedule_live_fallback(
+                    str(payload.get("kind") or "other"), detail
+                )
+            return
+
+        if kind == "live_connected":
+            self._log(f"Gemini Live připojen ({payload.get('model', '')}).")
+            self._emit(payload)
+            return
+
+        if kind in ("heard_delta", "answer_delta", "heard", "answer"):
+            # Přepis plyne do okna; stavy už řídí live_state.
+            self._emit(payload)
+            return
+
+        if kind == "tool":
+            instrukce = str(payload.get("instruction") or "").strip()
+            if instrukce:
+                self._log(f"Agent dostal úkol: {instrukce}")
+            self._set_state(THINKING, "agent pracuje")
+            self._emit(payload)
+            return
+
+        if kind == "worker_result":
+            text = str(payload.get("text") or "").strip()
+            self._log(f"Agent: {text}" if text else "Agent dokončil úkol.")
+            self._emit(payload)
+            return
+
+        self._emit(payload)
+
+    def _schedule_live_fallback(self, kind: str, detail: str = "") -> None:
+        """Po trvalé chybě ukončí Live a přepne na Whisper/edge-tts.
+
+        Běží v samostatném vlákně: událost `fatal` vzniká ve vlákně Gemini
+        Live a `stop_live()` na něj čeká, takže by se z něj nesměl volat
+        přímo (uváznul by sám na sobě).
+        """
+        with self._live_fallback_lock:
+            if self._live_fallback_running:
+                return
+            self._live_fallback_running = True
+
+        zprava = (detail or "").strip() or friendly_live_error(kind=kind)
+        if "Přepínám na diktování" not in zprava:
+            zprava = (
+                f"{zprava} Přepínám na diktování (Whisper + edge-tts); "
+                "zmáčkni F9 a mluv."
+            )
+
+        def work() -> None:
+            try:
+                self.stop_live()
+            except Exception as exc:
+                self._log(f"Živý hovor se neuklidil čistě: {exc}", "warn")
+            try:
+                self.start_dictation()
+            except Exception as exc:
+                self._log(f"Diktování se nepodařilo zapnout: {exc}", "error")
+            # Chybu posíláme až nakonec, aby ji případné `live: off`
+            # nepřepsalo zpátky na „Vypnuto“.
+            self._emit({"type": "live_error", "text": zprava, "kind": kind})
+            self._log(zprava, "error")
+            with self._live_fallback_lock:
+                self._live_fallback_running = False
+
+        threading.Thread(
+            target=work, daemon=True, name="live-fallback"
+        ).start()
+
+    def _on_worker_event(self, payload: dict) -> None:
+        status = payload.get("status")
+
+        if status in ("running", "waiting_confirmation"):
+            self._emit({"type": "control", "on": True})
+            detail = (
+                "čekám na potvrzení"
+                if status == "waiting_confirmation"
+                else f"agent pracuje (krok {payload.get('step', 0)})"
+            )
+            self._set_state(THINKING, detail)
+        elif status in ("done", "failed", "cancelled"):
+            self._emit({"type": "control", "on": False})
+            if self.live_running:
+                self._set_state(LISTENING)
+            else:
+                self._set_state(IDLE)
+
+        self._emit(payload)
+
+    def _confirm_worker(self, popis: str, nebezpecna: bool) -> bool:
+        """Potvrzení pro worker jde stejnou cestou jako pro diktování."""
+        try:
+            return bool(self.confirmer(popis, nebezpecna))
+        except Exception as exc:
+            self._log(f"Potvrzení selhalo: {exc}", "error")
+            return False
+
     # ------------------------------------------------------- ovládání
 
     def preflight(self) -> tuple[bool, str]:
@@ -101,6 +375,9 @@ class Engine:
     def start_dictation(self) -> None:
         if self._diktovani is not None:
             return
+        if self.live_running:
+            # F9 má vždy znamenat diktování, i když zrovna běží živý hovor.
+            self.stop_live()
         if self._busy:
             self._log("Počkej, ještě dodělávám předchozí dotaz.", "warn")
             return
@@ -137,12 +414,37 @@ class Engine:
             self.speaker.stop()
         except Exception:
             pass
-        self._log("Přerušeno.", "warn")
+
+        # Ctrl+Alt+Esc musí zrušit i úkol, který pro živý hovor běží ve workeru.
+        zrusen_ukol = False
+        if self.live_running:
+            try:
+                if self.cancel_confirmation is not None:
+                    self.cancel_confirmation()
+            except Exception:
+                pass
+            try:
+                stav = self.worker.status()
+                if stav.get("ok") and stav.get("status") in (
+                    "running",
+                    "waiting_confirmation",
+                ):
+                    zrusen_ukol = bool(self.worker.cancel())
+            except Exception:
+                pass
+
+        self._log("Ruším úkol…" if zrusen_ukol else "Přerušeno.", "warn")
+
+        if zrusen_ukol:
+            self._set_state(THINKING, "ruším úkol")
+            return
 
         if not self._busy:
             # nic neběží, tak aspoň zhasni překryv
             self._emit({"type": "control", "on": False})
-            self._set_state(LISTENING if self._diktovani else IDLE)
+            self._set_state(
+                LISTENING if (self._diktovani or self.live_running) else IDLE
+            )
 
     def _uroven(self, hodnota: float) -> None:
         if self.on_level is not None:
@@ -657,6 +959,14 @@ class Engine:
     # -------------------------------------------------------- ukončení
 
     def shutdown(self) -> None:
+        if self._live is not None:
+            self.stop_live()
+        else:
+            try:
+                self.worker.shutdown()
+            except Exception:
+                pass
+
         if self._diktovani is not None:
             self._diktovani.stop()
             self._diktovani = None

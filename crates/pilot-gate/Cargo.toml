@@ -1,0 +1,12 @@
+[package]
+name = "pilot-gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Safety gate: decides whether a planned command may run, needs confirmation, or is refused."
+
+[dependencies]
+pilot-lines = { path = "../pilot-lines" }
+pilot-protocol = { path = "../pilot-protocol" }
+thiserror.workspace = true

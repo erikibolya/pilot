@@ -41,6 +41,30 @@ STATE_HINT = {
     "error": "Podrobnosti jsou v logu",
 }
 
+LIVE_STATE_TEXT = {
+    "connecting": "Připojuji…",
+    "reconnecting": "Připojuji znovu…",
+    "listening": "Poslouchám…",
+    "speaking": "Mluvím…",
+    "thinking": "Přemýšlím…",
+    "idle": "Vypnuto",
+    "error": "Chyba připojení",
+    "fatal": "Spojení selhalo",
+}
+
+LIVE_COST_INITIAL = "Odhad ceny: $0,000"
+
+# Stavy, kdy spojení s Gemini Live neběží. Indikátor musí v tu chvíli zmizet.
+LIVE_DISCONNECTED_STATES = {
+    "connecting",
+    "reconnecting",
+    "resuming",
+    "resuming_failed",
+    "idle",
+    "error",
+    "fatal",
+}
+
 
 class MainWindow(QMainWindow):
     update_ready = Signal(object, str)
@@ -56,6 +80,13 @@ class MainWindow(QMainWindow):
         self._turns = 0
         self._allow_close = False
         self._update = None
+        self._live_on = False
+        self._live_connected = False
+        self._live_failed = False
+        self._live_event_seen = False
+        self._live_heard_text = ""
+        self._live_answer_text = ""
+        self._live_cost_text = LIVE_COST_INITIAL
 
         self.setWindowTitle("voice-pilot")
         self.setWindowIcon(app_icon())
@@ -122,6 +153,15 @@ class MainWindow(QMainWindow):
         self.update_badge.hide()
         layout.addWidget(self.update_badge)
 
+        self.live_badge = QLabel("LIVE")
+        self.live_badge.setObjectName("LiveBadge")
+        self.live_badge.setToolTip(
+            "Živý hovor běží: mikrofon se posílá do Google Gemini. "
+            "Ticho se neposílá."
+        )
+        self.live_badge.hide()
+        layout.addWidget(self.live_badge)
+
         self.theme_button = self._icon_button("☀", "Přepnout světlý/tmavý režim")
         self.theme_button.clicked.connect(self.toggle_theme)
         layout.addWidget(self.theme_button)
@@ -187,6 +227,23 @@ class MainWindow(QMainWindow):
         mic_row.addStretch(1)
         layout.addLayout(mic_row)
 
+        # --- živý hovor
+        live_row = QHBoxLayout()
+        live_row.setSpacing(8)
+        live_row.addStretch(1)
+        self.live_button = QPushButton("Živý hovor")
+        self.live_button.setObjectName("LiveButton")
+        self.live_button.setProperty("live", "off")
+        self.live_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.live_button.setToolTip(
+            "Živý hovor s Gemini: poslouchá a mluví česky. "
+            "Klikni pro zapnutí nebo vypnutí."
+        )
+        self.live_button.clicked.connect(self._on_live)
+        live_row.addWidget(self.live_button)
+        live_row.addStretch(1)
+        layout.addLayout(live_row)
+
         self.state_label = QLabel(STATE_TEXT["idle"])
         self.state_label.setObjectName("StateLabel")
         self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -198,6 +255,58 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.hint_label)
 
         layout.addSpacing(8)
+
+        # --- karta živého hovoru (skrytá, dokud se nezapne)
+        self.live_card = QWidget()
+        self.live_card.setObjectName("LiveCard")
+        live_card_layout = QVBoxLayout(self.live_card)
+        live_card_layout.setContentsMargins(18, 14, 18, 14)
+        live_card_layout.setSpacing(6)
+
+        live_head = QHBoxLayout()
+        live_head.setContentsMargins(0, 0, 0, 0)
+        live_title = QLabel("Živý hovor")
+        live_title.setObjectName("LiveTitle")
+        live_head.addWidget(live_title)
+        live_head.addStretch(1)
+        self.live_cost = QLabel(LIVE_COST_INITIAL)
+        self.live_cost.setObjectName("LiveCost")
+        self.live_cost.setToolTip(
+            "Orientační odhad z usage metadata Gemini (audio vstup a výstup). "
+            "Skutečná cena se může lišit."
+        )
+        live_head.addWidget(self.live_cost)
+        self.live_status = QLabel("Vypnuto")
+        self.live_status.setObjectName("LiveStatus")
+        live_head.addWidget(self.live_status)
+        live_card_layout.addLayout(live_head)
+
+        self.live_error = QLabel("")
+        self.live_error.setObjectName("LiveError")
+        self.live_error.setWordWrap(True)
+        self.live_error.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.live_error.hide()
+        live_card_layout.addWidget(self.live_error)
+
+        self.live_heard = QLabel("Ty: …")
+        self.live_heard.setObjectName("LiveHeard")
+        self.live_heard.setWordWrap(True)
+        live_card_layout.addWidget(self.live_heard)
+
+        self.live_answer = QLabel("Pilot: …")
+        self.live_answer.setObjectName("LiveAnswer")
+        self.live_answer.setWordWrap(True)
+        live_card_layout.addWidget(self.live_answer)
+
+        self.worker_label = QLabel("Agent: připraven")
+        self.worker_label.setObjectName("WorkerStatus")
+        self.worker_label.setWordWrap(True)
+        live_card_layout.addWidget(self.worker_label)
+
+        self.live_card.hide()
+        layout.addWidget(self.live_card)
 
         # --- karta s posledním kolem
         card = QWidget()
@@ -312,9 +421,76 @@ class MainWindow(QMainWindow):
         if kind == "state":
             self._refresh_state(payload["value"], payload.get("detail", ""))
 
+        elif kind == "live":
+            self._live_event_seen = True
+            self._set_live(bool(payload.get("on")))
+
+        elif kind == "live_connected":
+            self._live_event_seen = True
+            self.live_card.show()
+            self._set_live_connected(True)
+            self.live_status.setText(LIVE_STATE_TEXT["listening"])
+            self.live_error.hide()
+            self._log(
+                f"Gemini Live připojen ({payload.get('model', '')}); "
+                "mikrofon se posílá do Google."
+            )
+
+        elif kind == "live_cost":
+            text = payload.get("text") or _format_cost(payload.get("usd", 0.0))
+            self._live_cost_text = text
+            self.live_cost.setText(text)
+            self.live_card.show()
+
+        elif kind == "live_error":
+            text = payload.get("text", "")
+            kind_chyby = payload.get("kind", "")
+            self._live_failed = True
+            self._set_live_connected(False)
+            self.live_card.show()
+            self.live_status.setText("Chyba")
+            if kind_chyby == "missing_key":
+                self.worker_label.setText("Agent: čeká na klíč")
+            elif kind_chyby in ("auth", "network"):
+                self.worker_label.setText("Agent: přepnuto na diktování")
+            if text:
+                # víceřádkovou nápovědu z preflightu zobraz jako jeden
+                # zabalený odstavec, ať se ve kartě nic neořízne
+                text = " ".join(text.split())
+                self.live_error.setText(text)
+                self.live_error.setToolTip(text)
+                self.live_error.show()
+                self._log(text)
+
+        elif kind == "live_state":
+            value = payload.get("value", "")
+            detail = payload.get("detail", "")
+            self.live_card.show()
+            self.live_status.setText(LIVE_STATE_TEXT.get(value, value))
+            if detail:
+                self.live_status.setToolTip(detail)
+            if value in LIVE_DISCONNECTED_STATES:
+                self._set_live_connected(False)
+            elif value in ("listening", "speaking") and self._live_on:
+                self._set_live_connected(True)
+
+        elif kind == "heard_delta":
+            self.live_card.show()
+            self._live_heard_text += payload.get("text", "")
+            self.live_heard.setText("Ty: " + self._live_heard_text)
+
+        elif kind == "answer_delta":
+            self.live_card.show()
+            self._live_answer_text += payload.get("text", "")
+            self.live_answer.setText("Pilot: " + self._live_answer_text)
+
         elif kind == "heard":
             text = payload.get("text", "")
-            if text:
+            if self._live_on:
+                self.live_card.show()
+                self._live_heard_text = text
+                self.live_heard.setText("Ty: " + text)
+            elif text:
                 self.transcript.setText(text)
                 self._add_history(text)
             else:
@@ -326,9 +502,36 @@ class MainWindow(QMainWindow):
             )
 
         elif kind == "answer":
-            self.answer.setText(payload["text"])
-            self.plan_label.setText("")
-            self._log("Odpověď přečtena nahlas.")
+            text = payload.get("text", "")
+            if self._live_on:
+                self.live_card.show()
+                self._live_answer_text = text
+                self.live_answer.setText("Pilot: " + text)
+                self.plan_label.setText("")
+            else:
+                self.answer.setText(text)
+                self.plan_label.setText("")
+                self._log("Odpověď přečtena nahlas.")
+
+        elif kind == "worker":
+            self.live_card.show()
+            self.worker_label.setText(_worker_status_text(payload))
+
+        elif kind == "worker_result":
+            self.live_card.show()
+            text = payload.get("text", "")
+            if payload.get("cancelled"):
+                self.worker_label.setText("Agent: úkol zrušen")
+            elif text:
+                self.worker_label.setText("Agent: " + text)
+            else:
+                self.worker_label.setText("Agent: hotovo")
+
+        elif kind == "tool":
+            self.live_card.show()
+            self.worker_label.setText(
+                "Agent dostal úkol: " + _short(payload.get("instruction", ""), 70)
+            )
 
         elif kind == "plan":
             popis = payload["description"]
@@ -382,6 +585,49 @@ class MainWindow(QMainWindow):
 
     def _on_mic(self) -> None:
         self.engine.toggle()
+
+    def _on_live(self) -> None:
+        # Události z enginu dorazí synchronně ještě uvnitř toggle_live().
+        # Když start selže (třeba chybí klíč), nesmíme hned přepsat
+        # červenou chybu zpátky na „Vypnuto“. Když naopak dorazil stav
+        # „poslouchám“, nesmíme ho přepsat zpátky na „Připojuji…“.
+        self._live_failed = False
+        self._live_event_seen = False
+        self.engine.toggle_live()
+        if self._live_event_seen:
+            if self._live_failed:
+                self._set_live(False, keep_status=True)
+            return
+        self._set_live(self.engine.live_running)
+
+    def _set_live(self, on: bool, keep_status: bool = False) -> None:
+        self._live_on = bool(on)
+        self.live_button.setProperty("live", "on" if on else "off")
+        self.live_button.style().unpolish(self.live_button)
+        self.live_button.style().polish(self.live_button)
+        self.live_button.setText("Ukončit živý hovor" if on else "Živý hovor")
+        self.live_card.show()
+
+        if on:
+            self._set_live_connected(False)
+            self.live_status.setText("Připojuji…")
+            self.live_error.hide()
+            self._live_heard_text = ""
+            self._live_answer_text = ""
+            self._live_cost_text = LIVE_COST_INITIAL
+            self.live_cost.setText(LIVE_COST_INITIAL)
+            self.live_heard.setText("Ty: …")
+            self.live_answer.setText("Pilot: …")
+            self.worker_label.setText("Agent: připraven")
+        else:
+            self._set_live_connected(False)
+            if not keep_status:
+                self.live_status.setText("Vypnuto")
+                self.live_error.hide()
+
+    def _set_live_connected(self, connected: bool) -> None:
+        self._live_connected = bool(connected)
+        self.live_badge.setVisible(self._live_connected)
 
     def _on_ask(self) -> None:
         text = self.ask_input.text().strip()
@@ -549,3 +795,25 @@ class MainWindow(QMainWindow):
 def _short(text: str, limit: int) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _format_cost(usd: float) -> str:
+    return f"Odhad ceny: ${float(usd or 0.0):.3f}".replace(".", ",")
+
+
+def _worker_status_text(payload: dict) -> str:
+    status = payload.get("status")
+    detail = _short(payload.get("detail", ""), 60)
+    krok = payload.get("step", 0)
+
+    if status == "running":
+        return f"Agent pracuje (krok {krok})" + (f": {detail}" if detail else "")
+    if status == "waiting_confirmation":
+        return "Agent čeká na potvrzení" + (f": {detail}" if detail else "")
+    if status == "done":
+        return "Agent hotovo" + (f": {detail}" if detail else "")
+    if status == "cancelled":
+        return "Agent: úkol zrušen"
+    if status == "failed":
+        return "Agent selhal" + (f": {detail}" if detail else "")
+    return "Agent: " + (detail or str(status or ""))

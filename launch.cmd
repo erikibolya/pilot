@@ -8,12 +8,13 @@ set PYTHONNOUSERSITE=1
 
 rem Instalator pribaluje vlastni Python ve slozce python\.
 rem Vyvojove prostredi ma .venv\.
+rem Argumenty se predavaji dal: launch.cmd --live-check
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" run.py
+    ".venv\Scripts\python.exe" run.py %*
 ) else if exist "python\python.exe" (
-    "python\python.exe" run.py
+    "python\python.exe" run.py %*
 ) else (
-    python run.py
+    python run.py %*
 )
 
 if errorlevel 1 (

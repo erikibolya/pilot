@@ -1,0 +1,27 @@
+[package]
+name = "pilot-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pilot command line: serve, run, ask, chip, doctor."
+
+[[bin]]
+name = "pilot"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pilot-brain = { path = "../pilot-brain" }
+pilot-client = { path = "../pilot-client" }
+pilot-lines = { path = "../pilot-lines" }
+pilot-mcp = { path = "../pilot-mcp" }
+pilot-protocol = { path = "../pilot-protocol" }
+pilot-update = { path = "../pilot-update" }
+pilot-voice = { path = "../pilot-voice" }
+pilot-windows = { path = "../pilot-windows" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

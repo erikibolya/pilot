@@ -35,6 +35,9 @@ function Spust($exe, [string[]]$argumenty) {
 
 Set-Content -Path $log -Value "voice-pilot - instalace $(Get-Date)" -Encoding UTF8
 
+# Aplikace se musí importovat i při ručním spuštění odjinud.
+Push-Location $InstallDir
+
 # --- 1. přibalený Python ------------------------------------------------
 $python = Join-Path $InstallDir "python\python.exe"
 if (-not (Test-Path $python)) {
@@ -94,10 +97,13 @@ if (-not $maNvidia) {
 }
 
 # --- 4. kontrola --------------------------------------------------------
+# Importuje i živý režim: google-genai a jeho přenosové závislosti
+# (google-auth, pydantic, websockets) musí být v kolech, jinak `--live-check`
+# na čistém stroji spadne až za provozu.
 Zapis "Kontroluji instalaci…"
 $kod = Spust $python @(
     "-c",
-    "import faster_whisper, edge_tts, sounddevice, mss, uiautomation, pynput, httpx, PySide6"
+    "import faster_whisper, edge_tts, sounddevice, mss, uiautomation, pynput, httpx, PySide6; from google import genai; import google.genai; import pilot.live"
 )
 if ($kod -ne 0) { Selhalo "kontrolní import selhal (kód $kod)" }
 
@@ -107,4 +113,5 @@ Remove-Item $wheels -Recurse -Force -ErrorAction SilentlyContinue
 Zapis "Balíčky po instalaci uklizeny."
 
 Zapis "Hotovo."
+Pop-Location
 exit 0

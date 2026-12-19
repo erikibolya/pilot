@@ -91,10 +91,17 @@ def main() -> int:
         Speaker(cfg).say(args.say)
         return 0
 
-    if args.live_check:
-        from pilot.live import preflight
+    if args.live_check or args.live:
+        try:
+            from pilot import live as live_mod
+        except ImportError as exc:
+            print("Živý hovor nejde spustit: chybí balíček google-genai.")
+            print(f"  detail: {exc}")
+            print("  Spusť instalátor voice-pilotu znovu, přibaluje ho v sobě.")
+            return 1
 
-        ok, detail = preflight(cfg)
+    if args.live_check:
+        ok, detail = live_mod.preflight(cfg)
         print(detail)
         return 0 if ok else 1
 

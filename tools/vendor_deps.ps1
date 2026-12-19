@@ -83,6 +83,40 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "CUDA se nepodařilo stáhnout" }
     }
 
+    # --- kontrola živého režimu -------------------------------------------
+    # google-genai se vozí v instalátoru proto, aby `run.py --live-check`
+    # fungoval na čistém Windows bez systémového Pythonu a bez internetu.
+    # Kdyby pip některou přenosovou závislost vynechal, instalace by se
+    # rozbila až při prvním hovoru — raději to zjistíme tady.
+    Krok "Kontrola živého režimu (google-genai)"
+    $povinne = @(
+        @{ Vzor = "google_genai-*"; Nazev = "google-genai" },
+        @{ Vzor = "google_auth-*";  Nazev = "google-auth" },
+        @{ Vzor = "websockets-*";   Nazev = "websockets" },
+        @{ Vzor = "pydantic-*";     Nazev = "pydantic" }
+    )
+    $chybi = @(
+        foreach ($p in $povinne) {
+            if (-not (Get-ChildItem $wheelsDir -Filter $p.Vzor | Select-Object -First 1)) {
+                $p.Nazev
+            }
+        }
+    )
+    if ($chybi.Count -gt 0) {
+        throw ("v installer\vendor\wheels chybí: " + ($chybi -join ", "))
+    }
+
+    # Nejdůležitější kontrola: celý requirements.txt musí jít vyřešit
+    # výhradně z místních kol. Přesně to dělá bootstrap.ps1 při instalaci.
+    & $pythonExe -m pip install --dry-run --no-index --find-links $wheelsDir `
+        -r requirements.txt --quiet --disable-pip-version-check
+    if ($LASTEXITCODE -ne 0) {
+        throw "z místních kol nejde nainstalovat celý requirements.txt (chybí přenosová závislost)"
+    }
+
+    $genai = Get-ChildItem $wheelsDir -Filter "google_genai-*.whl" | Select-Object -First 1
+    Hotovo ("google-genai a přenosové závislosti jsou v kolech (" + $genai.Name + ")")
+
     $velikost = (Get-ChildItem $wheelsDir -Filter *.whl | Measure-Object -Property Length -Sum).Sum
     Hotovo ("{0} kol, {1:N0} MB" -f (Get-ChildItem $wheelsDir -Filter *.whl).Count, ($velikost / 1MB))
 

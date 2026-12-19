@@ -11,6 +11,7 @@ cargo test --workspace
 | Feature (user-visible) | Test |
 |---|---|
 | Speech during a running task reaches the planner as a follow-up (supplement or redirect) | `pilot-client`: `followups_are_forwarded_while_task_is_running`; `pilot-brain`: `user_followup_during_running_task_is_forwarded_to_next_planner_turn`; `pilot-protocol`: `user_followup_round_trips_and_defaults_empty_text` |
+| New spoken instruction interrupts an in-flight slow planner turn immediately and replans with the updated goal | `pilot-brain`: `server::tests::follow_up_interrupts_running_planner_turn_and_replans_immediately`; prompt rule `Nový pokyn má přednost před dokončením` |
 | Follow-up keeps the task alive even after `done` and is included in the next prompt | `pilot-brain`: same server test checks `user_followups` and "DODATEČNÉ POKYNY BĚHEM PRÁCE" in the prompt |
 | Mic mute button in listening overlay (all modes, hit-testing, DPI, visual state) | `pilot-windows`: `listening::tests::control_buttons_layout_and_hit_testing`, `listening::tests::paused_mode_and_control_actions`, `listening::tests::test_double_delivers_actions_from_controls`, `listening::test_double::tests::test_double_set_muted_is_thread_safe_and_persists` |
 | Mute state toggles at runtime | `pilot-desktop`: `state::tests::mute_flag_toggles_and_starts_unmuted` |

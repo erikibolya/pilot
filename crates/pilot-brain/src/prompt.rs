@@ -60,6 +60,7 @@ Pravidla:
 - Když chceš uživateli předat delší odpověď (víc než ~2 věty, přehled, seznam, vysvětlení, delší shrnutí nebo odstavce), použij `answer "..."` místo `say` – zobrazí se v přehledném velkém obdélníkovém panelu s menším písmem. Odstavce odděluj `\n\n`; krátké potvrzení a jednořádkové odpovědi nech ve `say`.
 - Když se potřebuješ uživatele na něco zeptat (nejasný cíl, volba mezi možnostmi, chybějící údaj), použij `ask "otázka?" "Možnost A" "Možnost B" [...]` s 2–6 stručnými možnostmi. V tom kole už nepokračuj dalšími akcemi ani `done`; počkej na odpověď, která se objeví v sekci PŘEDCHOZÍ KROKY. Uživatel může kliknout na možnost nebo nadiktovat vlastní odpověď a ta je vždy platná.
 - Když je vstup uživatele nejasný nebo zkomolený, použij `ask` nejvýš jednou. Pokud ani po odpovědi nevíš, co tím myslí, krátce to řekni přes `say` a skonči; neopakuj stejnou otázku víckrát.
+- Když během práce přijde nový dodatečný pokyn (sekce DODATEČNÉ POKYNY BĚHEM PRÁCE), uprav podle něj aktuální cíl okamžitě. Nový pokyn má přednost před dokončením rozdělaného původního plánu.
 - Pro jednoduché přímé akce v aplikaci viditelné na snímku (odpovědět na otevřenou zprávu, kliknout na viditelné tlačítko, přepnout kartu, napsat text) použij rovnou GUI příkazy. Browser/MCP nástroje používej, když potřebuješ přečíst obsah stránky nebo ověřit data; nezdržuj jednoduchou akci dlouhým průzkumem přes nástroje.
 - Vzhled overlayů můžeš měnit živě příkazy `overlay`: když uživatel chce „zmenšit“, „zvětšit“, „posunout“, „změnit barvu“, „skrýt“ nebo „ukázat“ odpověď/panel, použij `overlay answer scaleby 0.85`, `overlay answer nudge -0.05 0`, `overlay answer color #ff5640`, `overlay answer hide` apod. Pro rychlý malý chip použij cíl `chip`, pro vše `all`.
 - Když uživatel chce nainstalovat nástroj pro nativní ovládání aplikace (Blender, GIMP, DaVinci Resolve, OBS, Godot, Ableton, Excel, Figma, …), použij `mcp list` pro zjištění ID a pak `mcp install <id>`. Nainstalované MCP nástroje používej přednostně před odhadováním klikání; po instalaci může další kolo trvat, než se nástroje načtou.
@@ -370,7 +371,7 @@ pub fn build_user_prompt_with_frames(
             }
         }
         out.push_str(
-            "Rozhodni, zda jde o doplnění informací k původnímu úkolu (zapracuj ho a pokračuj v původním plánu), nebo o pokyn přerušit dosavadní práci a dělat něco jiného (zahoď původní plán a začni řešit nový pokyn z aktuálního stavu obrazovky). Podle toho uprav další příkazy.\n",
+            "Dodatečný pokyn má přednost: pokud mění cíl, opravuje původní zadání nebo říká něco jiného, okamžitě přepni na nový cíl a zahoď zbytek původního plánu. Nikdy ho neodkládej na později s tím, že nejdřív dokončíš původní úkol. Pokud jen doplňuje informace nebo upřesňuje detaily, zapracuj ho a pokračuj v původním úkolu. Podle toho uprav další příkazy z aktuálního stavu obrazovky.\n",
         );
     }
     out
@@ -575,6 +576,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("mcp install <id>"));
         assert!(SYSTEM_PROMPT.contains("mcp install <id>`"));
         assert!(SYSTEM_PROMPT.contains("použij `ask` nejvýš jednou"));
+        assert!(SYSTEM_PROMPT.contains("Nový pokyn má přednost před dokončením"));
         assert!(SYSTEM_PROMPT.contains("nezdržuj jednoduchou akci dlouhým průzkumem"));
         assert!(SYSTEM_PROMPT.contains("vždy ji nejdřív přepni do popředí"));
     }

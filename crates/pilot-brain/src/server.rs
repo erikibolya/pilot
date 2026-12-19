@@ -92,6 +92,9 @@ struct LiveSignals {
     frames_tx: watch::Sender<u64>,
     elements_tx: watch::Sender<u64>,
     followups: Arc<Mutex<Vec<String>>>,
+    /// Bumped whenever a new follow-up arrives so a running planner turn can
+    /// be interrupted and replanned immediately with the new instruction.
+    followups_tx: watch::Sender<u64>,
 }
 
 impl LiveSignals {
@@ -99,12 +102,14 @@ impl LiveSignals {
         let (results_tx, _) = watch::channel(0u64);
         let (frames_tx, _) = watch::channel(0u64);
         let (elements_tx, _) = watch::channel(0u64);
+        let (followups_tx, _) = watch::channel(0u64);
         Self {
             command_results: Arc::new(Mutex::new(HashMap::new())),
             results_tx,
             frames_tx,
             elements_tx,
             followups: Arc::new(Mutex::new(Vec::new())),
+            followups_tx,
         }
     }
 
@@ -120,11 +125,17 @@ impl LiveSignals {
             let excess = followups.len() - 12;
             followups.drain(..excess);
         }
+        drop(followups);
+        self.followups_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     async fn take_followups(&self) -> Vec<String> {
         let mut followups = self.followups.lock().await;
         std::mem::take(&mut *followups)
+    }
+
+    async fn has_followups(&self) -> bool {
+        !self.followups.lock().await.is_empty()
     }
 
     async fn clear_results(&self) {
@@ -1034,6 +1045,7 @@ async fn run_task(
     let mut results_rx = context.signals.results_tx.subscribe();
     let mut frames_rx = context.signals.frames_tx.subscribe();
     let mut elements_rx = context.signals.elements_tx.subscribe();
+    let mut followups_rx = context.signals.followups_tx.subscribe();
     let mut previous_outcomes: Vec<String> = Vec::new();
     let mut user_followups: Vec<String> = Vec::new();
     let mut last_speech: Option<String> = None;
@@ -1080,6 +1092,7 @@ async fn run_task(
             for follow in context.signals.take_followups().await {
                 user_followups.push(follow);
             }
+            let _ = followups_rx.borrow_and_update();
             trim_followups(&mut user_followups);
             let mut turn_request = request.clone();
             turn_request.previous_outcomes = previous_outcomes.clone();
@@ -1193,12 +1206,30 @@ async fn run_task(
             let mut valid_output = false;
             let mut raw_output = String::new();
             let mut asked_question = false;
+            let mut followup_interrupted = false;
 
             let turn_outcome = 'turn: loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = wait_cancelled(&mut cancel_rx) => break 'turn TurnOutcome::Cancelled,
-                    next = stream.next() => next,
+                let next = loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel_rx) => break 'turn TurnOutcome::Cancelled,
+                        changed = followups_rx.changed() => {
+                            if changed.is_ok() && context.signals.has_followups().await {
+                                // A new spoken instruction arrived while the
+                                // model is still planning: abort this turn's
+                                // stream and replan immediately with the new
+                                // instruction.
+                                followup_interrupted = true;
+                                break 'turn TurnOutcome::EndedWithoutDone;
+                            }
+                            if changed.is_err() {
+                                break 'turn TurnOutcome::EndedWithoutDone;
+                            }
+                            // Spurious wake (follow-up already included in this
+                            // turn's prompt): keep waiting for the stream.
+                        }
+                        next = stream.next() => break next,
+                    }
                 };
                 match next {
                     Some(Ok(chunk)) => {
@@ -1267,6 +1298,20 @@ async fn run_task(
                 && within_turn_budget
                 && invalid_retries < MAX_INVALID_RETRIES;
 
+            if followup_interrupted {
+                context.trace(
+                    "turn_interrupted",
+                    serde_json::json!({
+                        "turn": turn_index + 1,
+                        "reason": "followup",
+                        "partial_output": &raw_output,
+                    }),
+                );
+                context.log(
+                    "info",
+                    "Nový pokyn od uživatele – přerušuji rozpracované kolo a přeplánuji.",
+                );
+            }
             let mut turn_outcome = turn_outcome;
             if matches!(&turn_outcome, TurnOutcome::EndedWithoutDone)
                 && !dispatched.is_empty()
@@ -1298,6 +1343,7 @@ async fn run_task(
                     "outcome": outcome_label,
                     "done_summary": &done_summary,
                     "followup_during_turn": followup_during_turn,
+                    "followup_interrupted": followup_interrupted,
                     "asked_question": asked_question,
                     "parse_errors": &parse_errors,
                     "parse_retry": parse_retry,
@@ -1336,6 +1382,7 @@ async fn run_task(
                 }
                 TurnOutcome::EndedWithoutDone => {
                     parse_retry
+                        || followup_interrupted
                         || !dispatched.is_empty()
                         || (followup_during_turn && within_turn_budget)
                         || (asked_question && within_turn_budget)
@@ -2508,6 +2555,123 @@ mod tests {
         assert_eq!(fast.calls().len(), 1, "complex task skips the fast tier");
         assert_eq!(deep.calls().len(), 1, "complex task goes straight to deep");
 
+        drop(ws);
+        handle.shutdown();
+    }
+
+    struct SlowFirstBackend {
+        calls: StdMutex<Vec<PlanRequest>>,
+    }
+
+    impl PlanBackend for SlowFirstBackend {
+        fn name(&self) -> String {
+            "test:slow-first".to_string()
+        }
+
+        fn plan_turn(
+            &self,
+            request: PlanRequest,
+            _elements: Vec<ElementInfo>,
+            _tasks_summary: String,
+            _frames: Vec<FrameImage>,
+        ) -> PlanStream {
+            let call_index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(request);
+                calls.len()
+            };
+            if call_index == 1 {
+                Box::pin(stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let item: Result<String, PlannerError> = Ok("done \"Late\"".to_string());
+                    item
+                }))
+            } else {
+                let item: Result<String, PlannerError> = Ok("done \"Upraveno\"".to_string());
+                Box::pin(stream::once(async move { item }))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_up_interrupts_running_planner_turn_and_replans_immediately() {
+        let backend = Arc::new(SlowFirstBackend {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let dyn_backend: Arc<dyn PlanBackend> = backend.clone();
+        let config = BrainConfig {
+            port: 0,
+            provider: "test:slow-first".to_string(),
+            ..Default::default()
+        };
+        let mut handle = start(config, "test:slow-first".to_string(), dyn_backend)
+            .await
+            .expect("start brain");
+        let (mut ws, _) = connect_async(handle.url()).await.expect("connect ws");
+        send_client(
+            &mut ws,
+            &ClientToBrain::SessionCreate(SessionCreate {
+                protocol: PROTOCOL_VERSION,
+                client: "pilot-brain-test/0.1.0".to_string(),
+                platform: Platform::Fake,
+                mode: Mode::DryRun,
+                private_app: None,
+                language: Some("cs".to_string()),
+                autonomy: None,
+                app_notes: Vec::new(),
+                active_app: None,
+            }),
+        )
+        .await;
+        let session = match recv_msg(&mut ws).await {
+            BrainToClient::SessionCreated(created) => created.session,
+            other => panic!("expected session_created, got {other:?}"),
+        };
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "původní úkol".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        // Wait until the first planner call is actually in flight.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while backend.calls.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "backend was not called"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = tokio::time::Instant::now();
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserFollowUp {
+                session: session.clone(),
+                text: "nový pokyn".to_string(),
+            },
+        )
+        .await;
+        let summary = tokio::time::timeout(Duration::from_secs(3), wait_for_done(&mut ws))
+            .await
+            .expect("follow-up must interrupt the slow planner turn");
+        assert_eq!(summary, "Upraveno");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "the slow turn is aborted and replanned");
+        assert!(
+            calls[1]
+                .user_followups
+                .iter()
+                .any(|text| text == "nový pokyn"),
+            "new instruction reached the replanned turn: {:?}",
+            calls[1].user_followups
+        );
+        drop(calls);
         drop(ws);
         handle.shutdown();
     }

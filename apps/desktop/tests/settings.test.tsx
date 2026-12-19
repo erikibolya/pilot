@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.17").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.18").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");

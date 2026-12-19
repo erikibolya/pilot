@@ -517,13 +517,13 @@ export const en = {
     fastModel: {
       label: "Fast model / effort (optional)",
       description:
-        "Model or effort for the quick first turn (e.g. opencode:deepseek/deepseek-flash#low). Empty = the same OpenCode model at its lowest effort; complex tasks switch to the main model at max/high effort.",
-      placeholder: "e.g. opencode:deepseek/deepseek-flash#low",
+        "Model or effort for the quick first turn (e.g. opencode:deepseek/deepseek-flash#none or #low). Empty = the same OpenCode model with thinking disabled (none) for quick response; complex tasks use the main model at max/high effort.",
+      placeholder: "e.g. opencode:deepseek/deepseek-flash#none",
     },
     adaptive: {
       title: "Adaptive effort (fast start → deeper thinking)",
       description:
-        "Simple requests start on a fast model or low effort for quick response. Complex tasks, open tasks, follow-ups and multi-step work escalate to the main model at higher effort (max/high).",
+        "Simple and direct requests run on the fast model with thinking disabled (none) – usually answered within 2 seconds. Complex tasks, open tasks and follow-ups go to the main model at higher effort (max/high); multi-step continuation of a simple task stays on the fast tier.",
     },
     test: {
       button: "Test connection",

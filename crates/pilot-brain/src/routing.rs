@@ -49,11 +49,10 @@ pub fn looks_complex(
         return true;
     }
     const COMPLEX_KEYWORDS: &[&str] = &[
-        // ordering / payments / sign-in / forms / messaging
+        // ordering / payments / sign-in / forms / writing
         "objedn", "koup", "nakup", "rezerv", "vstupenk", "jízden", "jizden",
         "zapla", "platb", "přihlaš", "prihlas", "registr", "vyplň", "vypln",
         "formulář", "formular", "napiš", "napis", "napsat", "e-mail", "email",
-        "odesl", "pošli", "posli", "odpověz", "odpovez",
         // files, code, research, multi-step work
         "vytvoř", "vytvor", "soubor", "složk", "slozk", "uprav", "oprav",
         "refaktor", "analyz", "porovn", "vysvětl", "vysvetl", "shrň", "shrn",
@@ -137,6 +136,15 @@ mod tests {
         ] {
             assert!(looks_complex(text, false, &[]), "{text:?} should be complex");
         }
+        // Direct single-step actions (including replying/sending in a visible
+        // app) stay on the fast tier for <2 s responses.
+        for text in [
+            "Odepiš na messengeru Ondrovi.",
+            "Odpověz mu, že dorazím v pět.",
+            "Pošli to.",
+        ] {
+            assert!(!looks_complex(text, false, &[]), "{text:?} should stay fast");
+        }
         assert!(looks_complex("ahoj", true, &[]), "open task list means complex");
         assert!(
             looks_complex("ahoj", false, &["ještě doplním".to_string()]),
@@ -147,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_specs_pick_low_for_fast_and_max_for_deep() {
+    fn effort_specs_pick_none_for_fast_and_max_for_deep() {
         let variants: Vec<String> = ["none", "low", "high", "max"]
             .into_iter()
             .map(str::to_string)
@@ -161,7 +169,7 @@ mod tests {
         assert_eq!(strong, "opencode:deepseek/deepseek-flash#max");
         assert_eq!(
             fast.as_deref(),
-            Some("opencode:deepseek/deepseek-flash#low")
+            Some("opencode:deepseek/deepseek-flash#none")
         );
 
         // An explicit primary variant is respected; fast is still derived.
@@ -174,7 +182,7 @@ mod tests {
         assert_eq!(strong, "opencode:deepseek/deepseek-flash#high");
         assert_eq!(
             fast.as_deref(),
-            Some("opencode:deepseek/deepseek-flash#low")
+            Some("opencode:deepseek/deepseek-flash#none")
         );
 
         // Without adaptive mode or variants, the strong spec is unchanged.

@@ -59,6 +59,8 @@ Pravidla:
 - Mluvíš česky (nebo jazykem odpovědi níže) a stručně. Žádný hlas nahlas neexistuje: každý text pro uživatele piš jako say "..." – zobrazí se jako bublina na obrazovce. Když uživateli jen odpovídáš nebo něco neumíš, odpověz přes say a žádnou akci nedělej.
 - Když chceš uživateli předat delší odpověď (víc než ~2 věty, přehled, seznam, vysvětlení, delší shrnutí nebo odstavce), použij `answer "..."` místo `say` – zobrazí se v přehledném velkém obdélníkovém panelu s menším písmem. Odstavce odděluj `\n\n`; krátké potvrzení a jednořádkové odpovědi nech ve `say`.
 - Když se potřebuješ uživatele na něco zeptat (nejasný cíl, volba mezi možnostmi, chybějící údaj), použij `ask "otázka?" "Možnost A" "Možnost B" [...]` s 2–6 stručnými možnostmi. V tom kole už nepokračuj dalšími akcemi ani `done`; počkej na odpověď, která se objeví v sekci PŘEDCHOZÍ KROKY. Uživatel může kliknout na možnost nebo nadiktovat vlastní odpověď a ta je vždy platná.
+- Když je vstup uživatele nejasný nebo zkomolený, použij `ask` nejvýš jednou. Pokud ani po odpovědi nevíš, co tím myslí, krátce to řekni přes `say` a skonči; neopakuj stejnou otázku víckrát.
+- Pro jednoduché přímé akce v aplikaci viditelné na snímku (odpovědět na otevřenou zprávu, kliknout na viditelné tlačítko, přepnout kartu, napsat text) použij rovnou GUI příkazy. Browser/MCP nástroje používej, když potřebuješ přečíst obsah stránky nebo ověřit data; nezdržuj jednoduchou akci dlouhým průzkumem přes nástroje.
 - Vzhled overlayů můžeš měnit živě příkazy `overlay`: když uživatel chce „zmenšit“, „zvětšit“, „posunout“, „změnit barvu“, „skrýt“ nebo „ukázat“ odpověď/panel, použij `overlay answer scaleby 0.85`, `overlay answer nudge -0.05 0`, `overlay answer color #ff5640`, `overlay answer hide` apod. Pro rychlý malý chip použij cíl `chip`, pro vše `all`.
 - Když uživatel chce nainstalovat nástroj pro nativní ovládání aplikace (Blender, GIMP, DaVinci Resolve, OBS, Godot, Ableton, Excel, Figma, …), použij `mcp list` pro zjištění ID a pak `mcp install <id>`. Nainstalované MCP nástroje používej přednostně před odhadováním klikání; po instalaci může další kolo trvat, než se nástroje načtou.
 - Odpověď může obsahovat jeden nebo více příkazů. Když jsou potřeba další kroky nebo chceš nejdřív vidět výsledek (např. po open, kliknutí, klávese nebo wait), ukonči odpověď posledním příkazem BEZ řádku done – Pilot příkazy provede a pak tě zavolá znovu s novým snímkem obrazovky, aktualizovanými ELEMENTY a výsledky příkazů.
@@ -572,6 +574,8 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("overlay answer scaleby 0.85"));
         assert!(SYSTEM_PROMPT.contains("mcp install <id>"));
         assert!(SYSTEM_PROMPT.contains("mcp install <id>`"));
+        assert!(SYSTEM_PROMPT.contains("použij `ask` nejvýš jednou"));
+        assert!(SYSTEM_PROMPT.contains("nezdržuj jednoduchou akci dlouhým průzkumem"));
         assert!(SYSTEM_PROMPT.contains("vždy ji nejdřív přepni do popředí"));
     }
 

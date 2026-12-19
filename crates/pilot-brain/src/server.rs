@@ -1345,7 +1345,11 @@ async fn run_task(
             if !wait_for_next_turn {
                 break 'turns turn_outcome;
             }
-            if adaptive && tier == "fast" && !asked_question {
+            // Normal multi-step work stays on the fast (thinking-disabled)
+            // tier: a continuation turn is not a reason to jump to the slow
+            // deep reasoning variant. Escalate only when the fast model
+            // produced an invalid/prose-only reply that needs correction.
+            if adaptive && tier == "fast" && parse_retry {
                 escalated = true;
                 context.trace(
                     "tier_escalate",
@@ -1353,12 +1357,12 @@ async fn run_task(
                         "turn": turn_index + 1,
                         "from": active_backend.name(),
                         "to": context.backend.name(),
-                        "reason": if parse_retry { "parse_retry" } else { "task_continues" },
+                        "reason": "parse_retry",
                     }),
                 );
                 context.log(
                     "info",
-                    "Rychlý model potřebuje další krok – přepínám na hlubší úroveň.",
+                    "Rychlý model vrátil neplatný výstup – opravu zkusí hlubší úroveň.",
                 );
             }
             if parse_retry {
@@ -2504,6 +2508,61 @@ mod tests {
         assert_eq!(fast.calls().len(), 1, "complex task skips the fast tier");
         assert_eq!(deep.calls().len(), 1, "complex task goes straight to deep");
 
+        drop(ws);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn adaptive_effort_keeps_normal_continuation_on_fast_tier() {
+        let (mut handle, mut ws, session, fast, deep) = start_scripted_pair(
+            &["click 10 20\n", "done \"Hotovo\"\n"],
+            &["done \"Deep\"\n"],
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "klikni".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let commands = wait_for_commands(&mut ws).await;
+        assert_eq!(commands.len(), 1);
+        send_client(
+            &mut ws,
+            &ClientToBrain::CommandResult {
+                session: session.clone(),
+                task_id: "t1".to_string(),
+                cmd_id: "c1".to_string(),
+                ok: true,
+                outcome: "[fake] click 10 20".to_string(),
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Frames {
+                session: session.clone(),
+                frames: vec![frame(1, 800, "BBBB")],
+            },
+        )
+        .await;
+        send_client(
+            &mut ws,
+            &ClientToBrain::Elements {
+                session: session.clone(),
+                elements: vec![ElementInfo::new(1, "Novy")],
+                secure_focus: false,
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Hotovo");
+        assert_eq!(fast.calls().len(), 2, "both turns stay on the fast tier");
+        assert_eq!(deep.calls().len(), 0, "normal continuation does not escalate");
         drop(ws);
         handle.shutdown();
     }

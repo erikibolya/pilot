@@ -776,8 +776,9 @@ pub fn parse_model_variants(payload: &Value, provider_id: &str, model_id: &str) 
 }
 
 /// Pick the fast and deep reasoning-effort variants available for a model:
-/// fast prefers `low` then `none`, deep prefers `max` then `high`. Returns
-/// `(fast, deep)`; either side is `None` when the model has no matching variant.
+/// fast prefers `none` (thinking disabled — much faster for simple turns),
+/// then `low`; deep prefers `max` then `high`. Returns `(fast, deep)`; either
+/// side is `None` when the model has no matching variant.
 pub fn choose_effort_variants(variants: &[String]) -> (Option<String>, Option<String>) {
     let find = |preferred: &[&str]| {
         preferred.iter().find_map(|wanted| {
@@ -787,7 +788,7 @@ pub fn choose_effort_variants(variants: &[String]) -> (Option<String>, Option<St
                 .cloned()
         })
     };
-    let fast = find(&["low", "none", "minimal"]);
+    let fast = find(&["none", "low", "minimal"]);
     let deep = find(&["max", "high"]);
     match (fast, deep) {
         (Some(fast), Some(deep)) if fast.eq_ignore_ascii_case(&deep) => (None, Some(deep)),
@@ -1755,11 +1756,16 @@ mod tests {
         assert!(parse_model_variants(&payload, "deepseek", "missing").is_empty());
         assert!(parse_model_variants(&json!({}), "deepseek", "deepseek-flash").is_empty());
 
+        // Fast prefers thinking-disabled `none` for speed; deep prefers `max`.
         assert_eq!(
             choose_effort_variants(&["none".into(), "low".into(), "high".into(), "max".into()]),
-            (Some("low".into()), Some("max".into()))
+            (Some("none".into()), Some("max".into()))
         );
-        // Without `max`/`low`, fall back to the nearest available variant.
+        // Without `none`, fall back to `low`; without `max`, fall back to `high`.
+        assert_eq!(
+            choose_effort_variants(&["low".into(), "high".into()]),
+            (Some("low".into()), Some("high".into()))
+        );
         assert_eq!(
             choose_effort_variants(&["none".into(), "high".into()]),
             (Some("none".into()), Some("high".into()))

@@ -6,7 +6,7 @@
 
 Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like listening animation with a live transcript, captures your screen for vision-capable models, and controls your Windows desktop with a safety gate you configure.
 
-> **v0.2.17** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
+> **v0.2.18** — tray-first Tauri desktop app, modern Settings UI, streaming hands-free voice, overlays (Listening, Control Frame, Confirm Bar, CHIP), autonomy levels 0–4, MCP server, installer + in-app updates. The original Python prototype lives in [`pilot/`](pilot/) and [`docs/LEGACY_PYTHON.md`](docs/LEGACY_PYTHON.md).
 
 ## Highlights
 
@@ -21,7 +21,7 @@ Pilot runs quietly in the system tray, listens when you speak, shows a Siri-like
 - **Faster OS control** — early partial-transcript instant commands (e.g. saying „otevři chrome a …“ opens Chrome before the sentence ends), instant scroll/zoom/open/type/overlay commands without a model call, `press win` Start-menu support, and prompt rules that require verified actions and bring the active Chrome tab to the foreground so the user can watch what Pilot does.
 - **One-click MCP integrations** — **Settings → MCP & Tools** offers a curated catalog of native app-control MCP servers (Blender, GIMP, DaVinci Resolve, OBS, Godot, Ableton, Windows-MCP, Excel, Figma, Chrome DevTools, Playwright) that are registered in OpenCode with one click or by voice (`mcp install blender`), persisted in Pilot and re-registered automatically after restarts. See `docs/MCP_CATALOG.md` for the research catalog and `docs/OS_CONTROL_STUDY.md` for the Freefall/Skydive architecture study.
 - **Autonomy 0–4** — from *Prepare only* (nothing executes, everything is just proposed) through *Confirm everything* and *Cautious* (default) to *Independent* and *Full autonomy* (opt-in). Password-field typing, payments and terminal/script launches (`cmd`, PowerShell, `.bat`/`.ps1`, …) are separate opt-in switches at Full autonomy; Pilot never reads or sends your passwords to any model.
-- **Any brain + adaptive effort** — OpenCode locally (`opencode:deepseek/deepseek-flash`, including reasoning-effort variants such as `#low`, `#high`, `#max`), OpenAI-compatible endpoints with SSE streaming (OpenRouter, DeepSeek, OpenAI, Ollama, LM Studio, vLLM), or the offline `fake:demo`. **Adaptive effort** (on by default) starts simple requests on the lowest available effort variant (`#low`) for a quick response; clearly complex requests, open tasks, follow-ups and multi-step work escalate to the main model at the strongest available variant (`#max`/`#high`). An optional fast model/effort override is available in **Settings → Brain**.
+- **Any brain + adaptive effort** — OpenCode locally (`opencode:deepseek/deepseek-flash`, including reasoning-effort variants such as `#none`, `#low`, `#high`, `#max`), OpenAI-compatible endpoints with SSE streaming (OpenRouter, DeepSeek, OpenAI, Ollama, LM Studio, vLLM), or the offline `fake:demo`. **Adaptive effort** (on by default) runs simple requests and their normal multi-step continuation on the fast, thinking-disabled variant (`#none`) for ~1–2 s responses; clearly complex requests, open tasks and follow-ups go to the main model at the strongest available variant (`#max`/`#high`), and the fast tier escalates only if it returns invalid output. An optional fast model/effort override is available in **Settings → Brain**.
 - **Instant commands** — common requests (`scroll down`, `next tab`, `zoom in`, `open notepad`, `type …`) run without a model call through the same safety gate.
 - **MCP server** — expose Pilot to Claude Code, Codex and Cursor over stdio (`pilot mcp`) or the tray app's authenticated local HTTP endpoint `http://127.0.0.1:<port>/mcp` (Bearer token from Settings → MCP & Tools): `pilot_run_task`, `pilot_task_status`, `pilot_tasks`, `pilot_stop`, `pilot_health`, and knowledge tools `pilot_knowledge_search`, `pilot_knowledge_add`, `pilot_knowledge_delete`, `pilot_knowledge_categories`.
 - **Installer + signed updates** — GitHub Release installer (`Pilot-Setup-<version>.exe`) with an **Ed25519-signed update manifest** (`Pilot-Update.json` + `.sig`, public key compiled into the updater); one-click update check and silent install from Settings or `pilot update`. (The exe itself is not Authenticode-signed yet.)
@@ -40,7 +40,7 @@ Build and run the installer (Inno Setup 6 and the Rust + Node toolchains are req
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-dist\Pilot-Setup-0.2.17.exe
+dist\Pilot-Setup-0.2.18.exe
 ```
 
 The installer is per-user (no administrator required), installs to `%LOCALAPPDATA%\Pilot`, adds `%LOCALAPPDATA%\Pilot\bin` to your user `PATH`, starts Pilot in the tray and creates no desktop or Start menu shortcuts. Uninstall via Windows *Apps & features* or the uninstaller in `%LOCALAPPDATA%\Pilot`.

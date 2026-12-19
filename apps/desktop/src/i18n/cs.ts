@@ -516,13 +516,13 @@ export const cs: Dictionary = {
     fastModel: {
       label: "Rychlý model / effort (volitelný)",
       description:
-        "Model nebo effort pro rychlý první krok (např. opencode:deepseek/deepseek-flash#low). Prázdné = stejný OpenCode model s nejnižším effortem; hlavní model se pro složité úkoly přepne na max/high.",
-      placeholder: "např. opencode:deepseek/deepseek-flash#low",
+        "Model nebo effort pro rychlý první krok (např. opencode:deepseek/deepseek-flash#none nebo #low). Prázdné = stejný OpenCode model s vypnutým přemýšlením (none) pro rychlou odezvu; složité úkoly jdou na hlavní model s max/high effortem.",
+      placeholder: "např. opencode:deepseek/deepseek-flash#none",
     },
     adaptive: {
       title: "Adaptivní effort (rychlý start → hlubší přemýšlení)",
       description:
-        "Jednoduché požadavky odstartují rychlým modelem nebo nízkým effortem pro rychlou odezvu. Složité úkoly, otevřené úkoly, follow-upy a víc kroků přepnou na hlavní model s vyšším effortem (max/high).",
+        "Jednoduché a přímé požadavky běží na rychlém modelu bez přemýšlení (none) – odpověď je obvykle do 2 sekund. Složité úkoly, otevřené úkoly a follow-upy jdou na hlavní model s vyšším effortem (max/high); víc kroků jednoduchého úkolu zůstává na rychlé úrovni.",
     },
     test: {
       button: "Otestovat připojení",

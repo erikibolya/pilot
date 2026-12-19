@@ -14,6 +14,7 @@
 //!   (`apps/desktop/src/lib/backend.ts`).
 
 pub mod commands;
+pub mod mcp_registry;
 pub mod state;
 pub mod trace;
 pub mod tray;
@@ -65,6 +66,9 @@ pub fn run() {
             commands::set_automation_enabled,
             commands::delete_automation,
             commands::run_automation_now,
+            commands::list_mcp_catalog,
+            commands::install_mcp_catalog_entry,
+            commands::remove_mcp_catalog_entry,
             commands::set_secret,
             commands::secret_exists,
             commands::delete_secret,

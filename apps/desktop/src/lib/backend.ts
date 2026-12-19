@@ -24,6 +24,7 @@ import {
   type DebugTraceInfo,
   type KnowledgeCategory,
   type KnowledgeEntry,
+  type McpCatalogView,
   type OverlayLayoutConfig,
   type PilotConfig,
   type StatusSnapshot,
@@ -79,6 +80,9 @@ export interface PilotBackend {
   setAutomationEnabled(id: number, enabled: boolean): Promise<Automation[]>;
   deleteAutomation(id: number): Promise<Automation[]>;
   runAutomationNow(id: number): Promise<Automation[]>;
+  listMcpCatalog(): Promise<McpCatalogView>;
+  installMcpIntegration(id: string): Promise<McpCatalogView>;
+  removeMcpIntegration(id: string): Promise<McpCatalogView>;
   openConfigFolder(): Promise<void>;
   openUrl(url: string): Promise<void>;
   diagnostics(): Promise<string[]>;
@@ -236,6 +240,18 @@ export class TauriBackend implements PilotBackend {
 
   runAutomationNow(id: number): Promise<Automation[]> {
     return invoke<Automation[]>("run_automation_now", { id });
+  }
+
+  listMcpCatalog(): Promise<McpCatalogView> {
+    return invoke<McpCatalogView>("list_mcp_catalog");
+  }
+
+  installMcpIntegration(id: string): Promise<McpCatalogView> {
+    return invoke<McpCatalogView>("install_mcp_catalog_entry", { id });
+  }
+
+  removeMcpIntegration(id: string): Promise<McpCatalogView> {
+    return invoke<McpCatalogView>("remove_mcp_catalog_entry", { id });
   }
 
   openConfigFolder(): Promise<void> {
@@ -823,6 +839,85 @@ export class MockBackend implements PilotBackend {
     return this.cloneAutomations();
   }
 
+  private mcpCatalogView(): McpCatalogView {
+    const installed = new Set(this.config.mcp.installed);
+    const entries = [
+      {
+        id: "blender",
+        name: "MCP for Blender",
+        target: "Blender",
+        description: "Native Blender scene, object and material control via the MCP add-on.",
+        kind: "local",
+        command: ["uvx", "mcp-for-blender"],
+        url: null,
+        requires: "Blender + add-on, Python uv",
+        warning: "The server can run Python inside Blender.",
+        docs_url: "https://github.com/ahujasid/mcp-for-blender",
+        category: "3D / graphics",
+      },
+      {
+        id: "davinci-resolve",
+        name: "DaVinci Resolve MCP",
+        target: "DaVinci Resolve",
+        description: "Timeline, project and render automation for DaVinci Resolve.",
+        kind: "local",
+        command: ["npx", "-y", "davinci-resolve-mcp"],
+        url: null,
+        requires: "DaVinci Resolve",
+        warning: "Can run scripts inside Resolve.",
+        docs_url: "https://github.com/samuelgursky/davinci-resolve-mcp",
+        category: "Video / editing",
+      },
+      {
+        id: "figma",
+        name: "Figma MCP (remote)",
+        target: "Figma",
+        description: "Official remote Figma MCP server for design context.",
+        kind: "remote",
+        command: [],
+        url: "https://mcp.figma.com/mcp",
+        requires: "Figma account, OAuth in OpenCode",
+        warning: "Cloud service: design data is sent to Figma.",
+        docs_url: "https://github.com/figma/mcp",
+        category: "Design",
+      },
+    ];
+    return {
+      entries: entries.map((entry) => {
+        const isInstalled = installed.has(entry.id);
+        return {
+          ...entry,
+          installed: isInstalled,
+          status: isInstalled ? "connected" : "not_installed",
+          error: null,
+        };
+      }),
+      opencode_error: null,
+    };
+  }
+
+  async listMcpCatalog(): Promise<McpCatalogView> {
+    return this.mcpCatalogView();
+  }
+
+  async installMcpIntegration(id: string): Promise<McpCatalogView> {
+    const view = this.mcpCatalogView();
+    if (!view.entries.some((entry) => entry.id === id)) {
+      throw new Error(`Unknown MCP integration: ${id}`);
+    }
+    if (!this.config.mcp.installed.includes(id)) {
+      this.config.mcp.installed = [...this.config.mcp.installed, id];
+      this.persist();
+    }
+    return this.mcpCatalogView();
+  }
+
+  async removeMcpIntegration(id: string): Promise<McpCatalogView> {
+    this.config.mcp.installed = this.config.mcp.installed.filter((entry) => entry !== id);
+    this.persist();
+    return this.mcpCatalogView();
+  }
+
   async openConfigFolder(): Promise<void> {
     /* no-op in the browser preview */
   }
@@ -1003,6 +1098,9 @@ export const backend: PilotBackend = {
   setAutomationEnabled: (id, enabled) => getBackend().setAutomationEnabled(id, enabled),
   deleteAutomation: (id) => getBackend().deleteAutomation(id),
   runAutomationNow: (id) => getBackend().runAutomationNow(id),
+  listMcpCatalog: () => getBackend().listMcpCatalog(),
+  installMcpIntegration: (id) => getBackend().installMcpIntegration(id),
+  removeMcpIntegration: (id) => getBackend().removeMcpIntegration(id),
   openConfigFolder: () => getBackend().openConfigFolder(),
   openUrl: (url) => getBackend().openUrl(url),
   diagnostics: () => getBackend().diagnostics(),

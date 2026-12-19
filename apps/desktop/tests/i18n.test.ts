@@ -69,8 +69,10 @@ describe("config defaults and normalisation", () => {
     expect(config.appearance.accent).toBe("amber");
     expect(config.appearance.chip_position).toBe("bottom");
     expect(config.appearance.control_frame_opacity).toBe(0.85);
+    expect(config.appearance.response_linger_secs).toBe(0);
     expect(config.appearance.overlays).toEqual({
       chip: { x: 0.5, y: 0.7, scale: 1, opacity: 1, color: "" },
+      answer: { x: 0.5, y: 0.36, scale: 1, opacity: 1, color: "" },
       listening: { x: 0.5, y: 0.896, scale: 1, opacity: 1, color: "" },
       confirm: { x: 0.88, y: 0.88, scale: 1, opacity: 1, color: "" },
       control_frame: { color: "", thickness: 1 },
@@ -86,6 +88,7 @@ describe("config defaults and normalisation", () => {
     expect(config.autonomy.per_app_notes).toEqual([]);
     expect(config.mcp.enabled).toBe(true);
     expect(config.mcp.port).toBe(8766);
+    expect(config.mcp.installed).toEqual([]);
     expect(config.debug).toEqual({ enabled: false, save_screenshots: true, max_traces: 20 });
   });
 

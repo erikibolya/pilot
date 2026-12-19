@@ -406,6 +406,35 @@ pub fn set_listening(
 }
 
 // ---------------------------------------------------------------------------
+// One-click MCP app-integration registry
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn list_mcp_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::mcp_registry::McpCatalogView, String> {
+    let config = state.config();
+    Ok(crate::mcp_registry::list_integrations(&app, &config).await)
+}
+
+#[tauri::command]
+pub async fn install_mcp_catalog_entry(
+    app: AppHandle,
+    id: String,
+) -> Result<crate::mcp_registry::McpCatalogView, String> {
+    crate::mcp_registry::install_integration(&app, &id).await
+}
+
+#[tauri::command]
+pub async fn remove_mcp_catalog_entry(
+    app: AppHandle,
+    id: String,
+) -> Result<crate::mcp_registry::McpCatalogView, String> {
+    crate::mcp_registry::remove_integration(&app, &id).await
+}
+
+// ---------------------------------------------------------------------------
 // Brain / speech testing
 // ---------------------------------------------------------------------------
 

@@ -152,6 +152,8 @@ struct TaskContext {
     confirm_timeout: Duration,
     tx: mpsc::UnboundedSender<TaskMsg>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    /// Pending structured questions awaiting a `QuestionReply` from the client.
+    questions: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
     tasks: Arc<Mutex<TaskStore>>,
     history: Arc<Mutex<Vec<(String, String)>>>,
     elements: Arc<Mutex<Vec<ElementInfo>>>,
@@ -425,7 +427,18 @@ fn instant_script(lines: Vec<String>) -> String {
     if !script.is_empty() {
         script.push('\n');
     }
-    script.push_str("done \"Hotovo.\"\n");
+    // Live overlay/mcp control should not replace the visible answer with a
+    // "Hotovo." chip; end silently so the overlay change is the only effect.
+    let silent = !lines.is_empty()
+        && lines.iter().all(|line| {
+            line.starts_with("overlay ")
+                || line.starts_with("mcp ")
+        });
+    if silent {
+        script.push_str("done \"\"\n");
+    } else {
+        script.push_str("done \"Hotovo.\"\n");
+    }
     script
 }
 
@@ -545,6 +558,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let history: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let questions: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let signals = LiveSignals::new();
     let mut active: Option<ActiveTask> = None;
     let mut task_counter: u64 = 0;
@@ -588,6 +603,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                                     &tasks,
                                     &history,
                                     &pending,
+                                    &questions,
                                     &signals,
                                     &task_tx,
                                     &mut active,
@@ -634,6 +650,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         task.handle.abort();
     }
     pending.lock().await.clear();
+    questions.lock().await.clear();
     let _ = sink.close().await;
 }
 
@@ -648,6 +665,7 @@ async fn handle_client_message(
     tasks: &Arc<Mutex<TaskStore>>,
     history: &Arc<Mutex<Vec<(String, String)>>>,
     pending: &Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    questions: &Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
     signals: &LiveSignals,
     task_tx: &mpsc::UnboundedSender<TaskMsg>,
     active: &mut Option<ActiveTask>,
@@ -781,6 +799,7 @@ async fn handle_client_message(
                 confirm_timeout: state.config.confirm_timeout,
                 tx: task_tx.clone(),
                 pending: pending.clone(),
+                questions: questions.clone(),
                 tasks: tasks.clone(),
                 history: history.clone(),
                 elements: elements.clone(),
@@ -921,6 +940,36 @@ async fn handle_client_message(
                 &meta.id,
                 "warn",
                 "Dodatečný pokyn přišel, ale žádný úkol neběží – ignoruji.",
+            )
+            .await
+            .is_err()
+            {
+                return Flow::Close;
+            }
+            Flow::Continue
+        }
+        ClientToBrain::QuestionReply {
+            session,
+            question_id,
+            answer,
+        } => {
+            if session != meta.id {
+                if send_log(sink, &meta.id, "warn", "Neznámá session – odpověď ignoruji.")
+                    .await
+                    .is_err()
+                {
+                    return Flow::Close;
+                }
+                return Flow::Continue;
+            }
+            let sender = questions.lock().await.remove(&question_id);
+            if let Some(sender) = sender {
+                let _ = sender.send(answer);
+            } else if send_log(
+                sink,
+                &meta.id,
+                "warn",
+                "Odpověď na otázku už nečeká (možná byla zrušena).",
             )
             .await
             .is_err()
@@ -1143,6 +1192,7 @@ async fn run_task(
             let mut parse_errors: Vec<String> = Vec::new();
             let mut valid_output = false;
             let mut raw_output = String::new();
+            let mut asked_question = false;
 
             let turn_outcome = 'turn: loop {
                 let next = tokio::select! {
@@ -1162,6 +1212,8 @@ async fn run_task(
                             &mut dispatched,
                             &mut parse_errors,
                             &mut valid_output,
+                            &mut previous_outcomes,
+                            &mut asked_question,
                         )
                         .await
                         {
@@ -1180,6 +1232,8 @@ async fn run_task(
                             &mut dispatched,
                             &mut parse_errors,
                             &mut valid_output,
+                            &mut previous_outcomes,
+                            &mut asked_question,
                         )
                         .await
                         {
@@ -1244,6 +1298,7 @@ async fn run_task(
                     "outcome": outcome_label,
                     "done_summary": &done_summary,
                     "followup_during_turn": followup_during_turn,
+                    "asked_question": asked_question,
                     "parse_errors": &parse_errors,
                     "parse_retry": parse_retry,
                 }),
@@ -1266,6 +1321,7 @@ async fn run_task(
                         && within_turn_budget
                         && done_promises_more(summary);
                     let followup_continues = followup_during_turn && within_turn_budget;
+                    let question_continues = asked_question && within_turn_budget;
                     if promises_more || followup_continues {
                         context.log(
                             "info",
@@ -1276,19 +1332,20 @@ async fn run_task(
                             },
                         );
                     }
-                    promises_more || followup_continues
+                    promises_more || followup_continues || question_continues
                 }
                 TurnOutcome::EndedWithoutDone => {
                     parse_retry
                         || !dispatched.is_empty()
                         || (followup_during_turn && within_turn_budget)
+                        || (asked_question && within_turn_budget)
                 }
                 TurnOutcome::Failed(_) | TurnOutcome::Cancelled => false,
             };
             if !wait_for_next_turn {
                 break 'turns turn_outcome;
             }
-            if adaptive && tier == "fast" {
+            if adaptive && tier == "fast" && !asked_question {
                 escalated = true;
                 context.trace(
                     "tier_escalate",
@@ -1574,6 +1631,8 @@ async fn handle_events(
     dispatched: &mut Vec<(String, String)>,
     parse_errors: &mut Vec<String>,
     valid_output: &mut bool,
+    previous_outcomes: &mut Vec<String>,
+    asked_question: &mut bool,
 ) -> EventFlow {
     for event in events {
         if *cancel_rx.borrow() {
@@ -1582,7 +1641,10 @@ async fn handle_events(
         match event {
             TurnEvent::Speech { text, kind } => {
                 *valid_output = true;
-                if matches!(kind, SpeechKind::Say | SpeechKind::Reply) {
+                if matches!(
+                    kind,
+                    SpeechKind::Say | SpeechKind::Reply | SpeechKind::Answer
+                ) {
                     *last_speech = Some(text.clone());
                 }
                 context.emit(BrainToClient::Speech {
@@ -1619,6 +1681,8 @@ async fn handle_events(
                     decision,
                     cancel_rx,
                     dispatched,
+                    previous_outcomes,
+                    asked_question,
                 )
                 .await
                 {
@@ -1640,8 +1704,61 @@ async fn handle_command(
     decision: GateDecision,
     cancel_rx: &mut watch::Receiver<bool>,
     dispatched: &mut Vec<(String, String)>,
+    previous_outcomes: &mut Vec<String>,
+    asked_question: &mut bool,
 ) -> EventFlow {
     match command {
+        Command::Ask { question, options } => {
+            let question_id = format!("q-{}-{id}", context.task_id);
+            context.emit(BrainToClient::QuestionRequest {
+                session: context.session.clone(),
+                question_id: question_id.clone(),
+                question: question.clone(),
+                options: options.clone(),
+            });
+            context.trace(
+                "question",
+                serde_json::json!({
+                    "question_id": &question_id,
+                    "question": &question,
+                    "options": &options,
+                }),
+            );
+            context.log("info", format!("Otázka na uživatele: {question}"));
+            let (tx, rx) = oneshot::channel::<String>();
+            context
+                .questions
+                .lock()
+                .await
+                .insert(question_id.clone(), tx);
+            let reply = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => {
+                    context.questions.lock().await.remove(&question_id);
+                    return EventFlow::Outcome(TurnOutcome::Cancelled);
+                }
+                reply = rx => reply.ok(),
+            };
+            context.questions.lock().await.remove(&question_id);
+            let answer = reply
+                .map(|answer| answer.trim().to_string())
+                .filter(|answer| !answer.is_empty())
+                .unwrap_or_else(|| "bez odpovědi".to_string());
+            previous_outcomes.push(format!(
+                "ODPOVĚĎ UŽIVATELE na otázku „{question}“: {answer}"
+            ));
+            *asked_question = true;
+            context.trace(
+                "question_answered",
+                serde_json::json!({
+                    "question_id": &question_id,
+                    "question": &question,
+                    "answer": &answer,
+                }),
+            );
+            context.log("info", format!("Odpověď uživatele: {answer}"));
+            return EventFlow::Continue;
+        }
         Command::TaskAdd { text } => {
             let item = {
                 let mut store = context.tasks.lock().await;
@@ -2284,6 +2401,69 @@ mod tests {
             other => panic!("expected session_created, got {other:?}"),
         };
         (handle, ws, session, fast, deep)
+    }
+
+    #[tokio::test]
+    async fn ask_command_waits_for_question_reply_and_feeds_answer_to_next_turn() {
+        let (mut handle, mut ws, session, backend) = start_scripted(
+            &[
+                "ask \"Kam to mám uložit?\" \"Dokumenty\" \"Plocha\"\n",
+                "done \"Uloženo do Plochy\"\n",
+            ],
+            Mode::DryRun,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        send_client(
+            &mut ws,
+            &ClientToBrain::UserText {
+                session: session.clone(),
+                text: "Ulož ten soubor".to_string(),
+                active_app: None,
+                app_notes: Vec::new(),
+                autonomy: None,
+            },
+        )
+        .await;
+        let question_id = loop {
+            match recv_msg(&mut ws).await {
+                BrainToClient::QuestionRequest {
+                    question_id,
+                    question,
+                    options,
+                    ..
+                } => {
+                    assert_eq!(question, "Kam to mám uložit?");
+                    assert_eq!(options, vec!["Dokumenty", "Plocha"]);
+                    break question_id;
+                }
+                BrainToClient::Error { code, message, .. } => {
+                    panic!("brain error {code}: {message}")
+                }
+                _ => {}
+            }
+        };
+        send_client(
+            &mut ws,
+            &ClientToBrain::QuestionReply {
+                session: session.clone(),
+                question_id,
+                answer: "Plocha".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(wait_for_done(&mut ws).await, "Uloženo do Plochy");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2);
+        let outcomes = calls[1].request.previous_outcomes.join("\n");
+        assert!(outcomes.contains("Kam to mám uložit?"), "{outcomes}");
+        assert!(outcomes.contains("Plocha"), "{outcomes}");
+        // The question turn does not escalate the fast tier; the answer stays
+        // on the same tier unless the task itself is complex.
+        drop(ws);
+        handle.shutdown();
     }
 
     #[tokio::test]

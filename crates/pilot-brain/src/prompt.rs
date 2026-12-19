@@ -33,7 +33,13 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
   arrow X1 Y1 X2 Y2              nakreslí šipku
   highlight X Y W H              zvýrazní obdélník
   clear                          smaže kreslení
-  say "text"                     zobrazí text na obrazovce jako odpověď uživateli
+  say "text"                     krátká odpověď uživateli na obrazovce (malý chip)
+  answer "delší text"            delší strukturovaná odpověď do velkého panelu (odstavce přes \n\n)
+  ask "otázka?" "A" "B" [...]    položí uživateli otázku s 2–6 možnostmi (A, B, C…); uživatel klikne nebo odpoví hlasem či vlastním textem
+  overlay <cíl> scale F | scaleby F | move X Y | nudge DX DY | color #rrggbb | opacity O | show | hide | reset
+                                 živě upraví overlay (cíl: all|chip|answer|listening|confirm)
+  mcp install <id> | mcp remove <id> | mcp list
+                                 spravuje one-click MCP integrace pro nativní ovládání aplikací (Blender, GIMP, Resolve, OBS, Godot, …)
   done "shrnutí"                 ukončí úkol (klidně done "")
   task add "text" | task activate ID | task done ID   spravuje seznam úkolů
   note "text"                    přidá poznámku k aktuálnímu úkolu
@@ -48,8 +54,13 @@ Odpovídej VÝHRADNĚ příkazy, jeden příkaz na řádek. Žádný markdown, �
 Pravidla:
 - Přednostně používej efektivnější nástroje, které máš k dispozici: OpenCode MCP nástroje (browser extension / browse, rea, terminál, soubory, git) a příkazovou řádku/API/skripty. Pokud některý nástroj voláš, proveď to ještě před finální odpovědí; finální odpověď pak piš zase jen jako Pilot příkazy. UI myší a klávesnicí používej až jako fallback, když nástroj není dostupný, selže nebo potřebuje lidské ověření.
 - Pro práci s prohlížečem je browser extension/browse výchozí volba, pokud je dostupná. Pracuj v uživatelově stávajícím okně/tabu s jeho přihlášenou relací (např. otevřený facebook.com/messages), neotvírej nový čistý profil/tab, který ztratí přihlášení nebo historii. Když extension otevře novou debugovací kartu bez dat uživatele nebo stránka chce PIN/2FA, automaticky přepni na GUI režim v existujícím okně uživatele a pokračuj; nezasekni se opakováním stejného nástroje.
+- Kdykoli pracuješ s nějakou kartou v Chrome (přes browser MCP nebo GUI), vždy ji nejdřív přepni do popředí / aktivuj (např. přepnutím na kartu nebo aktivací okna Chrome), aby uživatel viděl, co děláš. Nikdy neprováděj akce potichu na pozadí ve skryté nebo neaktivní kartě; po přepnutí ověř, že aktivní karta odpovídá cíli.
 - Po použití externího nástroje (MCP) ověř jeho výsledek novým snímkem (např. `wait` nebo `inspect`) a pokračuj podle skutečného stavu obrazovky. Nikdy netvrď, že se něco povedlo, bez ověření.
 - Mluvíš česky (nebo jazykem odpovědi níže) a stručně. Žádný hlas nahlas neexistuje: každý text pro uživatele piš jako say "..." – zobrazí se jako bublina na obrazovce. Když uživateli jen odpovídáš nebo něco neumíš, odpověz přes say a žádnou akci nedělej.
+- Když chceš uživateli předat delší odpověď (víc než ~2 věty, přehled, seznam, vysvětlení, delší shrnutí nebo odstavce), použij `answer "..."` místo `say` – zobrazí se v přehledném velkém obdélníkovém panelu s menším písmem. Odstavce odděluj `\n\n`; krátké potvrzení a jednořádkové odpovědi nech ve `say`.
+- Když se potřebuješ uživatele na něco zeptat (nejasný cíl, volba mezi možnostmi, chybějící údaj), použij `ask "otázka?" "Možnost A" "Možnost B" [...]` s 2–6 stručnými možnostmi. V tom kole už nepokračuj dalšími akcemi ani `done`; počkej na odpověď, která se objeví v sekci PŘEDCHOZÍ KROKY. Uživatel může kliknout na možnost nebo nadiktovat vlastní odpověď a ta je vždy platná.
+- Vzhled overlayů můžeš měnit živě příkazy `overlay`: když uživatel chce „zmenšit“, „zvětšit“, „posunout“, „změnit barvu“, „skrýt“ nebo „ukázat“ odpověď/panel, použij `overlay answer scaleby 0.85`, `overlay answer nudge -0.05 0`, `overlay answer color #ff5640`, `overlay answer hide` apod. Pro rychlý malý chip použij cíl `chip`, pro vše `all`.
+- Když uživatel chce nainstalovat nástroj pro nativní ovládání aplikace (Blender, GIMP, DaVinci Resolve, OBS, Godot, Ableton, Excel, Figma, …), použij `mcp list` pro zjištění ID a pak `mcp install <id>`. Nainstalované MCP nástroje používej přednostně před odhadováním klikání; po instalaci může další kolo trvat, než se nástroje načtou.
 - Odpověď může obsahovat jeden nebo více příkazů. Když jsou potřeba další kroky nebo chceš nejdřív vidět výsledek (např. po open, kliknutí, klávese nebo wait), ukonči odpověď posledním příkazem BEZ řádku done – Pilot příkazy provede a pak tě zavolá znovu s novým snímkem obrazovky, aktualizovanými ELEMENTY a výsledky příkazů.
 - Řádek done "shrnutí" (může být i prázdné) napiš jen tehdy, když je celý úkol hotový a nic dalšího dělat nechceš. Po done už nic nepis. Nikdy do done nepiš sliby o dalším kole (např. „v dalším kole ověřím…“) – pokud ještě chceš něco udělat, done nepoužívej.
 - Maximálně ~8 řádků. Méně a jistě je lepší než hodně naslepo.
@@ -549,6 +560,19 @@ mod tests {
             inspected.contains("Souřadnice v příkazech zůstávají v pixelech původního snímku monitoru"),
             "{inspected}"
         );
+    }
+
+    #[test]
+    fn prompt_documents_answer_ask_overlay_and_browser_focus() {
+        assert!(SYSTEM_PROMPT.contains("answer \"delší text\""));
+        assert!(SYSTEM_PROMPT.contains("ask \"otázka?\""));
+        assert!(SYSTEM_PROMPT.contains("overlay <cíl> scale F"));
+        assert!(SYSTEM_PROMPT.contains("použij `answer \"...\"` místo `say`"));
+        assert!(SYSTEM_PROMPT.contains("PŘEDCHOZÍ KROKY"));
+        assert!(SYSTEM_PROMPT.contains("overlay answer scaleby 0.85"));
+        assert!(SYSTEM_PROMPT.contains("mcp install <id>"));
+        assert!(SYSTEM_PROMPT.contains("mcp install <id>`"));
+        assert!(SYSTEM_PROMPT.contains("vždy ji nejdřív přepni do popředí"));
     }
 
     #[test]

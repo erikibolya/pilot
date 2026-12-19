@@ -25,6 +25,11 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
         return None;
     }
 
+    // --- live overlay control: shrink/enlarge/move/recolor/hide/show ------
+    if let Some(lines) = parse_overlay_instant(&lower) {
+        return Some(lines);
+    }
+
     // --- scroll up / down [N] --------------------------------------------
     if let Some(rest) = strip_prefix_any(
         &lower,
@@ -197,6 +202,271 @@ pub fn instant_commands(text: &str) -> Option<Vec<String>> {
     None
 }
 
+// ---------------------------------------------------------------- overlay control
+
+fn overlay_target_word(word: &str) -> Option<&'static str> {
+    match word {
+        "to" | "tuhle" | "tohle" | "ho" | "it" | "this" | "that" | "odpověď" | "odpoved"
+        | "odpovědi" | "odpovedi" | "answer" | "panel" | "panelu" | "text" => Some("answer"),
+        "chip" | "bublinu" | "bublina" | "bubliny" => Some("chip"),
+        "vše" | "vse" | "všechno" | "vsechno" | "all" => Some("all"),
+        "poslouchání" | "poslouchani" | "pill" | "listening" => Some("listening"),
+        "potvrzení" | "potvrzeni" | "confirm" => Some("confirm"),
+        _ => None,
+    }
+}
+
+fn overlay_color_word(word: &str) -> Option<&'static str> {
+    match word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#') {
+        "červenou" | "červená" | "cervenou" | "cervena" | "red" => Some("#ff5640"),
+        "modrou" | "modrá" | "modra" | "blue" => Some("#3b82f6"),
+        "zelenou" | "zelená" | "zelena" | "green" => Some("#48c78e"),
+        "žlutou" | "žlutá" | "zlutou" | "zluta" | "yellow" => Some("#ffd166"),
+        "fialovou" | "fialová" | "fialova" | "purple" | "violet" => Some("#9a76ff"),
+        "oranžovou" | "oranžová" | "oranzovou" | "oranzova" | "orange" => Some("#ffb020"),
+        "bílou" | "bílá" | "bilou" | "bila" | "white" => Some("#ffffff"),
+        "tyrkysovou" | "tyrkysová" | "cyan" | "turquoise" => Some("#22d3ee"),
+        "růžovou" | "ružovou" | "ruzovou" | "pink" => Some("#ff6bb5"),
+        other
+            if other.starts_with('#')
+                && other.len() == 7
+                && other[1..].chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            // Return via a leak-free path below; handled separately.
+            let _ = other;
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Instant overlay commands: "zmenši to", "zvětši to", "posuň to doleva",
+/// "dej to doprostřed", "změň barvu na modrou", "skryj to", "ukaž to",
+/// "resetuj to" and English equivalents.
+fn parse_overlay_instant(lower: &str) -> Option<Vec<String>> {
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let first = *words.first()?;
+    let rest = &words[1..];
+    let target_from = |words: &[&str]| -> &'static str {
+        words
+            .iter()
+            .find_map(|word| overlay_target_word(word))
+            .unwrap_or("answer")
+    };
+    // Shrink / enlarge (exact "zmenši"/"zvětši" stay zoom shortcuts).
+    let scale_factor = match first {
+        "zmenši" | "zmensi" | "shrink" | "smaller" | "menší" | "mensi" => 0.85_f32,
+        "zvětši" | "zvetsi" | "enlarge" | "bigger" | "větší" | "vetsi" => 1.15_f32,
+        _ => 0.0,
+    };
+    if scale_factor > 0.0 && !rest.is_empty() {
+        let modifiers = ["to", "trochu", "trošku", "trosku", "o", "kousek", "a", "bit", "a", "little"];
+        if rest
+            .iter()
+            .all(|word| overlay_target_word(word).is_some() || modifiers.contains(word))
+        {
+            return Some(vec![format!(
+                "overlay {} scaleby {}",
+                target_from(rest),
+                scale_factor
+            )]);
+        }
+    }
+    // Move / nudge: "posuň to doleva", "posuň odpověď nahoru".
+    if matches!(first, "posuň" | "posun" | "přesuň" | "presun" | "move" | "shift")
+        && rest.iter().any(|word| overlay_target_word(word).is_some())
+    {
+        let target = target_from(rest);
+        let mut direction: Option<(f32, f32)> = None;
+        let mut amount = 0.05_f32;
+        for word in rest {
+            match *word {
+                "doleva" | "vlevo" | "left" => direction = Some((-1.0, 0.0)),
+                "doprava" | "vpravo" | "right" => direction = Some((1.0, 0.0)),
+                "nahoru" | "up" => direction = Some((0.0, -1.0)),
+                "dolů" | "dolu" | "down" => direction = Some((0.0, 1.0)),
+                "doprostřed" | "doprostrěd" | "center" | "centre" | "střed" | "stred" => {
+                    return Some(vec![format!(
+                        "overlay {} move 0.5 0.5",
+                        target
+                    )]);
+                }
+                "trochu" | "trošku" | "trosku" | "kousek" | "little" => amount = 0.025,
+                "hodně" | "hodne" | "víc" | "vic" | "much" | "lot" => amount = 0.1,
+                _ => {}
+            }
+        }
+        if let Some((dx, dy)) = direction {
+            return Some(vec![format!(
+                "overlay {} nudge {} {}",
+                target,
+                dx * amount,
+                dy * amount
+            )]);
+        }
+    }
+    if matches!(first, "dej" | "umísti" | "umisti" | "centruj" | "center" | "put") {
+        if rest.iter().any(|word| {
+            matches!(
+                *word,
+                "doprostřed" | "doprostrěd" | "center" | "centre" | "střed" | "stred"
+            )
+        }) {
+            return Some(vec![format!("overlay {} move 0.5 0.5", target_from(rest))]);
+        }
+    }
+    // Colour: "změň barvu na modrou", "barva odpovědi červená".
+    if lower.contains("barvu") || lower.contains("barva") || lower.contains("color") || lower.contains("colour") {
+        let target = target_from(rest);
+        let mut color: Option<String> = None;
+        for word in rest {
+            if let Some(named) = overlay_color_word(word) {
+                color = Some(named.to_string());
+                break;
+            }
+            let cleaned = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
+            if cleaned.starts_with('#')
+                && cleaned.len() == 7
+                && cleaned[1..].chars().all(|c| c.is_ascii_hexdigit())
+            {
+                color = Some(cleaned.to_ascii_lowercase());
+                break;
+            }
+        }
+        if let Some(color) = color {
+            return Some(vec![format!("overlay {} color {}", target, color)]);
+        }
+    }
+    // Hide / show / reset.
+    if matches!(first, "skryj" | "schovej" | "hide") {
+        if rest.iter().any(|word| overlay_target_word(word).is_some())
+            || matches!(lower, "skryj" | "hide")
+        {
+            return Some(vec![format!("overlay {} hide", target_from(rest))]);
+        }
+    }
+    if matches!(first, "ukaž" | "ukaz" | "show" | "zobraz") {
+        if rest.iter().any(|word| overlay_target_word(word).is_some())
+            || matches!(lower, "ukaž" | "show")
+        {
+            return Some(vec![format!("overlay {} show", target_from(rest))]);
+        }
+    }
+    if matches!(first, "resetuj" | "reset") {
+        if rest.is_empty() || rest.iter().any(|word| overlay_target_word(word).is_some()) {
+            return Some(vec![format!("overlay {} reset", target_from(rest))]);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- early STT prefixes
+
+const EARLY_OPEN_TARGETS: &[&str] = &[
+    "chrome",
+    "google chrome",
+    "firefox",
+    "edge",
+    "microsoft edge",
+    "notepad",
+    "poznámkový blok",
+    "poznamkovy blok",
+    "explorer",
+    "průzkumník",
+    "pruzkumnik",
+    "calculator",
+    "kalkulačka",
+    "kalkulacka",
+    "calc",
+    "code",
+    "vscode",
+    "visual studio code",
+    "spotify",
+    "word",
+    "excel",
+    "powerpoint",
+    "outlook",
+    "teams",
+    "discord",
+    "telegram",
+    "slack",
+    "settings",
+    "nastavení",
+    "nastaveni",
+    "cmd",
+    "powershell",
+    "terminal",
+    "paint",
+    "malování",
+    "malovani",
+    "photoshop",
+    "gimp",
+    "blender",
+    "obs",
+    "obs studio",
+    "figma",
+    "viber",
+    "whatsapp",
+];
+
+fn is_early_open_target(target: &str) -> bool {
+    let target = target.trim();
+    if EARLY_OPEN_TARGETS.contains(&target) {
+        return true;
+    }
+    // Domain or URL (e.g. "seznam.cz", "https://...").
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return true;
+    }
+    target.contains('.')
+        && target.len() >= 4
+        && !target.contains(' ')
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':'))
+}
+
+/// Match an instant command from a *partial* live transcript so Pilot can act
+/// before the user finishes the sentence. Conservative: only leading `open`
+/// commands with a known app/URL (possibly followed by more instructions) and
+/// complete overlay-control phrases are emitted early.
+pub fn early_instant_commands(partial: &str) -> Option<Vec<String>> {
+    let raw = partial.trim().trim_end_matches([',', ';', '.', '!', '?']);
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_lowercase();
+    // Complete overlay control phrase (e.g. "zmenši to").
+    if let Some(lines) = instant_commands(raw) {
+        if lines.len() == 1 && lines[0].starts_with("overlay ") {
+            return Some(lines);
+        }
+    }
+    // Leading "otevři chrome ..." / "open <known app or url> ..." prefix.
+    for prefix in ["otevři ", "otevri ", "open "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let mut rest = rest.trim_start();
+            rest = rest.strip_prefix("the ").unwrap_or(rest);
+            rest = rest.strip_prefix("můj ").unwrap_or(rest);
+            rest = rest.strip_prefix("moje ").unwrap_or(rest);
+            let delimiters: &[&str] = &[
+                " a ", " a", " pak ", " potom ", " and ", ",", " v ", " na ", " do ",
+                " with ", " to ",
+            ];
+            let end = delimiters
+                .iter()
+                .filter_map(|delimiter| rest.find(delimiter))
+                .min()
+                .unwrap_or(rest.len());
+            let candidate = rest[..end].trim();
+            if is_early_open_target(candidate) {
+                return Some(vec![format!("open \"{}\"", escape_quoted(candidate))]);
+            }
+        }
+    }
+    None
+}
+
 fn strip_prefix_any<'a>(lower: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes
         .iter()
@@ -342,6 +612,102 @@ mod tests {
             instant_commands("otevři the Downloads folder"),
             Some(vec!["open \"Downloads folder\"".into()])
         );
+    }
+
+    #[test]
+    fn overlay_control_instant_commands_change_style_live() {
+        assert_eq!(
+            instant_commands("zmenši to"),
+            Some(vec!["overlay answer scaleby 0.85".into()])
+        );
+        assert_eq!(
+            instant_commands("zvětši odpověď"),
+            Some(vec!["overlay answer scaleby 1.15".into()])
+        );
+        assert_eq!(
+            instant_commands("zmenši chip"),
+            Some(vec!["overlay chip scaleby 0.85".into()])
+        );
+        assert_eq!(
+            instant_commands("posuň to doleva"),
+            Some(vec!["overlay answer nudge -0.05 0".into()])
+        );
+        assert_eq!(
+            instant_commands("posuň to trochu nahoru"),
+            Some(vec!["overlay answer nudge 0 -0.025".into()])
+        );
+        assert_eq!(
+            instant_commands("dej to doprostřed"),
+            Some(vec!["overlay answer move 0.5 0.5".into()])
+        );
+        assert_eq!(
+            instant_commands("změň barvu na modrou"),
+            Some(vec!["overlay answer color #3b82f6".into()])
+        );
+        assert_eq!(
+            instant_commands("změň barvu odpovědi na #ff8800"),
+            Some(vec!["overlay answer color #ff8800".into()])
+        );
+        assert_eq!(
+            instant_commands("skryj to"),
+            Some(vec!["overlay answer hide".into()])
+        );
+        assert_eq!(
+            instant_commands("ukaž odpověď"),
+            Some(vec!["overlay answer show".into()])
+        );
+        assert_eq!(
+            instant_commands("resetuj to"),
+            Some(vec!["overlay answer reset".into()])
+        );
+        // Existing scroll/zoom shortcuts still win for the plain phrases.
+        assert_eq!(
+            instant_commands("posuň nahoru"),
+            Some(vec!["scroll 960 540 0 3".into()])
+        );
+        assert_eq!(
+            instant_commands("zmenši"),
+            Some(vec!["press ctrl+-".into()])
+        );
+        // Every generated overlay line parses with the real grammar.
+        for phrase in ["zmenši to", "posuň to doleva", "změň barvu na zelenou", "skryj to"] {
+            for line in instant_commands(phrase).unwrap() {
+                pilot_lines::parse_line(&line).unwrap_or_else(|e| panic!("{phrase} -> {line}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn early_instant_commands_fire_from_partial_open_phrases() {
+        assert_eq!(
+            early_instant_commands("otevři chrome"),
+            Some(vec!["open \"chrome\"".into()])
+        );
+        assert_eq!(
+            early_instant_commands("Otevři Chrome a otevři v něm messenger"),
+            Some(vec!["open \"chrome\"".into()])
+        );
+        assert_eq!(
+            early_instant_commands("Otevři Chrome a"),
+            Some(vec!["open \"chrome\"".into()])
+        );
+        assert_eq!(
+            early_instant_commands("open notepad and type hello"),
+            Some(vec!["open \"notepad\"".into()])
+        );
+        assert_eq!(
+            early_instant_commands("otevři seznam.cz a najdi zboží"),
+            Some(vec!["open \"seznam.cz\"".into()])
+        );
+        // Incomplete target or unsafe/complex phrases wait for the final text.
+        assert_eq!(early_instant_commands("otevři chrom"), None);
+        assert_eq!(early_instant_commands("otevři"), None);
+        assert_eq!(early_instant_commands("zavři to"), None);
+        assert_eq!(
+            early_instant_commands("zmenši to"),
+            Some(vec!["overlay answer scaleby 0.85".into()])
+        );
+        assert_eq!(early_instant_commands("ahoj"), None);
     }
 
     #[test]

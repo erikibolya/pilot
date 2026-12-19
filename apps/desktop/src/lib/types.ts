@@ -5,7 +5,7 @@
  * same JSON shape travels over Tauri IPC and the browser-preview mock.
  */
 
-export const APP_VERSION = "0.2.16";
+export const APP_VERSION = "0.2.17";
 export const RELEASES_URL = "https://github.com/erikibolya/pilot/releases";
 export const README_URL = "https://github.com/erikibolya/pilot#readme";
 
@@ -129,6 +129,7 @@ export interface ControlFrameStyle {
 /** Per-element layout and styling of the on-screen overlays. */
 export interface OverlayLayoutConfig {
   chip: OverlayElementStyle;
+  answer: OverlayElementStyle;
   listening: OverlayElementStyle;
   confirm: OverlayElementStyle;
   control_frame: ControlFrameStyle;
@@ -141,6 +142,8 @@ export interface AppearanceConfig {
   listening_animation: boolean;
   control_frame: boolean;
   control_frame_opacity: number;
+  /** 0 = keep the last Pilot answer on screen until replaced/hidden. */
+  response_linger_secs: number;
   overlays: OverlayLayoutConfig;
 }
 
@@ -148,6 +151,30 @@ export interface McpConfig {
   enabled: boolean;
   port: number;
   allow_drive: boolean;
+  installed: string[];
+}
+
+/** One entry of the one-click MCP app-integration catalog. */
+export interface McpCatalogEntry {
+  id: string;
+  name: string;
+  target: string;
+  description: string;
+  kind: "local" | "remote" | string;
+  command: string[];
+  url: string | null;
+  requires: string;
+  warning: string;
+  docs_url: string;
+  category: string;
+  installed: boolean;
+  status: string;
+  error: string | null;
+}
+
+export interface McpCatalogView {
+  entries: McpCatalogEntry[];
+  opencode_error: string | null;
 }
 
 export interface DebugConfig {

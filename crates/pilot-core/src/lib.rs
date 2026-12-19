@@ -304,7 +304,7 @@ impl TaskStore {
 
 // ---------------------------------------------------------------- turn processor
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TurnEvent {
     /// Text for the on-screen chip (`say` line).
     Speech { text: String, kind: SpeechKind },
@@ -415,6 +415,12 @@ impl TurnProcessor {
                 self.pending.push_back(TurnEvent::Speech {
                     text: text.clone(),
                     kind: SpeechKind::Say,
+                });
+            }
+            Command::Answer { text } => {
+                self.pending.push_back(TurnEvent::Speech {
+                    text: text.clone(),
+                    kind: SpeechKind::Answer,
                 });
             }
             Command::Done { summary } => {

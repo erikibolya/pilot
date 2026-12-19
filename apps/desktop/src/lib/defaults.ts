@@ -30,6 +30,7 @@ import {
 export function createDefaultOverlayLayout(): OverlayLayoutConfig {
   return {
     chip: { x: 0.5, y: 0.7, scale: 1, opacity: 1, color: "" },
+    answer: { x: 0.5, y: 0.36, scale: 1, opacity: 1, color: "" },
     listening: { x: 0.5, y: 0.896, scale: 1, opacity: 1, color: "" },
     confirm: { x: 0.88, y: 0.88, scale: 1, opacity: 1, color: "" },
     control_frame: { color: "", thickness: 1 },
@@ -113,12 +114,14 @@ export function createDefaultConfig(): PilotConfig {
       listening_animation: true,
       control_frame: true,
       control_frame_opacity: 0.85,
+      response_linger_secs: 0,
       overlays: createDefaultOverlayLayout(),
     },
     mcp: {
       enabled: true,
       port: 8766,
       allow_drive: false,
+      installed: [],
     },
     debug: {
       enabled: false,
@@ -333,8 +336,17 @@ export function normalizeConfig(raw: unknown): PilotConfig {
         0,
         1,
       ),
+      response_linger_secs: Math.round(
+        num(
+          appearance.response_linger_secs,
+          defaults.appearance.response_linger_secs,
+          0,
+          3600,
+        ),
+      ),
       overlays: {
         chip: normalizeOverlayElement(overlays.chip, defaults.appearance.overlays.chip),
+        answer: normalizeOverlayElement(overlays.answer, defaults.appearance.overlays.answer),
         listening: normalizeOverlayElement(
           overlays.listening,
           defaults.appearance.overlays.listening,
@@ -350,6 +362,13 @@ export function normalizeConfig(raw: unknown): PilotConfig {
       enabled: bool(mcp.enabled, defaults.mcp.enabled),
       port: Math.round(num(mcp.port, defaults.mcp.port, 1024, 65535)),
       allow_drive: bool(mcp.allow_drive, defaults.mcp.allow_drive),
+      installed: Array.isArray(mcp.installed)
+        ? mcp.installed
+            .filter((id): id is string => typeof id === "string")
+            .map((id) => id.trim().toLowerCase())
+            .filter((id) => /^[a-z0-9_-]{1,48}$/.test(id))
+            .filter((id, index, all) => all.indexOf(id) === index)
+        : [...defaults.mcp.installed],
     },
     debug: {
       enabled: bool(debug.enabled, defaults.debug.enabled),

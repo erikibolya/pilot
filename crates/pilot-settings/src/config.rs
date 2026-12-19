@@ -331,6 +331,8 @@ impl Default for ControlFrameStyleConfig {
 pub struct OverlayLayoutConfig {
     /// Response chip: default above the listening pill so they do not overlap.
     pub chip: OverlayElementStyleConfig,
+    /// Large rectangular answer panel for longer structured replies.
+    pub answer: OverlayElementStyleConfig,
     /// Listening / paused pill: bottom-centre default.
     pub listening: OverlayElementStyleConfig,
     /// Confirmation card: bottom-right default.
@@ -345,6 +347,11 @@ impl Default for OverlayLayoutConfig {
             chip: OverlayElementStyleConfig {
                 x: 0.5,
                 y: 0.70,
+                ..OverlayElementStyleConfig::default()
+            },
+            answer: OverlayElementStyleConfig {
+                x: 0.5,
+                y: 0.36,
                 ..OverlayElementStyleConfig::default()
             },
             listening: OverlayElementStyleConfig {
@@ -379,6 +386,9 @@ pub struct AppearanceConfig {
     pub control_frame: bool,
     /// Control-frame opacity (0.0..=1.0); default `0.85`.
     pub control_frame_opacity: f32,
+    /// How long the last Pilot answer stays on screen: `0` = indefinitely until
+    /// replaced/hidden by an overlay command, otherwise seconds (0..=3600).
+    pub response_linger_secs: u64,
     /// Per-element overlay layout, size, opacity and accent colour.
     pub overlays: OverlayLayoutConfig,
 }
@@ -392,6 +402,7 @@ impl Default for AppearanceConfig {
             listening_animation: true,
             control_frame: true,
             control_frame_opacity: 0.85,
+            response_linger_secs: 0,
             overlays: OverlayLayoutConfig::default(),
         }
     }
@@ -430,6 +441,9 @@ pub struct McpConfig {
     pub port: u16,
     /// Allow drive/screen-control tools through MCP; default `false`.
     pub allow_drive: bool,
+    /// IDs of app-integration MCP servers installed from Pilot's registry.
+    /// Pilot re-registers them with the local OpenCode service at startup.
+    pub installed: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -438,6 +452,7 @@ impl Default for McpConfig {
             enabled: true,
             port: 8766,
             allow_drive: false,
+            installed: Vec::new(),
         }
     }
 }
@@ -619,7 +634,9 @@ impl PilotConfig {
             normalize_choice(&appearance.chip_position, &["bottom", "top"], "bottom");
         appearance.control_frame_opacity =
             clamp_finite(appearance.control_frame_opacity, 0.0, 1.0, 0.85);
+        appearance.response_linger_secs = appearance.response_linger_secs.min(3600);
         normalize_overlay_element(&mut appearance.overlays.chip, 0.5, 0.70);
+        normalize_overlay_element(&mut appearance.overlays.answer, 0.5, 0.36);
         normalize_overlay_element(&mut appearance.overlays.listening, 0.5, 0.896);
         normalize_overlay_element(&mut appearance.overlays.confirm, 0.88, 0.88);
         appearance.overlays.control_frame.color =
@@ -633,6 +650,21 @@ impl PilotConfig {
 
         // MCP
         self.mcp.port = self.mcp.port.clamp(1024, 65535);
+        let mut seen_installed = std::collections::BTreeSet::new();
+        self.mcp.installed = self
+            .mcp
+            .installed
+            .drain(..)
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 48
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && seen_installed.insert(id.clone())
+            })
+            .collect();
 
         // Debug tracing
         self.debug.max_traces = self.debug.max_traces.clamp(1, 100);
@@ -839,6 +871,7 @@ mod tests {
                 listening_animation: false,
                 control_frame: false,
                 control_frame_opacity: 0.5,
+                response_linger_secs: 25,
                 overlays: OverlayLayoutConfig {
                     chip: OverlayElementStyleConfig {
                         x: 0.25,
@@ -846,6 +879,13 @@ mod tests {
                         scale: 1.25,
                         opacity: 0.9,
                         color: "#ffb020".into(),
+                    },
+                    answer: OverlayElementStyleConfig {
+                        x: 0.5,
+                        y: 0.36,
+                        scale: 1.0,
+                        opacity: 1.0,
+                        color: String::new(),
                     },
                     listening: OverlayElementStyleConfig {
                         x: 0.75,
@@ -871,6 +911,7 @@ mod tests {
                 enabled: false,
                 port: 9001,
                 allow_drive: true,
+                installed: Vec::new(),
             },
             debug: DebugConfig {
                 enabled: true,

@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pilot_brain::{start_brain, BrainConfig, BrainHandle};
-use pilot_client::{ClientConfig, ClientSession, Confirmer, MonitorMode, Presenter, TaskOutcome};
+use pilot_client::{
+    ClientConfig, ClientSession, Confirmer, Executor, MonitorMode, Presenter, TaskOutcome,
+};
 use pilot_mcp::HttpMcpConfig;
 use pilot_protocol::{
     AppNoteEntry, AutonomySettings, Mode, Platform, RiskLevel, SpeechKind, TaskStatus,
@@ -25,11 +27,15 @@ use pilot_voice::{
     DeepgramLive, DeepgramSession, EngineConfig, EngineKind, Hotkey, HotkeyEvent, LiveEvent,
     LocalSttConfig, MicRecorder, SttConfig, SttEngine, SAMPLE_RATE,
 };
+use pilot_lines::{
+    Command as PilotCommand, OverlayAction as PilotOverlayAction,
+    OverlayTargetName as PilotOverlayTarget,
+};
 use pilot_windows::{
-    default_chip_style, default_confirm_style, default_listening_style, Chip, ConfirmBar,
-    ConfirmDecision, ControlFrame, ControlFrameState, ControlFrameStyle, ListeningAction,
-    ListeningOverlay, OverlayDrag, OverlayDragSender, OverlayStyle, OverlayTarget, StopWatcher,
-    TaskPanel, WindowsExecutor,
+    default_answer_style, default_chip_style, default_confirm_style, default_listening_style,
+    AnswerPanel, Chip, ChoicePanel, ConfirmBar, ConfirmDecision, ControlFrame, ControlFrameState,
+    ControlFrameStyle, ListeningAction, ListeningOverlay, OverlayDrag, OverlayDragSender,
+    OverlayStyle, OverlayTarget, StopWatcher, TaskPanel, WindowsExecutor,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -392,17 +398,304 @@ async fn transcribe_cloud_stream(
     Ok(transcript.text)
 }
 
-struct RuntimePresenter {
+#[derive(Clone)]
+struct OverlayController {
     app: AppHandle,
     chip: Option<Arc<Chip>>,
+    answer: Option<Arc<AnswerPanel>>,
+    confirm_bar: Option<Arc<ConfirmBar>>,
+    choice_panel: Option<Arc<ChoicePanel>>,
+    control_frame: Option<Arc<ControlFrame>>,
+}
+
+fn normalize_overlay_color(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(
+            lower.as_str(),
+            "default" | "reset" | "auto" | "vychozi" | "výchozí" | "theme"
+        )
+    {
+        return Ok(String::new());
+    }
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(format!("#{}", hex.to_ascii_lowercase()))
+    } else {
+        Err(format!(
+            "neplatná barva {raw:?}; použij #rrggbb nebo default"
+        ))
+    }
+}
+
+fn apply_overlay_element_action(
+    element: &mut OverlayElementStyleConfig,
+    action: &PilotOverlayAction,
+) -> Result<(), String> {
+    match action {
+        PilotOverlayAction::Scale(factor) => element.scale = *factor,
+        PilotOverlayAction::ScaleBy(factor) => element.scale *= *factor,
+        PilotOverlayAction::Move(x, y) => {
+            element.x = *x;
+            element.y = *y;
+        }
+        PilotOverlayAction::Nudge(dx, dy) => {
+            element.x += *dx;
+            element.y += *dy;
+        }
+        PilotOverlayAction::Color(color) => {
+            element.color = normalize_overlay_color(color)?;
+        }
+        PilotOverlayAction::Opacity(opacity) => element.opacity = *opacity,
+        PilotOverlayAction::Show
+        | PilotOverlayAction::Hide
+        | PilotOverlayAction::Reset => {}
+    }
+    Ok(())
+}
+
+impl OverlayController {
+    fn linger(&self, appearance: &AppearanceConfig) -> Option<Duration> {
+        if appearance.response_linger_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(appearance.response_linger_secs))
+        }
+    }
+
+    fn show_pilot_text(&self, text: &str, kind: SpeechKind) {
+        let appearance = self.app.state::<AppState>().config().appearance;
+        let linger = self.linger(&appearance);
+        if matches!(kind, SpeechKind::Info) {
+            if let Some(chip) = &self.chip {
+                chip.show_text(text);
+            }
+            return;
+        }
+        let long = matches!(kind, SpeechKind::Answer)
+            || text.chars().count() > 180
+            || text.contains('\n');
+        if long {
+            if let Some(chip) = &self.chip {
+                chip.hide();
+            }
+            if let Some(answer) = &self.answer {
+                answer.show_text(text, linger);
+            }
+        } else {
+            if let Some(answer) = &self.answer {
+                answer.hide();
+            }
+            if let Some(chip) = &self.chip {
+                chip.show_text_linger(text, linger);
+            }
+        }
+    }
+
+    fn apply_styles(&self, appearance: &AppearanceConfig) {
+        if let Some(chip) = &self.chip {
+            chip.set_style(overlay_style_from_config(
+                &appearance.overlays.chip,
+                default_chip_style(),
+            ));
+        }
+        if let Some(answer) = &self.answer {
+            answer.set_style(overlay_style_from_config(
+                &appearance.overlays.answer,
+                default_answer_style(),
+            ));
+        }
+        let confirm_style = overlay_style_from_config(
+            &appearance.overlays.confirm,
+            default_confirm_style(),
+        );
+        if let Some(bar) = &self.confirm_bar {
+            bar.set_style(confirm_style);
+        }
+        if let Some(panel) = &self.choice_panel {
+            panel.set_style(confirm_style);
+        }
+        if let Some(frame) = &self.control_frame {
+            frame.set_style(control_frame_style_from_config(
+                &appearance.overlays.control_frame,
+            ));
+            frame.set_opacity(appearance.control_frame_opacity);
+        }
+    }
+
+    fn hide_target(&self, target: PilotOverlayTarget) {
+        match target {
+            PilotOverlayTarget::Chip => {
+                if let Some(chip) = &self.chip {
+                    chip.hide();
+                }
+            }
+            PilotOverlayTarget::Answer => {
+                if let Some(answer) = &self.answer {
+                    answer.hide();
+                }
+            }
+            PilotOverlayTarget::Confirm => {
+                if let Some(bar) = &self.confirm_bar {
+                    bar.cancel();
+                }
+            }
+            PilotOverlayTarget::Listening => {}
+            PilotOverlayTarget::All => {
+                if let Some(chip) = &self.chip {
+                    chip.hide();
+                }
+                if let Some(answer) = &self.answer {
+                    answer.hide();
+                }
+                if let Some(bar) = &self.confirm_bar {
+                    bar.cancel();
+                }
+            }
+        }
+    }
+
+    fn show_target(&self, target: PilotOverlayTarget, appearance: &AppearanceConfig) {
+        let last = self.app.state::<AppState>().status().last_reply;
+        let text = last.trim();
+        if text.is_empty() {
+            return;
+        }
+        let linger = self.linger(appearance);
+        let long = text.chars().count() > 180 || text.contains('\n');
+        match target {
+            PilotOverlayTarget::Answer => {
+                if let Some(answer) = &self.answer {
+                    answer.show_text(text, linger);
+                }
+            }
+            PilotOverlayTarget::Chip => {
+                if let Some(chip) = &self.chip {
+                    chip.show_text_linger(text, linger);
+                }
+            }
+            PilotOverlayTarget::All => {
+                if long {
+                    if let Some(answer) = &self.answer {
+                        answer.show_text(text, linger);
+                    }
+                } else if let Some(chip) = &self.chip {
+                    chip.show_text_linger(text, linger);
+                }
+            }
+            PilotOverlayTarget::Listening | PilotOverlayTarget::Confirm => {}
+        }
+    }
+
+    fn apply(&self, command: &PilotCommand) -> Result<String, String> {
+        let PilotCommand::Overlay { target, action } = command else {
+            return Err("není overlay příkaz".to_string());
+        };
+        let state = self.app.state::<AppState>();
+        let mut config = state.config();
+        let defaults = pilot_settings::default_config();
+        let targets: Vec<PilotOverlayTarget> = if *target == PilotOverlayTarget::All {
+            vec![
+                PilotOverlayTarget::Answer,
+                PilotOverlayTarget::Chip,
+                PilotOverlayTarget::Listening,
+                PilotOverlayTarget::Confirm,
+            ]
+        } else {
+            vec![*target]
+        };
+        let mut style_changed = false;
+        for target in targets {
+            match action {
+                PilotOverlayAction::Hide => self.hide_target(target),
+                PilotOverlayAction::Show => self.show_target(target, &config.appearance),
+                PilotOverlayAction::Reset => {
+                    style_changed = true;
+                    match target {
+                        PilotOverlayTarget::Chip => {
+                            config.appearance.overlays.chip =
+                                defaults.appearance.overlays.chip.clone();
+                        }
+                        PilotOverlayTarget::Answer => {
+                            config.appearance.overlays.answer =
+                                defaults.appearance.overlays.answer.clone();
+                        }
+                        PilotOverlayTarget::Listening => {
+                            config.appearance.overlays.listening =
+                                defaults.appearance.overlays.listening.clone();
+                        }
+                        PilotOverlayTarget::Confirm => {
+                            config.appearance.overlays.confirm =
+                                defaults.appearance.overlays.confirm.clone();
+                        }
+                        PilotOverlayTarget::All => {}
+                    }
+                }
+                _ => {
+                    style_changed = true;
+                    let element = match target {
+                        PilotOverlayTarget::Chip => &mut config.appearance.overlays.chip,
+                        PilotOverlayTarget::Answer => &mut config.appearance.overlays.answer,
+                        PilotOverlayTarget::Listening => &mut config.appearance.overlays.listening,
+                        PilotOverlayTarget::Confirm => &mut config.appearance.overlays.confirm,
+                        PilotOverlayTarget::All => continue,
+                    };
+                    apply_overlay_element_action(element, action)?;
+                }
+            }
+        }
+        if style_changed {
+            config.validate();
+            if let Err(error) = config.save() {
+                state::append_audit(&format!("[overlay] style save failed: {error}"));
+            }
+            let stored = state.set_config(config);
+            self.apply_styles(&stored.appearance);
+            state::emit_overlay_layout(&self.app, &stored.appearance.overlays);
+            Ok(format!("Overlay {} upraven.", target.as_str()))
+        } else if matches!(action, PilotOverlayAction::Hide) {
+            Ok(format!("Overlay {} skryt.", target.as_str()))
+        } else {
+            Ok(format!("Overlay {} zobrazen.", target.as_str()))
+        }
+    }
+}
+
+fn speech_is_long_answer(text: &str, kind: SpeechKind) -> bool {
+    matches!(kind, SpeechKind::Answer) || text.chars().count() > 180 || text.contains('\n')
+}
+
+/// A short `done` summary after a long answer panel must not replace that
+/// answer with the small quick chip. Long done summaries still go to the panel.
+fn suppress_done_after_answer(text: &str, kind: SpeechKind, answer_shown: bool) -> bool {
+    matches!(kind, SpeechKind::Done) && answer_shown && !speech_is_long_answer(text, kind)
+}
+
+struct RuntimePresenter {
+    app: AppHandle,
+    overlays: OverlayController,
     tracer: Arc<crate::trace::DebugTracer>,
+    /// True once this task showed the long answer panel; a following short
+    /// `done` summary must not replace the structured answer with a quick chip.
+    answer_shown: bool,
 }
 
 impl Presenter for RuntimePresenter {
     fn speech(&mut self, text: &str, kind: SpeechKind) {
-        if let Some(chip) = &self.chip {
-            chip.show_text(text);
+        let long = speech_is_long_answer(text, kind);
+        if suppress_done_after_answer(text, kind, self.answer_shown) {
+            // Keep the long answer visible; still record the event in the trace.
+            self.tracer.event(
+                "speech",
+                serde_json::json!({ "text": text, "kind": "done", "suppressed": true }),
+            );
+            return;
         }
+        if long && !matches!(kind, SpeechKind::Info) {
+            self.answer_shown = true;
+        }
+        self.overlays.show_pilot_text(text, kind);
         let snapshot = {
             let state = self.app.state::<AppState>();
             state.set_reply(text)
@@ -459,6 +752,50 @@ impl Presenter for RuntimePresenter {
         self.tracer.event("state", serde_json::json!({ "state": state }));
     }
 
+    fn control_overlay(&mut self, command: &PilotCommand) -> Result<String, String> {
+        self.overlays.apply(command)
+    }
+
+    fn control_mcp(&mut self, command: &PilotCommand) -> Result<String, String> {
+        let PilotCommand::Mcp { action, id } = command else {
+            return Err("není MCP příkaz".to_string());
+        };
+        match action.as_str() {
+            "list" => {
+                let view = crate::mcp_registry::list_integrations_blocking(&self.app)?;
+                Ok(format!(
+                    "MCP integrace (id – název – cíl – stav):\n{}",
+                    crate::mcp_registry::catalog_summary(&view)
+                ))
+            }
+            "install" => {
+                let id = id.as_deref().ok_or_else(|| "chybí ID integrace".to_string())?;
+                let view = crate::mcp_registry::install_blocking(&self.app, id)?;
+                let status = view
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| {
+                        if let Some(error) = &entry.error {
+                            format!("{} ({error})", entry.status)
+                        } else {
+                            entry.status.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "zcela neznámý".to_string());
+                Ok(format!(
+                    "MCP integrace {id} nainstalována do OpenCode (stav: {status}). Její nástroje budou dostupné v dalších kolech."
+                ))
+            }
+            "remove" => {
+                let id = id.as_deref().ok_or_else(|| "chybí ID integrace".to_string())?;
+                crate::mcp_registry::remove_blocking(&self.app, id)?;
+                Ok(format!("MCP integrace {id} odebrána."))
+            }
+            other => Err(format!("neznámá MCP akce {other:?}")),
+        }
+    }
+
     fn trace(&mut self, category: &str, data: serde_json::Value) {
         self.tracer.event(category, data);
     }
@@ -510,6 +847,7 @@ impl Drop for TraceGuard {
 
 struct GuiConfirmer {
     bar: Option<Arc<ConfirmBar>>,
+    choice_panel: Option<Arc<ChoicePanel>>,
     control_frame: Option<Arc<ControlFrame>>,
     timeout: Duration,
 }
@@ -540,6 +878,28 @@ impl Confirmer for GuiConfirmer {
                 frame.show(ControlFrameState::Acting);
             }
             matches!(decision, ConfirmDecision::Allow)
+        })
+    }
+
+    fn ask_async<'a>(
+        &'a self,
+        question: &'a str,
+        options: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        let panel = self.choice_panel.clone();
+        let question = question.to_string();
+        let options = options.to_vec();
+        Box::pin(async move {
+            let panel = panel?;
+            let receiver = panel.ask(&question, &options).ok()?;
+            struct CancelGuard(Arc<ChoicePanel>);
+            impl Drop for CancelGuard {
+                fn drop(&mut self) {
+                    self.0.cancel_current();
+                }
+            }
+            let _guard = CancelGuard(panel);
+            receiver.await.ok()
         })
     }
 }
@@ -1191,10 +1551,13 @@ fn control_frame_style_from_config(style: &ControlFrameStyleConfig) -> ControlFr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_overlay_appearance(
     chip: &Option<Arc<Chip>>,
+    answer_panel: &Option<Arc<AnswerPanel>>,
     listening_overlay: &Option<ListeningOverlay>,
     confirm_bar: &Option<Arc<ConfirmBar>>,
+    choice_panel: &Option<Arc<ChoicePanel>>,
     control_frame: &Option<Arc<ControlFrame>>,
     appearance: &AppearanceConfig,
 ) {
@@ -1204,17 +1567,27 @@ fn apply_overlay_appearance(
             default_chip_style(),
         ));
     }
+    if let Some(answer) = answer_panel {
+        answer.set_style(overlay_style_from_config(
+            &appearance.overlays.answer,
+            default_answer_style(),
+        ));
+    }
     if let Some(overlay) = listening_overlay {
         overlay.set_style(overlay_style_from_config(
             &appearance.overlays.listening,
             default_listening_style(),
         ));
     }
+    let confirm_style = overlay_style_from_config(
+        &appearance.overlays.confirm,
+        default_confirm_style(),
+    );
     if let Some(bar) = confirm_bar {
-        bar.set_style(overlay_style_from_config(
-            &appearance.overlays.confirm,
-            default_confirm_style(),
-        ));
+        bar.set_style(confirm_style);
+    }
+    if let Some(panel) = choice_panel {
+        panel.set_style(confirm_style);
     }
     if let Some(frame) = control_frame {
         frame.set_style(control_frame_style_from_config(
@@ -1224,10 +1597,19 @@ fn apply_overlay_appearance(
     }
 }
 
-fn overlay_sample_texts(language: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+fn overlay_sample_texts(
+    language: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     if language.eq_ignore_ascii_case("cs") {
         (
             "Shrnu jsem včerejší faktury a uložil report do Dokumentů.",
+            "Včera přišlo 14 faktur v celkové výši 38 420 Kč. Tři z nich čekají na tvoje schválení, ostatní jsou zaplacené.\n\nReport jsem uložil do Dokumentů jako faktury-2026-12-18.pdf. Pokud chceš, můžu ti przygotovat přehled po jednotlivých dodavatelích nebo je rovnou odeslat účetní.",
             "Tohle je živý přepis řeči…",
             "Odeslat připravený e-mail klientovi?",
             "Pilot klikne na Odeslat ve vaší e-mailové aplikaci.",
@@ -1235,6 +1617,7 @@ fn overlay_sample_texts(language: &str) -> (&'static str, &'static str, &'static
     } else {
         (
             "I've summarised yesterday's invoices and saved the report to Documents.",
+            "Yesterday brought 14 invoices totalling 38,420 CZK. Three of them are waiting for your approval and the rest are paid.\n\nI saved the report to Documents as invoices-2026-12-18.pdf. If you like, I can prepare a summary by vendor or send it straight to your accountant.",
             "This is a live transcript preview…",
             "Send the prepared email to the client?",
             "Pilot will click Send in your mail app.",
@@ -1253,6 +1636,8 @@ async fn run_overlay_editor(
     control_frame: &Option<Arc<ControlFrame>>,
     confirm_bar: &Option<Arc<ConfirmBar>>,
     chip: &Option<Arc<Chip>>,
+    answer_panel: &Option<Arc<AnswerPanel>>,
+    choice_panel: &Option<Arc<ChoicePanel>>,
     drag_tx: &OverlayDragSender,
     drag_rx: &mut tokio::sync::mpsc::UnboundedReceiver<OverlayDrag>,
 ) {
@@ -1260,6 +1645,9 @@ async fn run_overlay_editor(
 
     if let Some(handle) = chip {
         handle.set_editor(Some(drag_tx.clone()));
+    }
+    if let Some(panel) = answer_panel {
+        panel.set_editor(Some(drag_tx.clone()));
     }
     if let Some(overlay) = listening_overlay {
         overlay.set_editor(Some(drag_tx.clone()));
@@ -1274,16 +1662,23 @@ async fn run_overlay_editor(
         .unwrap_or_else(|| config.appearance.clone());
     apply_overlay_appearance(
         chip,
+        answer_panel,
         listening_overlay,
         confirm_bar,
+        choice_panel,
         control_frame,
         &initial_appearance,
     );
     let mut last_applied = Some(initial_appearance);
 
     let mut sample_language = config.general.language.clone();
-    let (mut chip_text, mut partial_text, mut confirm_summary, mut confirm_detail) =
-        overlay_sample_texts(&sample_language);
+    let (
+        mut chip_text,
+        mut answer_text,
+        mut partial_text,
+        mut confirm_summary,
+        mut confirm_detail,
+    ) = overlay_sample_texts(&sample_language);
 
     if let Some(overlay) = listening_overlay {
         overlay.set_partial(partial_text);
@@ -1291,6 +1686,9 @@ async fn run_overlay_editor(
     }
     if let Some(handle) = chip {
         handle.show_preview(chip_text);
+    }
+    if let Some(panel) = answer_panel {
+        panel.show_preview(answer_text);
     }
     if let Some(bar) = confirm_bar {
         bar.show_preview(
@@ -1318,14 +1716,18 @@ async fn run_overlay_editor(
             sample_language = base_config.general.language.clone();
             let texts = overlay_sample_texts(&sample_language);
             chip_text = texts.0;
-            partial_text = texts.1;
-            confirm_summary = texts.2;
-            confirm_detail = texts.3;
+            answer_text = texts.1;
+            partial_text = texts.2;
+            confirm_summary = texts.3;
+            confirm_detail = texts.4;
             if let Some(overlay) = listening_overlay {
                 overlay.set_partial(partial_text);
             }
             if let Some(handle) = chip {
                 handle.show_preview(chip_text);
+            }
+            if let Some(panel) = answer_panel {
+                panel.show_preview(answer_text);
             }
             if let Some(bar) = confirm_bar {
                 bar.show_preview(
@@ -1344,6 +1746,7 @@ async fn run_overlay_editor(
         while let Ok(drag) = drag_rx.try_recv() {
             let style = match drag.target {
                 OverlayTarget::Chip => Some(&mut effective.overlays.chip),
+                OverlayTarget::Answer => Some(&mut effective.overlays.answer),
                 OverlayTarget::Listening => Some(&mut effective.overlays.listening),
                 OverlayTarget::Confirm => Some(&mut effective.overlays.confirm),
             };
@@ -1397,8 +1800,10 @@ async fn run_overlay_editor(
         if last_applied.as_ref() != Some(&effective) {
             apply_overlay_appearance(
                 chip,
+                answer_panel,
                 listening_overlay,
                 confirm_bar,
+                choice_panel,
                 control_frame,
                 &effective,
             );
@@ -1414,6 +1819,10 @@ async fn run_overlay_editor(
     if let Some(handle) = chip {
         handle.set_editor(None);
         handle.hide();
+    }
+    if let Some(panel) = answer_panel {
+        panel.set_editor(None);
+        panel.hide();
     }
     if let Some(overlay) = listening_overlay {
         overlay.set_editor(None);
@@ -1731,7 +2140,7 @@ async fn run_scheduled_automation(
     overlay_actions: &mut Option<tokio::sync::mpsc::UnboundedReceiver<ListeningAction>>,
     control_frame: &Option<Arc<ControlFrame>>,
     confirm_bar: &Option<Arc<ConfirmBar>>,
-    chip: &Option<Arc<Chip>>,
+    overlays: &OverlayController,
     stop_watcher: &Option<StopWatcher>,
     automation: &pilot_brain::automations::Automation,
 ) -> AutomationRunOutcome {
@@ -1775,11 +2184,13 @@ async fn run_scheduled_automation(
     };
     let mut presenter = RuntimePresenter {
         app: app.clone(),
-        chip: chip.clone(),
+        overlays: overlays.clone(),
         tracer: app.state::<AppState>().tracer(),
+        answer_shown: false,
     };
     let confirmer = GuiConfirmer {
         bar: confirm_bar.clone(),
+        choice_panel: overlays.choice_panel.clone(),
         control_frame: control_frame.clone(),
         timeout: Duration::from_secs(config.brain.confirm_timeout_secs.clamp(5, 300)),
     };
@@ -1973,10 +2384,99 @@ fn record_automation_result(app: &AppHandle, id: u32, status: &str, summary: &st
     let _ = app;
 }
 
+/// Execute early instant commands triggered from a partial transcript. Only
+/// conservative `open` and `overlay` lines are emitted by
+/// `early_instant_commands`; everything else still awaits the final text.
+fn execute_early_lines(
+    app: &AppHandle,
+    config: &PilotConfig,
+    overlays: &OverlayController,
+    lines: &[String],
+) {
+    let active_mode = if config.autonomy.level == 0 {
+        Mode::DryRun
+    } else {
+        Mode::Drive
+    };
+    let mut executor = match WindowsExecutor::new(active_mode, None) {
+        Ok(executor) => Some(executor),
+        Err(error) => {
+            state::append_audit(&format!("[early] executor unavailable: {error}"));
+            None
+        }
+    };
+    for line in lines {
+        let parsed = match pilot_lines::parse_line(line) {
+            Ok(command) => command,
+            Err(error) => {
+                state::append_audit(&format!("[early] bad command {line}: {error}"));
+                continue;
+            }
+        };
+        match &parsed {
+            PilotCommand::Overlay { .. } => match overlays.apply(&parsed) {
+                Ok(outcome) => state::append_audit(&format!("[early] {line} -> {outcome}")),
+                Err(error) => state::append_audit(&format!("[early] {line} failed: {error}")),
+            },
+            PilotCommand::Open { .. } => {
+                if let Some(executor) = executor.as_mut() {
+                    match executor.execute(&parsed, line) {
+                        Ok(outcome) => {
+                            state::append_audit(&format!("[early] {line} -> {outcome}"));
+                        }
+                        Err(error) => {
+                            state::append_audit(&format!("[early] {line} failed: {error}"));
+                        }
+                    }
+                }
+            }
+            _ => {
+                state::append_audit(&format!("[early] ignoring non-open command {line}"));
+            }
+        }
+    }
+    if let Some(executor) = executor.as_mut() {
+        executor.release_all();
+    }
+    let _ = app;
+}
+
+fn maybe_early_instant(
+    app: &AppHandle,
+    config: &PilotConfig,
+    overlays: &OverlayController,
+    partial: &str,
+    already: &mut Vec<String>,
+) {
+    let Some(lines) = pilot_core::instant::early_instant_commands(partial) else {
+        return;
+    };
+    let fresh: Vec<String> = lines
+        .into_iter()
+        .filter(|line| !already.contains(line))
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+    for line in &fresh {
+        already.push(line.clone());
+    }
+    app.state::<AppState>().tracer().event(
+        "early_instant",
+        serde_json::json!({
+            "partial": partial,
+            "lines": &fresh,
+        }),
+    );
+    execute_early_lines(app, config, overlays, &fresh);
+}
+
 async fn voice_loop(app: AppHandle) {
     pilot_windows::ensure_dpi_awareness();
     let listening_overlay = ListeningOverlay::spawn().ok();
     let task_panel = TaskPanel::spawn().ok();
+    let answer_panel = AnswerPanel::spawn().ok().map(Arc::new);
+    let choice_panel = ChoicePanel::spawn().ok().map(Arc::new);
     let mut overlay_actions = listening_overlay
         .as_ref()
         .and_then(|overlay| overlay.take_action_receiver());
@@ -1990,6 +2490,14 @@ async fn voice_loop(app: AppHandle) {
     let control_frame = ControlFrame::spawn().ok().map(Arc::new);
     let confirm_bar = ConfirmBar::spawn().ok().map(Arc::new);
     let chip = Chip::spawn().ok().map(Arc::new);
+    let overlays = OverlayController {
+        app: app.clone(),
+        chip: chip.clone(),
+        answer: answer_panel.clone(),
+        confirm_bar: confirm_bar.clone(),
+        choice_panel: choice_panel.clone(),
+        control_frame: control_frame.clone(),
+    };
     let stop_watcher = StopWatcher::start().ok();
     if let Some(overlay) = &listening_overlay {
         overlay.set_muted(app.state::<AppState>().is_muted());
@@ -2011,6 +2519,7 @@ async fn voice_loop(app: AppHandle) {
         tokio::sync::mpsc::unbounded_channel::<OverlayDrag>();
     let mut last_overlay_appearance: Option<AppearanceConfig> = None;
     let mut next_automation_check = Instant::now();
+    let mut last_mcp_sync = Instant::now() - Duration::from_secs(60);
 
     // Arm the voice loop on startup only after consent was given (both
     // hands-free and push-to-talk; PTT waits for its hotkey in the active branch).
@@ -2050,8 +2559,10 @@ async fn voice_loop(app: AppHandle) {
         if last_overlay_appearance.as_ref() != Some(&config.appearance) {
             apply_overlay_appearance(
                 &chip,
+                &answer_panel,
                 &listening_overlay,
                 &confirm_bar,
+                &choice_panel,
                 &control_frame,
                 &config.appearance,
             );
@@ -2176,6 +2687,14 @@ async fn voice_loop(app: AppHandle) {
             // --- Authenticated HTTP MCP server (enabled + token saved) --------
             ensure_mcp_runtime(&app, &config, &brain_handle.url(), &mut mcp_runtime);
 
+            // --- Re-register one-click app-integration MCP servers ------------
+            if !config.mcp.installed.is_empty()
+                && last_mcp_sync.elapsed() >= Duration::from_secs(15)
+            {
+                last_mcp_sync = Instant::now();
+                crate::mcp_registry::sync_installed(&app, &config).await;
+            }
+
             // --- Scheduled / recurring automations ----------------------------
             // Stop switches Pilot fully off, so due automations wait until the
             // user restarts it from the tray.
@@ -2198,7 +2717,7 @@ async fn voice_loop(app: AppHandle) {
                         &mut overlay_actions,
                         &control_frame,
                         &confirm_bar,
-                        &chip,
+                        &overlays,
                         &stop_watcher,
                         &automation,
                     )
@@ -2251,6 +2770,12 @@ async fn voice_loop(app: AppHandle) {
             if let Some(handle) = &chip {
                 handle.hide();
             }
+            if let Some(panel) = &answer_panel {
+                panel.hide();
+            }
+            if let Some(panel) = &choice_panel {
+                panel.cancel_current();
+            }
             hide_task_panel(&task_panel);
             run_overlay_editor(
                 &app,
@@ -2259,6 +2784,8 @@ async fn voice_loop(app: AppHandle) {
                 &control_frame,
                 &confirm_bar,
                 &chip,
+                &answer_panel,
+                &choice_panel,
                 &overlay_drag_tx,
                 &mut overlay_drag_rx,
             )
@@ -2628,6 +3155,9 @@ async fn voice_loop(app: AppHandle) {
         > = None;
         let mut manual_stop = false;
         let mut paused_via_overlay = false;
+        // Early instant commands already executed from partial transcripts of
+        // this utterance (deduplicated so growing partials don't repeat them).
+        let mut early_executed: Vec<String> = Vec::new();
         // True live Deepgram session for cloud-stream: audio is streamed
         // while the user speaks and partial transcripts come back live.
         let mut live_stream: Option<DeepgramLive> = None;
@@ -2660,6 +3190,13 @@ async fn voice_loop(app: AppHandle) {
                             let _ = app.emit(
                                 state::EVENT_TRANSCRIPT,
                                 serde_json::json!({ "text": text, "final": false }),
+                            );
+                            maybe_early_instant(
+                                &app,
+                                &config,
+                                &overlays,
+                                &text,
+                                &mut early_executed,
                             );
                         }
                     }
@@ -2782,6 +3319,13 @@ async fn voice_loop(app: AppHandle) {
                                 let _ = app.emit(
                                     state::EVENT_TRANSCRIPT,
                                     serde_json::json!({ "text": text, "final": false }),
+                                );
+                                maybe_early_instant(
+                                    &app,
+                                    &config,
+                                    &overlays,
+                                    &text,
+                                    &mut early_executed,
                                 );
                             }
                         }
@@ -3088,11 +3632,13 @@ async fn voice_loop(app: AppHandle) {
         };
         let mut presenter = RuntimePresenter {
             app: app.clone(),
-            chip: chip.clone(),
+            overlays: overlays.clone(),
             tracer: app.state::<AppState>().tracer(),
+            answer_shown: false,
         };
         let confirmer = GuiConfirmer {
             bar: confirm_bar.clone(),
+            choice_panel: choice_panel.clone(),
             control_frame: control_frame.clone(),
             timeout: Duration::from_secs(config.brain.confirm_timeout_secs.clamp(5, 300)),
         };
@@ -3164,18 +3710,38 @@ async fn voice_loop(app: AppHandle) {
                                     );
                                 }
                                 FollowUpEvent::Final(text) => {
-                                    if let Some(overlay) = &listening_overlay {
-                                        overlay.set_partial(&text);
+                                    if let Some(panel) =
+                                        choice_panel.as_ref().filter(|panel| panel.is_active())
+                                    {
+                                        // A structured question is waiting: the
+                                        // dictated answer resolves the card instead
+                                        // of becoming a generic follow-up.
+                                        if let Some(overlay) = &listening_overlay {
+                                            overlay.set_partial("");
+                                        }
+                                        let _ = app.emit(
+                                            state::EVENT_TRANSCRIPT,
+                                            serde_json::json!({ "text": text, "final": true, "answer": true }),
+                                        );
+                                        app.state::<AppState>().tracer().event(
+                                            "user_answer",
+                                            serde_json::json!({ "text": text }),
+                                        );
+                                        panel.submit_answer(&text);
+                                    } else {
+                                        if let Some(overlay) = &listening_overlay {
+                                            overlay.set_partial(&text);
+                                        }
+                                        let _ = app.emit(
+                                            state::EVENT_TRANSCRIPT,
+                                            serde_json::json!({ "text": text, "final": true, "followup": true }),
+                                        );
+                                        app.state::<AppState>().tracer().event(
+                                            "user_followup",
+                                            serde_json::json!({ "text": text }),
+                                        );
+                                        let _ = followup_tx.send(text);
                                     }
-                                    let _ = app.emit(
-                                        state::EVENT_TRANSCRIPT,
-                                        serde_json::json!({ "text": text, "final": true, "followup": true }),
-                                    );
-                                    app.state::<AppState>().tracer().event(
-                                        "user_followup",
-                                        serde_json::json!({ "text": text }),
-                                    );
-                                    let _ = followup_tx.send(text);
                                 }
                                 FollowUpEvent::Error(message) => {
                                     app.state::<AppState>().tracer().event(
@@ -3342,6 +3908,30 @@ mod tests {
     }
 
     #[test]
+    fn done_summary_does_not_replace_long_answer_panel() {
+        assert!(speech_is_long_answer(
+            "Odstavec jedna.\n\nOdstavec dva.",
+            SpeechKind::Say
+        ));
+        assert!(speech_is_long_answer("x", SpeechKind::Answer));
+        assert!(suppress_done_after_answer(
+            "Vysvětleno.",
+            SpeechKind::Done,
+            true
+        ));
+        assert!(!suppress_done_after_answer(
+            "Vysvětleno.",
+            SpeechKind::Done,
+            false
+        ));
+        assert!(!suppress_done_after_answer(
+            "Dlouhé shrnutí.\n\nDruhý odstavec.",
+            SpeechKind::Done,
+            true
+        ));
+    }
+
+    #[test]
     fn resume_prompt_keeps_original_task_and_rechecks_screen() {
         let prompt = resume_prompt("Objednej jízdenku do Brna");
         assert!(prompt.contains("Objednej jízdenku do Brna"));
@@ -3353,12 +3943,14 @@ mod tests {
     fn overlay_sample_texts_switch_with_language() {
         let cs = overlay_sample_texts("cs");
         assert!(cs.0.contains("faktury"));
-        assert!(cs.1.contains("přepis"));
-        assert!(cs.2.contains("e-mail"));
+        assert!(cs.1.contains("faktury") && cs.1.contains("\n\n"));
+        assert!(cs.2.contains("přepis"));
+        assert!(cs.3.contains("e-mail"));
         let en = overlay_sample_texts("en");
         assert!(en.0.contains("invoices"));
-        assert!(en.1.contains("transcript"));
-        assert!(en.2.contains("email"));
+        assert!(en.1.contains("invoices") && en.1.contains("\n\n"));
+        assert!(en.2.contains("transcript"));
+        assert!(en.3.contains("email"));
         // Unknown language falls back to English samples.
         assert_eq!(overlay_sample_texts("de"), en);
     }

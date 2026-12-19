@@ -20,8 +20,10 @@ import {
   type ThemePreference,
 } from "../lib/types";
 import { cn } from "../lib/cn";
+import { NumberInput } from "../components/number-input";
 import {
   Button,
+  Field,
   Notice,
   SelectedMark,
   SettingsCard,
@@ -36,13 +38,14 @@ const THEME_ICONS: Record<ThemePreference, LucideIcon> = {
   system: Monitor,
 };
 
-type EditorTab = "chip" | "listening" | "confirm" | "frame";
+type EditorTab = "chip" | "answer" | "listening" | "confirm" | "frame";
 type OverlayElementKey = Exclude<EditorTab, "frame">;
 
-const EDITOR_TABS: EditorTab[] = ["chip", "listening", "confirm", "frame"];
+const EDITOR_TABS: EditorTab[] = ["chip", "answer", "listening", "confirm", "frame"];
 
 const TAB_LABELS: Record<EditorTab, TranslationKey> = {
   chip: "appearance.editor.tabs.chip",
+  answer: "appearance.editor.tabs.answer",
   listening: "appearance.editor.tabs.listening",
   confirm: "appearance.editor.tabs.confirm",
   frame: "appearance.editor.tabs.frame",
@@ -50,6 +53,7 @@ const TAB_LABELS: Record<EditorTab, TranslationKey> = {
 
 const RESET_LABELS: Record<OverlayElementKey, TranslationKey> = {
   chip: "appearance.editor.resetChip",
+  answer: "appearance.editor.resetAnswer",
   listening: "appearance.editor.resetListening",
   confirm: "appearance.editor.resetConfirm",
 };
@@ -634,6 +638,29 @@ export function AppearancePage({ config, update }: PageProps) {
               })
             }
           />
+          <div className="pt-3.5">
+            <Field
+              label={t("appearance.linger.label")}
+              hint={t("appearance.linger.hint")}
+              htmlFor="appearance-response-linger"
+            >
+              <div className="flex items-center gap-2">
+                <NumberInput
+                  id="appearance-response-linger"
+                  value={appearance.response_linger_secs}
+                  min={0}
+                  max={3600}
+                  step={5}
+                  onCommit={(value) =>
+                    update((draft) => {
+                      draft.appearance.response_linger_secs = value;
+                    })
+                  }
+                />
+                <span className="text-[13px] text-muted">s</span>
+              </div>
+            </Field>
+          </div>
           <div className="flex flex-col gap-3 pt-3.5 sm:flex-row sm:items-center sm:justify-between">
             <p className="max-w-[58ch] text-[13px] leading-relaxed text-muted">
               {t("appearance.overlays.hint")}

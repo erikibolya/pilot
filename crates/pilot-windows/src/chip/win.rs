@@ -95,9 +95,20 @@ const BORDER_COLOR: [u8; 3] = [70, 78, 96];
 const TEXT_COLOR: [u8; 3] = [246, 247, 250];
 const ACCENT_COLOR: [u8; 3] = [255, 176, 32];
 
+/// Auto-hide timing for a normal chip show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowTiming {
+    /// Legacy duration derived from text length (`chip_duration_ms`).
+    Auto,
+    /// Sticky until replaced/hidden.
+    Sticky,
+    /// Hide after this many milliseconds.
+    After(u64),
+}
+
 /// Commands from the public handle to the UI thread.
 enum ChipMsg {
-    Show(String),
+    Show { text: String, timing: ShowTiming },
     ShowPreview(String),
     Hide,
     SetPosition(ChipPosition),
@@ -197,7 +208,27 @@ impl Chip {
     ///
     /// Empty or whitespace-only text hides the chip.
     pub fn show_text(&self, text: &str) {
-        if self.tx.send(ChipMsg::Show(text.to_string())) {
+        if self.tx.send(ChipMsg::Show {
+            text: text.to_string(),
+            timing: ShowTiming::Auto,
+        }) {
+            self.wake();
+        }
+    }
+
+    /// Show `text` with a configurable linger policy: `None` keeps the chip
+    /// visible until replaced/hidden (sticky), `Some(d)` auto-hides after `d`.
+    pub fn show_text_linger(&self, text: &str, linger: Option<Duration>) {
+        let timing = match linger {
+            None => ShowTiming::Sticky,
+            Some(duration) => {
+                ShowTiming::After(duration.as_millis().min(u32::MAX as u128) as u64)
+            }
+        };
+        if self.tx.send(ChipMsg::Show {
+            text: text.to_string(),
+            timing,
+        }) {
             self.wake();
         }
     }
@@ -520,12 +551,17 @@ unsafe fn process_messages(state: &mut UiState) {
                 state.preview = false;
                 state.begin_fade_out();
             }
-            ChipMsg::Show(text) => {
+            ChipMsg::Show { text, timing } => {
                 state.preview = false;
                 if text.trim().is_empty() {
                     state.begin_fade_out();
                 } else {
-                    state.show_text_now(&text, false);
+                    let hide_after = match timing {
+                        ShowTiming::Auto => Some(chip_duration_ms(&text)),
+                        ShowTiming::Sticky => None,
+                        ShowTiming::After(ms) => Some(ms.min(u32::MAX as u64) as u32),
+                    };
+                    state.show_text_now(&text, false, hide_after);
                 }
             }
             ChipMsg::ShowPreview(text) => {
@@ -533,7 +569,7 @@ unsafe fn process_messages(state: &mut UiState) {
                     state.preview = false;
                     state.begin_fade_out();
                 } else {
-                    state.show_text_now(&text, true);
+                    state.show_text_now(&text, true, None);
                 }
             }
             ChipMsg::SetPosition(position) => {
@@ -633,7 +669,7 @@ unsafe fn build_visual_styled(
 
 impl UiState {
     // SAFETY: `self.hwnd` is a live window owned by the current thread.
-    unsafe fn show_text_now(&mut self, text: &str, preview: bool) {
+    unsafe fn show_text_now(&mut self, text: &str, preview: bool, hide_after_ms: Option<u32>) {
         let (visual, mask) = build_visual_styled(text, self.style);
         let recreate = match self.canvas.as_ref() {
             Some(canvas) => {
@@ -656,7 +692,9 @@ impl UiState {
         // and never arm the auto-hide timer.
         KillTimer(self.hwnd, TIMER_ID);
         if !preview {
-            SetTimer(self.hwnd, TIMER_ID, chip_duration_ms(&self.text), None);
+            if let Some(ms) = hide_after_ms.filter(|ms| *ms > 0) {
+                SetTimer(self.hwnd, TIMER_ID, ms, None);
+            }
         }
 
         if !self.visible {

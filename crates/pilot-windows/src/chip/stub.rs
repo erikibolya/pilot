@@ -19,6 +19,9 @@ impl Chip {
     /// Show `text` in the chip. Non-blocking; auto-hides after a moment.
     pub fn show_text(&self, _text: &str) {}
 
+    /// Show `text` with a sticky (`None`) or timed linger policy.
+    pub fn show_text_linger(&self, _text: &str, _linger: Option<std::time::Duration>) {}
+
     /// Hide the chip right away.
     pub fn hide(&self) {}
 

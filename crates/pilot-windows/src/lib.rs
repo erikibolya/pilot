@@ -30,7 +30,9 @@ mod display;
 mod foreground;
 mod helpers;
 
+mod answer;
 mod chip;
+mod choice;
 mod confirm;
 mod control_frame;
 mod executor;
@@ -42,7 +44,9 @@ mod render;
 mod stop;
 mod task_panel;
 
+pub use answer::AnswerPanel;
 pub use chip::{show_chip_blocking, Chip, ChipPosition};
+pub use choice::ChoicePanel;
 pub use confirm::{ConfirmBar, ConfirmDecision};
 pub use control_frame::{ControlFrame, ControlFrameState};
 pub use display::ensure_dpi_awareness;
@@ -50,7 +54,7 @@ pub use executor::WindowsExecutor;
 pub use foreground::foreground_app_name;
 pub use listening::{ListeningAction, ListeningOverlay};
 pub use overlay::{
-    default_chip_style, default_confirm_style, default_listening_style,
+    default_answer_style, default_chip_style, default_confirm_style, default_listening_style,
     sanitize_control_frame_style, sanitize_overlay_style, ControlFrameStyle, OverlayDrag,
     OverlayDragSender, OverlayStyle, OverlayTarget,
 };
@@ -73,6 +77,8 @@ const _: fn() = || {
     assert_send::<WindowsExecutor>();
     assert_send_sync::<StopWatcher>();
     assert_send_sync::<ListeningOverlay>();
+    assert_send_sync::<AnswerPanel>();
+    assert_send_sync::<ChoicePanel>();
     assert_send_sync::<ControlFrame>();
     assert_send_sync::<ConfirmBar>();
     assert_send_sync::<TaskPanel>();

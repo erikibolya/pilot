@@ -60,6 +60,59 @@ pub enum AutomationSchedule {
     Once { at: String },
 }
 
+/// Which on-screen overlay an `overlay` command controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayTargetName {
+    All,
+    Chip,
+    Answer,
+    Listening,
+    Confirm,
+}
+
+impl OverlayTargetName {
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "all" | "vse" | "vše" => Some(Self::All),
+            "chip" => Some(Self::Chip),
+            "answer" | "long" | "panel" | "odpoved" | "odpověď" => Some(Self::Answer),
+            "listening" | "pill" | "poslouchani" | "poslouchání" => Some(Self::Listening),
+            "confirm" | "confirmation" | "choice" | "question" => Some(Self::Confirm),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Chip => "chip",
+            Self::Answer => "answer",
+            Self::Listening => "listening",
+            Self::Confirm => "confirm",
+        }
+    }
+}
+
+/// Live appearance change for one or more overlays.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayAction {
+    /// Set the absolute scale multiplier (`0.6..=1.6` after sanitising).
+    Scale(f32),
+    /// Multiply the current scale by this factor.
+    ScaleBy(f32),
+    /// Set the normalised anchor centre (`x`, `y` in `0..=1`).
+    Move(f32, f32),
+    /// Shift the normalised anchor by `(dx, dy)`.
+    Nudge(f32, f32),
+    /// Set/clear the accent colour (`#rrggbb` or `default`).
+    Color(String),
+    /// Set the rendered opacity (`0.35..=1.0` after sanitising).
+    Opacity(f32),
+    Show,
+    Hide,
+    Reset,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointTarget {
     /// Guide marker on an accessibility element.
@@ -70,7 +123,7 @@ pub enum PointTarget {
     PointerLane(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Move {
         x: i32,
@@ -137,6 +190,26 @@ pub enum Command {
     },
     Say {
         text: String,
+    },
+    /// Longer structured answer for the large rectangular answer panel.
+    Answer {
+        text: String,
+    },
+    /// Ask the user a structured question with 2..=6 options (A, B, C, …);
+    /// the user can click an option or dictate a custom answer.
+    Ask {
+        question: String,
+        options: Vec<String>,
+    },
+    /// Change an overlay's position, size, colour, opacity or visibility live.
+    Overlay {
+        target: OverlayTargetName,
+        action: OverlayAction,
+    },
+    /// Manage one-click app-integration MCP servers (install/remove/list).
+    Mcp {
+        action: String,
+        id: Option<String>,
     },
     Done {
         summary: String,
@@ -237,9 +310,14 @@ impl Command {
             | Command::Arrow { .. }
             | Command::Highlight { .. }
             | Command::Clear => CommandKind::Ink,
-            Command::Say { .. } | Command::Done { .. } => CommandKind::Speech,
+            Command::Say { .. } | Command::Answer { .. } | Command::Done { .. } => {
+                CommandKind::Speech
+            }
             Command::Wait { .. }
             | Command::Inspect { .. }
+            | Command::Ask { .. }
+            | Command::Overlay { .. }
+            | Command::Mcp { .. }
             | Command::TaskAdd { .. }
             | Command::TaskActivate { .. }
             | Command::TaskDone { .. }
@@ -472,6 +550,125 @@ pub fn parse_line(line: &str) -> Result<Command, LineError> {
             let text = p.quoted()?;
             p.finish()?;
             Ok(Command::Say { text })
+        }
+        "answer" | "reply" => {
+            let text = p.quoted()?;
+            p.finish()?;
+            if text.trim().is_empty() {
+                return Err(LineError::Invalid("answer potřebuje text".into()));
+            }
+            Ok(Command::Answer { text })
+        }
+        "ask" => {
+            let question = p.quoted()?;
+            if question.trim().is_empty() {
+                return Err(LineError::Invalid("ask potřebuje otázku".into()));
+            }
+            let mut options = Vec::new();
+            while !p.at_end() {
+                if options.len() == 6 {
+                    return Err(LineError::Invalid(
+                        "ask bere nejvýš 6 možností (A–F)".into(),
+                    ));
+                }
+                let option = p.quoted()?;
+                if option.trim().is_empty() {
+                    return Err(LineError::Invalid("ask nemůže mít prázdnou možnost".into()));
+                }
+                options.push(option.trim().to_string());
+            }
+            p.finish()?;
+            if options.len() < 2 {
+                return Err(LineError::Invalid(
+                    "ask potřebuje aspoň 2 možnosti (např. ask \"Otázka?\" \"Ano\" \"Ne\")".into(),
+                ));
+            }
+            Ok(Command::Ask { question, options })
+        }
+        "overlay" => {
+            let target_word = p.word("overlay cíl (all|chip|answer|listening|confirm)")?;
+            let target = OverlayTargetName::parse(target_word)
+                .ok_or_else(|| LineError::Invalid(format!("neznámý overlay cíl {target_word:?}")))?;
+            let action_word = p
+                .word("overlay akce (scale|scaleby|move|nudge|color|opacity|show|hide|reset)")?
+                .to_ascii_lowercase();
+            let action = match action_word.as_str() {
+                "scale" => {
+                    let factor = p.float("scale")?;
+                    if !(0.05..=10.0).contains(&factor) {
+                        return Err(LineError::Invalid("overlay scale mimo rozsah".into()));
+                    }
+                    OverlayAction::Scale(factor)
+                }
+                "scaleby" | "zoom" => {
+                    let factor = p.float("scaleby")?;
+                    if !(0.1..=10.0).contains(&factor) {
+                        return Err(LineError::Invalid("overlay scaleby mimo rozsah".into()));
+                    }
+                    OverlayAction::ScaleBy(factor)
+                }
+                "move" => {
+                    let x = p.float("x")?;
+                    let y = p.float("y")?;
+                    OverlayAction::Move(x, y)
+                }
+                "nudge" => {
+                    let dx = p.float("dx")?;
+                    let dy = p.float("dy")?;
+                    OverlayAction::Nudge(dx, dy)
+                }
+                "color" | "colour" => {
+                    let color = p.word("barva (#rrggbb|default)")?.to_string();
+                    OverlayAction::Color(color)
+                }
+                "opacity" => {
+                    let value = p.float("opacity")?;
+                    if !(0.0..=1.0).contains(&value) {
+                        return Err(LineError::Invalid("overlay opacity mimo 0..=1".into()));
+                    }
+                    OverlayAction::Opacity(value)
+                }
+                "show" => OverlayAction::Show,
+                "hide" => OverlayAction::Hide,
+                "reset" => OverlayAction::Reset,
+                other => {
+                    return Err(LineError::Invalid(format!("overlay akce {other:?}")));
+                }
+            };
+            p.finish()?;
+            Ok(Command::Overlay { target, action })
+        }
+        "mcp" => {
+            let action = p.word("install|remove|list")?.to_ascii_lowercase();
+            match action.as_str() {
+                "list" => {
+                    p.finish()?;
+                    Ok(Command::Mcp {
+                        action,
+                        id: None,
+                    })
+                }
+                "install" | "remove" => {
+                    let raw = p.word("ID integrace")?;
+                    p.finish()?;
+                    let id = raw.trim().to_ascii_lowercase();
+                    if id.is_empty()
+                        || id.len() > 48
+                        || !id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        return Err(LineError::Invalid(format!(
+                            "neplatné ID MCP integrace {raw:?}"
+                        )));
+                    }
+                    Ok(Command::Mcp {
+                        action,
+                        id: Some(id),
+                    })
+                }
+                other => Err(LineError::Invalid(format!("mcp {other}"))),
+            }
         }
         "done" => {
             let summary = p.quoted()?;
@@ -767,6 +964,17 @@ impl<'a> Parser<'a> {
             .map_err(|_| LineError::ExpectedNumber(word.to_string()))
     }
 
+    fn float(&mut self, what: &'static str) -> Result<f32, LineError> {
+        let word = self.word(what)?;
+        let value = word
+            .parse::<f32>()
+            .map_err(|_| LineError::ExpectedNumber(word.to_string()))?;
+        if !value.is_finite() {
+            return Err(LineError::ExpectedNumber(word.to_string()));
+        }
+        Ok(value)
+    }
+
     fn quoted(&mut self) -> Result<String, LineError> {
         self.skip_ws();
         if self.s.as_bytes().get(self.pos) != Some(&b'"') {
@@ -854,6 +1062,32 @@ impl fmt::Display for Command {
             Command::Inspect { x, y, w, h } => write!(f, "inspect {x} {y} {w} {h}"),
             Command::Open { target } => write!(f, "open \"{}\"", escape(target)),
             Command::Say { text } => write!(f, "say \"{}\"", escape(text)),
+            Command::Answer { text } => write!(f, "answer \"{}\"", escape(text)),
+            Command::Ask { question, options } => {
+                write!(f, "ask \"{}\"", escape(question))?;
+                for option in options {
+                    write!(f, " \"{}\"", escape(option))?;
+                }
+                Ok(())
+            }
+            Command::Overlay { target, action } => {
+                write!(f, "overlay {}", target.as_str())?;
+                match action {
+                    OverlayAction::Scale(factor) => write!(f, " scale {factor}"),
+                    OverlayAction::ScaleBy(factor) => write!(f, " scaleby {factor}"),
+                    OverlayAction::Move(x, y) => write!(f, " move {x} {y}"),
+                    OverlayAction::Nudge(dx, dy) => write!(f, " nudge {dx} {dy}"),
+                    OverlayAction::Color(color) => write!(f, " color {color}"),
+                    OverlayAction::Opacity(opacity) => write!(f, " opacity {opacity}"),
+                    OverlayAction::Show => write!(f, " show"),
+                    OverlayAction::Hide => write!(f, " hide"),
+                    OverlayAction::Reset => write!(f, " reset"),
+                }
+            }
+            Command::Mcp { action, id } => match id {
+                Some(id) => write!(f, "mcp {action} {id}"),
+                None => write!(f, "mcp {action}"),
+            },
             Command::Done { summary } => write!(f, "done \"{}\"", escape(summary)),
             Command::TaskAdd { text } => write!(f, "task add \"{}\"", escape(text)),
             Command::TaskActivate { id } => write!(f, "task activate {id}"),
@@ -998,6 +1232,99 @@ mod tests {
                 dx: 0,
                 dy: -5
             }
+        );
+    }
+
+    #[test]
+    fn answer_ask_and_overlay_commands_parse_and_display() {
+        assert_eq!(
+            line("answer \"První věta.\\n\\nDruhý odstavec.\""),
+            Command::Answer {
+                text: "První věta.\n\nDruhý odstavec.".into()
+            }
+        );
+        assert_eq!(
+            line("ask \"Kam to mám uložit?\" \"Dokumenty\" \"Plocha\" \"Jinam\""),
+            Command::Ask {
+                question: "Kam to mám uložit?".into(),
+                options: vec!["Dokumenty".into(), "Plocha".into(), "Jinam".into()]
+            }
+        );
+        assert_eq!(
+            line("overlay answer scale 1.2"),
+            Command::Overlay {
+                target: OverlayTargetName::Answer,
+                action: OverlayAction::Scale(1.2)
+            }
+        );
+        assert_eq!(
+            line("overlay chip move 0.25 0.4"),
+            Command::Overlay {
+                target: OverlayTargetName::Chip,
+                action: OverlayAction::Move(0.25, 0.4)
+            }
+        );
+        assert_eq!(
+            line("overlay answer color #ff8800"),
+            Command::Overlay {
+                target: OverlayTargetName::Answer,
+                action: OverlayAction::Color("#ff8800".into())
+            }
+        );
+        assert_eq!(
+            line("overlay listening hide"),
+            Command::Overlay {
+                target: OverlayTargetName::Listening,
+                action: OverlayAction::Hide
+            }
+        );
+        assert_eq!(
+            line("overlay all reset").to_string(),
+            "overlay all reset"
+        );
+        assert_eq!(
+            line("mcp install blender"),
+            Command::Mcp {
+                action: "install".into(),
+                id: Some("blender".into())
+            }
+        );
+        assert_eq!(
+            line("mcp list").to_string(),
+            "mcp list"
+        );
+        assert!(parse_line("mcp install Bad/Id").is_err());
+        assert!(parse_line("mcp frobnicate").is_err());
+        assert_eq!(
+            line("ask \"Pokračovat?\" \"Ano\" \"Ne\"").to_string(),
+            "ask \"Pokračovat?\" \"Ano\" \"Ne\""
+        );
+        // Validation: ask needs 2..=6 options.
+        for bad in [
+            "ask \"Otázka?\"",
+            "ask \"Otázka?\" \"Jen jedna\"",
+            "ask \"Otázka?\" \"A\" \"B\" \"C\" \"D\" \"E\" \"F\" \"G\"",
+            "ask \"\" \"A\" \"B\"",
+            "answer \"\"",
+            "overlay unknown scale 2",
+            "overlay answer scale nan",
+            "overlay answer opacity 2",
+            "overlay answer move 0.5",
+            "overlay answer wobble",
+        ] {
+            assert!(parse_line(bad).is_err(), "{bad:?} should fail");
+        }
+        assert_eq!(
+            Command::Overlay {
+                target: OverlayTargetName::Answer,
+                action: OverlayAction::Show
+            }
+            .kind(),
+            CommandKind::Control
+        );
+        assert_eq!(
+            Command::Answer { text: "x".into() }.kind(),
+            CommandKind::Speech
         );
     }
 

@@ -777,6 +777,21 @@ pub fn describe(command: &Command, ctx: &GateContext<'_>) -> String {
         Command::Inspect { x, y, w, h } => format!("prohlédnout oblast {x}, {y} {w}×{h}"),
         Command::Open { target } => format!("otevřít „{}“", truncate(target, 60)),
         Command::Say { text } => format!("říct „{}“", truncate(text, 60)),
+        Command::Answer { text } => {
+            format!("zobrazit delší odpověď „{}“", truncate(text, 60))
+        }
+        Command::Ask { question, options } => format!(
+            "zeptat se „{}“ ({} možností)",
+            truncate(question, 60),
+            options.len()
+        ),
+        Command::Overlay { target, action } => {
+            format!("upravit overlay {} ({action:?})", target.as_str())
+        }
+        Command::Mcp { action, id } => match id {
+            Some(id) => format!("MCP integrace {action}: {id}"),
+            None => format!("MCP integrace: {action}"),
+        },
         Command::Done { summary } => {
             if summary.is_empty() {
                 "oznámit hotovo".to_string()

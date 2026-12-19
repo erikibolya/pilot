@@ -60,6 +60,17 @@ pub fn default_chip_style() -> OverlayStyle {
     }
 }
 
+/// Default style of the large rectangular answer panel: upper centre.
+pub fn default_answer_style() -> OverlayStyle {
+    OverlayStyle {
+        x: 0.5,
+        y: 0.36,
+        scale: 1.0,
+        opacity: 1.0,
+        accent: None,
+    }
+}
+
 /// Default style of the listening pill: bottom centre.
 pub fn default_listening_style() -> OverlayStyle {
     OverlayStyle {
@@ -156,6 +167,7 @@ pub fn sanitize_control_frame_style(style: ControlFrameStyle) -> ControlFrameSty
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayTarget {
     Chip,
+    Answer,
     Listening,
     Confirm,
 }
@@ -231,6 +243,13 @@ mod tests {
         assert_eq!((listening.x, listening.y), (0.5, 0.896));
         assert_eq!(
             (listening.scale, listening.opacity, listening.accent),
+            (1.0, 1.0, None)
+        );
+
+        let answer = default_answer_style();
+        assert_eq!((answer.x, answer.y), (0.5, 0.36));
+        assert_eq!(
+            (answer.scale, answer.opacity, answer.accent),
             (1.0, 1.0, None)
         );
 

@@ -8,6 +8,7 @@
 //! so the handle stays `Send + Sync`.
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use super::{chip_style_for_position, ChipPosition};
 use crate::overlay::{
@@ -21,6 +22,7 @@ struct TestState {
     style: OverlayStyle,
     preview: bool,
     editor: Option<OverlayDragSender>,
+    linger_ms: Option<Option<u64>>,
 }
 
 /// A handle to the speech chip overlay (test double, no real window).
@@ -38,6 +40,7 @@ impl Chip {
                 style: default_chip_style(),
                 preview: false,
                 editor: None,
+                linger_ms: None,
             }),
         })
     }
@@ -45,12 +48,28 @@ impl Chip {
     pub fn show_text(&self, text: &str) {
         let mut state = self.lock_state();
         state.preview = false;
+        state.linger_ms = None;
         if text.trim().is_empty() {
             state.visible = false;
             state.text.clear();
         } else {
             state.visible = true;
             state.text = text.trim().to_string();
+        }
+    }
+
+    /// Show `text` with `linger` None = sticky or Some(duration) auto-hide.
+    pub fn show_text_linger(&self, text: &str, linger: Option<Duration>) {
+        let mut state = self.lock_state();
+        state.preview = false;
+        if text.trim().is_empty() {
+            state.visible = false;
+            state.text.clear();
+            state.linger_ms = None;
+        } else {
+            state.visible = true;
+            state.text = text.trim().to_string();
+            state.linger_ms = Some(linger.map(|d| d.as_millis() as u64));
         }
     }
 
@@ -117,6 +136,12 @@ impl Chip {
     #[cfg(test)]
     pub(crate) fn style(&self) -> OverlayStyle {
         self.lock_state().style
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn linger_ms(&self) -> Option<Option<u64>> {
+        self.lock_state().linger_ms
     }
 
     #[cfg(test)]

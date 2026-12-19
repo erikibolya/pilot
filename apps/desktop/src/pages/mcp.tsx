@@ -1,9 +1,13 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
   Check,
+  Download,
+  ExternalLink,
   Info,
   KeyRound,
   Plug,
+  Puzzle,
+  RefreshCw,
   Server,
   ShieldAlert,
   Terminal,
@@ -12,7 +16,7 @@ import {
 } from "lucide-react";
 import { backend, copyText, errorMessage } from "../lib/backend";
 import { useI18n } from "../i18n";
-import { SECRET_KEYS } from "../lib/types";
+import { SECRET_KEYS, type McpCatalogView } from "../lib/types";
 import { cn } from "../lib/cn";
 import { CopyButton } from "../components/copy-button";
 import { NumberInput } from "../components/number-input";
@@ -114,6 +118,43 @@ export function McpPage({ config, update }: PageProps) {
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [tokenCopied, setTokenCopied] = useState<"idle" | "copied" | "failed">("idle");
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [catalog, setCatalog] = useState<McpCatalogView | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogBusy, setCatalogBusy] = useState<string | null>(null);
+
+  const loadCatalog = async () => {
+    setCatalogError(null);
+    try {
+      setCatalog(await backend.listMcpCatalog());
+    } catch (err) {
+      setCatalogError(`${t("mcp.integrations.loadError")} ${errorMessage(err)}`);
+    }
+  };
+
+  useEffect(() => {
+    void loadCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleCatalogAction = async (id: string, install: boolean) => {
+    setCatalogBusy(id);
+    setCatalogError(null);
+    try {
+      const view = install
+        ? await backend.installMcpIntegration(id)
+        : await backend.removeMcpIntegration(id);
+      setCatalog(view);
+      const installedIds = view.entries.filter((entry) => entry.installed).map((entry) => entry.id);
+      update((draft) => {
+        draft.mcp.installed = installedIds;
+      });
+    } catch (err) {
+      setCatalogError(errorMessage(err));
+      await loadCatalog();
+    } finally {
+      setCatalogBusy(null);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -466,6 +507,142 @@ export function McpPage({ config, update }: PageProps) {
             </p>
           ) : null}
         </div>
+      </SettingsCard>
+
+      <SettingsCard
+        icon={Puzzle}
+        title={t("mcp.integrations.title")}
+        description={t("mcp.integrations.description")}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="max-w-[62ch] text-[13px] leading-relaxed text-muted">
+            {t("mcp.integrations.hint")}
+          </p>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void loadCatalog()}
+            disabled={catalogBusy !== null}
+          >
+            <RefreshCw aria-hidden="true" />
+            {t("mcp.integrations.refresh")}
+          </Button>
+        </div>
+        {catalogError ? (
+          <Notice tone="danger" icon={ShieldAlert} className="mt-3">
+            {catalogError}
+          </Notice>
+        ) : null}
+        {catalog?.opencode_error ? (
+          <Notice tone="warning" icon={ShieldAlert} className="mt-3">
+            {t("mcp.integrations.opencodeError")} {catalog.opencode_error}
+          </Notice>
+        ) : null}
+        {catalog === null ? (
+          <p className="mt-4 text-[13px] text-muted">{t("mcp.integrations.loading")}</p>
+        ) : catalog.entries.length === 0 ? (
+          <p className="mt-4 text-[13px] text-muted">{t("mcp.integrations.empty")}</p>
+        ) : (
+          <ul className="mt-4 grid gap-3 lg:grid-cols-2" data-testid="mcp-integration-catalog">
+            {catalog.entries.map((entry) => {
+              const statusKey = `mcp.integrations.status.${entry.status}`;
+              const busy = catalogBusy === entry.id;
+              return (
+                <li
+                  key={entry.id}
+                  data-testid={`mcp-entry-${entry.id}`}
+                  className="flex flex-col gap-2 rounded-xl border border-line bg-raised p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-primary">{entry.name}</p>
+                      <p className="mt-0.5 text-xs text-muted">
+                        {entry.target} · {entry.category}
+                      </p>
+                    </div>
+                    <Badge
+                      variant={
+                        entry.status === "connected"
+                          ? "success"
+                          : entry.status === "failed"
+                            ? "danger"
+                            : entry.installed
+                              ? "accent"
+                              : "neutral"
+                      }
+                    >
+                      {entry.status === "connected"
+                        ? t("mcp.integrations.status.connected")
+                        : entry.status === "failed"
+                          ? t("mcp.integrations.status.failed")
+                          : entry.installed
+                            ? t("mcp.integrations.installed")
+                            : t("mcp.integrations.notInstalled")}
+                    </Badge>
+                  </div>
+                  <p className="text-[13px] leading-relaxed text-muted">{entry.description}</p>
+                  {entry.command.length > 0 ? (
+                    <p className="text-xs text-muted">
+                      <span className="font-medium text-secondary">{t("mcp.integrations.command")}:</span>{" "}
+                      <code className="rounded border border-line-strong bg-input px-1.5 py-0.5 font-mono text-[11.5px] text-primary">
+                        {entry.command.join(" ")}
+                      </code>
+                    </p>
+                  ) : entry.url ? (
+                    <p className="break-all text-xs text-muted">
+                      <span className="font-medium text-secondary">{t("mcp.integrations.command")}:</span>{" "}
+                      <code className="rounded border border-line-strong bg-input px-1.5 py-0.5 font-mono text-[11.5px] text-primary">
+                        {entry.url}
+                      </code>
+                    </p>
+                  ) : null}
+                  <p className="text-xs leading-relaxed text-muted">
+                    <span className="font-medium text-secondary">{t("mcp.integrations.requires")}:</span>{" "}
+                    {entry.requires}
+                  </p>
+                  <p className="text-xs leading-relaxed text-warning">
+                    <span className="font-medium">{t("mcp.integrations.warning")}:</span> {entry.warning}
+                  </p>
+                  {entry.error ? (
+                    <p role="alert" className="break-words text-xs font-medium text-danger">
+                      {entry.error}
+                    </p>
+                  ) : null}
+                  <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      variant={entry.installed ? "ghost" : "primary"}
+                      size="sm"
+                      disabled={busy || catalogBusy !== null}
+                      onClick={() => void handleCatalogAction(entry.id, !entry.installed)}
+                    >
+                      {entry.installed ? (
+                        <Trash2 aria-hidden="true" />
+                      ) : (
+                        <Download aria-hidden="true" />
+                      )}
+                      {busy
+                        ? t("mcp.integrations.busy")
+                        : entry.installed
+                          ? t("mcp.integrations.remove")
+                          : t("mcp.integrations.install")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => void backend.openUrl(entry.docs_url)}
+                    >
+                      <ExternalLink aria-hidden="true" />
+                      {t("mcp.integrations.docs")}
+                    </Button>
+                    {!entry.installed && entry.status !== "not_installed" ? (
+                      <span className="text-xs text-muted">{t(statusKey as never)}</span>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </SettingsCard>
 
       <SettingsCard

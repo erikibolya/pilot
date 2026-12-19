@@ -655,6 +655,43 @@ impl ClientSession {
 
             match msg {
                 BrainToClient::Speech { text, kind, .. } => presenter.speech(&text, kind),
+                BrainToClient::QuestionRequest {
+                    question_id,
+                    question,
+                    options,
+                    ..
+                } => {
+                    presenter.trace(
+                        "question_request",
+                        serde_json::json!({
+                            "question_id": &question_id,
+                            "question": &question,
+                            "options": &options,
+                        }),
+                    );
+                    let answer = confirmer
+                        .ask_async(&question, &options)
+                        .await
+                        .unwrap_or_default();
+                    presenter.trace(
+                        "question_reply",
+                        serde_json::json!({
+                            "question_id": &question_id,
+                            "answer": &answer,
+                        }),
+                    );
+                    let reply = ClientToBrain::QuestionReply {
+                        session: session.clone(),
+                        question_id,
+                        answer,
+                    };
+                    let text = serde_json::to_string(&reply)
+                        .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                    socket
+                        .send(Message::text(text))
+                        .await
+                        .map_err(|error| ClientError::Transport(error.to_string()))?;
+                }
                 BrainToClient::Commands {
                     task_id, commands, ..
                 } => {
@@ -693,33 +730,67 @@ impl ClientSession {
                                         inspect_regions.push(region);
                                     }
                                 }
-                                acts_on_desktop = !matches!(
-                                    &command,
-                                    pilot_lines::Command::Wait { .. }
-                                        | pilot_lines::Command::Open { .. }
-                                        | pilot_lines::Command::Inspect { .. }
-                                        | pilot_lines::Command::Say { .. }
-                                        | pilot_lines::Command::Done { .. }
-                                        | pilot_lines::Command::TaskAdd { .. }
-                                        | pilot_lines::Command::TaskActivate { .. }
-                                        | pilot_lines::Command::TaskDone { .. }
-                                        | pilot_lines::Command::Note { .. }
-                                        | pilot_lines::Command::Remember { .. }
-                                        | pilot_lines::Command::Forget { .. }
-                                        | pilot_lines::Command::AutomationAdd { .. }
-                                        | pilot_lines::Command::AutomationPause { .. }
-                                        | pilot_lines::Command::AutomationResume { .. }
-                                        | pilot_lines::Command::AutomationRemove { .. }
-                                        | pilot_lines::Command::Clear
-                                );
-                                match executor.execute(&command, &line.line) {
-                                    Ok(outcome) => {
-                                        presenter.log("info", &outcome);
-                                        (true, outcome)
+                                if matches!(&command, pilot_lines::Command::Overlay { .. }) {
+                                    // Overlay appearance is owned by the presenter/runtime,
+                                    // not by the desktop input executor.
+                                    match presenter.control_overlay(&command) {
+                                        Ok(outcome) => {
+                                            presenter.log("info", &outcome);
+                                            (true, outcome)
+                                        }
+                                        Err(err) => {
+                                            presenter
+                                                .log("error", &format!("{}: {err}", line.line));
+                                            (false, err)
+                                        }
                                     }
-                                    Err(err) => {
-                                        presenter.log("error", &format!("{}: {err}", line.line));
-                                        (false, err)
+                                } else if matches!(&command, pilot_lines::Command::Mcp { .. }) {
+                                    match presenter.control_mcp(&command) {
+                                        Ok(outcome) => {
+                                            presenter.log("info", &outcome);
+                                            (true, outcome)
+                                        }
+                                        Err(err) => {
+                                            presenter
+                                                .log("error", &format!("{}: {err}", line.line));
+                                            (false, err)
+                                        }
+                                    }
+                                } else {
+                                    acts_on_desktop = !matches!(
+                                        &command,
+                                        pilot_lines::Command::Wait { .. }
+                                            | pilot_lines::Command::Open { .. }
+                                            | pilot_lines::Command::Inspect { .. }
+                                            | pilot_lines::Command::Say { .. }
+                                            | pilot_lines::Command::Answer { .. }
+                                            | pilot_lines::Command::Ask { .. }
+                                            | pilot_lines::Command::Mcp { .. }
+                                            | pilot_lines::Command::Done { .. }
+                                            | pilot_lines::Command::TaskAdd { .. }
+                                            | pilot_lines::Command::TaskActivate { .. }
+                                            | pilot_lines::Command::TaskDone { .. }
+                                            | pilot_lines::Command::Note { .. }
+                                            | pilot_lines::Command::Remember { .. }
+                                            | pilot_lines::Command::Forget { .. }
+                                            | pilot_lines::Command::AutomationAdd { .. }
+                                            | pilot_lines::Command::AutomationPause { .. }
+                                            | pilot_lines::Command::AutomationResume { .. }
+                                            | pilot_lines::Command::AutomationRemove { .. }
+                                            | pilot_lines::Command::Clear
+                                    );
+                                    match executor.execute(&command, &line.line) {
+                                        Ok(outcome) => {
+                                            presenter.log("info", &outcome);
+                                            (true, outcome)
+                                        }
+                                        Err(err) => {
+                                            presenter.log(
+                                                "error",
+                                                &format!("{}: {err}", line.line),
+                                            );
+                                            (false, err)
+                                        }
                                     }
                                 }
                             }

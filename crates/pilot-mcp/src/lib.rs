@@ -717,6 +717,7 @@ fn speech_kind_name(kind: SpeechKind) -> &'static str {
         SpeechKind::Say => "say",
         SpeechKind::Done => "done",
         SpeechKind::Reply => "reply",
+        SpeechKind::Answer => "answer",
         SpeechKind::Info => "info",
     }
 }

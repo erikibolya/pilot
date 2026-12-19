@@ -313,6 +313,8 @@ pub enum SpeechKind {
     Done,
     /// Plain chat reply.
     Reply,
+    /// Longer structured answer shown in the large rectangular answer panel.
+    Answer,
     /// Status notice shown by the client.
     Info,
 }
@@ -357,6 +359,13 @@ pub enum ClientToBrain {
         session: String,
         confirm_id: String,
         approved: bool,
+    },
+    /// Answer to a `question_request` (clicked option or dictated/typed text).
+    QuestionReply {
+        session: String,
+        question_id: String,
+        #[serde(default)]
+        answer: String,
     },
     /// Result of one command line dispatched in `Commands`; lets the brain
     /// observe the outcome and plan a follow-up turn.
@@ -424,6 +433,15 @@ pub enum BrainToClient {
         risk: RiskLevel,
         expires_in_ms: u64,
     },
+    /// Structured question for the user. The client shows the question and
+    /// options (labelled A, B, C, …) as a clickable card and also accepts a
+    /// dictated custom answer, then replies with `QuestionReply`.
+    QuestionRequest {
+        session: String,
+        question_id: String,
+        question: String,
+        options: Vec<String>,
+    },
     TaskUpdate {
         session: String,
         task_id: String,
@@ -452,6 +470,7 @@ impl BrainToClient {
             | BrainToClient::Speech { session, .. }
             | BrainToClient::Commands { session, .. }
             | BrainToClient::ConfirmationRequest { session, .. }
+            | BrainToClient::QuestionRequest { session, .. }
             | BrainToClient::TaskUpdate { session, .. }
             | BrainToClient::Log { session, .. }
             | BrainToClient::Error { session, .. } => Some(session),

@@ -46,7 +46,7 @@ describe("Pilot Settings shell", () => {
     expect(screen.getByRole("radio", { name: /English/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("radio", { name: /Čeština/ })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("Updates")).toBeInTheDocument();
-    expect(screen.getAllByText("v0.2.16").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("v0.2.17").length).toBeGreaterThan(0);
     expect(screen.getByTestId("status-pill")).toHaveAttribute("data-status", "idle");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.dataset.accent).toBe("amber");
@@ -548,6 +548,31 @@ describe("Pilot Settings shell", () => {
     });
   });
 
+  it("installs and removes one-click MCP app integrations", async () => {
+    const saveSpy = vi.spyOn(backend, "saveConfig");
+    await renderApp();
+    navigate("MCP & Tools");
+    const blender = await screen.findByTestId("mcp-entry-blender");
+    expect(blender).toHaveTextContent("MCP for Blender");
+    expect(within(blender).getByRole("button", { name: "Install" })).toBeInTheDocument();
+    fireEvent.click(within(blender).getByRole("button", { name: "Install" }));
+    await waitFor(() => {
+      const installed = screen.getByTestId("mcp-entry-blender");
+      expect(within(installed).getByRole("button", { name: "Remove" })).toBeInTheDocument();
+      expect(installed).toHaveTextContent("connected");
+      expect(lastSaved(saveSpy)?.mcp.installed).toContain("blender");
+    });
+    fireEvent.click(
+      within(screen.getByTestId("mcp-entry-blender")).getByRole("button", { name: "Remove" }),
+    );
+    await waitFor(() => {
+      const removed = screen.getByTestId("mcp-entry-blender");
+      expect(within(removed).getByRole("button", { name: "Install" })).toBeInTheDocument();
+      expect(removed).toHaveTextContent("Not installed");
+      expect(lastSaved(saveSpy)?.mcp.installed ?? []).not.toContain("blender");
+    });
+  });
+
   it("provides MCP snippets with copy buttons, tabs and token generation", async () => {
     const saveSpy = vi.spyOn(backend, "saveConfig");
     await renderApp();
@@ -784,12 +809,16 @@ describe("Pilot Settings shell", () => {
       "tab",
     );
     expect(tabs.map((tab) => tab.textContent)).toEqual([
-      "Chip",
+      "Quick chip",
+      "Long answer",
       "Listening pill",
       "Confirm bar",
       "Control frame",
     ]);
-    expect(screen.getByRole("tab", { name: "Chip" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Quick chip" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(screen.getByRole("tab", { name: "Confirm bar" })).toHaveAttribute(
       "aria-selected",
       "false",

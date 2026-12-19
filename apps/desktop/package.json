@@ -1,6 +1,6 @@
 {
   "name": "@pilot/desktop",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "Pilot Desktop — Tauri v2 + React + TypeScript + Tailwind CSS 4 tray shell and Settings UI.",
   "private": true,
   "license": "MIT",

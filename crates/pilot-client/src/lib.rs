@@ -142,6 +142,19 @@ pub trait Presenter: Send {
     fn log(&mut self, _level: &str, _message: &str) {}
     fn state(&mut self, _state: &str) {}
 
+    /// Apply a live overlay control command (scale, move, colour, opacity,
+    /// show/hide). The tray runtime implements this against the real overlay
+    /// windows and persists the updated appearance; other presenters return an
+    /// error so the command fails visibly instead of silently doing nothing.
+    fn control_overlay(&mut self, _command: &Command) -> Result<String, String> {
+        Err("ovládání overlayů není v této konzoli dostupné".to_string())
+    }
+
+    /// Manage app-integration MCP servers (`mcp install/remove/list`).
+    fn control_mcp(&mut self, _command: &Command) -> Result<String, String> {
+        Err("správa MCP integrací není v této konzoli dostupná".to_string())
+    }
+
     /// Structured debug trace hook (Settings → Debug & Logs). The default is a
     /// no-op so normal UIs and tests carry zero overhead.
     fn trace(&mut self, _category: &str, _data: serde_json::Value) {}
@@ -173,6 +186,17 @@ pub trait Confirmer: Send + Sync {
         risk: RiskLevel,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { self.confirm(summary, risk) })
+    }
+
+    /// Ask the user a structured question with labelled options. Returns the
+    /// chosen option text or a custom dictated/typed answer; `None` means no
+    /// UI/answer is available (the brain receives "bez odpovědi").
+    fn ask_async<'a>(
+        &'a self,
+        _question: &'a str,
+        _options: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async { None })
     }
 }
 
